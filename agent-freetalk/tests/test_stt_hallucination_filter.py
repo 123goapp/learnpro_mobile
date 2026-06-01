@@ -143,23 +143,25 @@ def test_pattern_strings_are_lowercase():
 # ── Live agent code uses short prompt + filter ───────────────────────
 
 
-def test_live_stt_prompt_is_NOT_the_old_instructional_sentence():
-    """If the live prompt regresses to the long instructional form,
-    Whisper will start echoing it again — even with the filter as a
-    safety net, prompt brevity matters for echo frequency."""
-    # The OLD prompt has 5+ instructional phrases. The new one is a
-    # short bilingual sample.
+def test_live_stt_prompt_is_removed_entirely():
+    """Option B (2026-06-01): no STT `prompt=` is sent to Whisper at all.
+
+    The OLD instructional prompt is gone, AND so is the short bilingual
+    sample ("Xin chào, bạn khỏe không? Hello, how are you today?") — even a
+    natural greeting got echoed back as a phantom turn, and because it's a
+    real greeting it couldn't be filtered without dropping real learners.
+    Lock the prompt OUT so a future refactor can't re-introduce the echo."""
     assert "Bilingual English-learning conversation" not in AGENT_MAIN, (
         "OLD instructional prompt found in agent source — Whisper will "
         "echo it back as a fake user turn"
     )
     assert "Keep the original language; do NOT translate" not in AGENT_MAIN
-    # The replacement uses sample text instead
-    assert re.search(
-        r'stt_prompt\s*=\s*["\']Xin chào.*Hello.*how are you',
-        AGENT_MAIN,
-        re.DOTALL,
-    ), "Expected new short bilingual sample prompt"
+    # The bilingual SAMPLE prompt is gone too.
+    assert "stt_prompt" not in AGENT_MAIN, "stt_prompt variable must be removed"
+    # No prompt= kwarg in the openai.STT(...) constructor window.
+    stt_idx = AGENT_MAIN.index("openai.STT(")
+    stt_region = AGENT_MAIN[stt_idx : stt_idx + 700]
+    assert "prompt=" not in stt_region, "no prompt= kwarg should be passed to STT"
 
 
 def test_on_user_transcribed_calls_filter_before_persist():
@@ -219,8 +221,12 @@ def test_prompt_echo_safe_without_prompt():
 # transcript passes through before reaching the frontend or the LLM.
 
 
-def test_agent_main_imports_prompt_echo():
-    assert "is_prompt_echo" in AGENT_MAIN
+def test_agent_main_does_not_wire_prompt_echo():
+    """is_prompt_echo must NOT be wired into the live pipeline (Option B): with
+    no prompt sent, comparing transcripts to a stale prompt string would
+    false-drop real learner speech that happens to match it."""
+    assert "is_prompt_echo(" not in AGENT_MAIN
+    assert "_stt_prompt" not in AGENT_MAIN
 
 
 def test_agent_subclasses_agent_with_stt_node_override():
@@ -229,7 +235,7 @@ def test_agent_subclasses_agent_with_stt_node_override():
     assert "async def stt_node(self" in cls
     node = cls[cls.index("async def stt_node(self") :]
     assert "is_likely_stt_hallucination(" in node
-    assert "is_prompt_echo(txt, _prompt)" in node
+    assert "is_prompt_echo(" not in node, "is_prompt_echo must not be wired"
     assert "Agent.default.stt_node(self" in node, "must delegate to default node"
 
 
@@ -239,9 +245,8 @@ def test_agent_instance_uses_filtered_subclass():
     assert "    agent = Agent(" not in AGENT_MAIN, "must not use bare Agent()"
 
 
-def test_stt_prompt_handed_to_filtered_agent():
-    assert "agent._stt_prompt = stt_prompt" in AGENT_MAIN
-
-
-def test_observer_also_consults_prompt_echo():
-    assert "is_prompt_echo(text, stt_prompt)" in AGENT_MAIN
+def test_observer_still_consults_static_filter():
+    """The observer keeps the static instructional-phrase filter (defense in
+    depth), but no longer consults the now-removed is_prompt_echo wiring."""
+    assert "is_likely_stt_hallucination(text)" in AGENT_MAIN
+    assert "is_prompt_echo(text, stt_prompt)" not in AGENT_MAIN

@@ -1,18 +1,24 @@
 """Regression lock for the 2026-06-01 Whisper STT prompt-echo bug (RolePlay tab).
 
 What happened:
-  agent-roleplay passes an instructional `prompt=` to OpenAI STT to bias
-  transcription toward English roleplay vocab. Whisper treats the prompt
-  as a SAMPLE corpus, not an instruction. During silence / background
+  agent-roleplay USED to pass an instructional `prompt=` to OpenAI STT to
+  bias transcription toward English roleplay vocab. Whisper treats the
+  prompt as a SAMPLE corpus, not an instruction. During silence / background
   noise, the model echoes the prompt back as if the user said it → iOS
   chat shows a phantom user bubble, and the LLM replies to its own STT
   prompt.
 
-Fix (locked by these tests):
-  1. `stt_hallucination.is_likely_stt_hallucination(text)` rejects any
-     transcript containing the instructional prompt phrases.
-  2. `agent_main.py` imports the filter AND calls it inside the
-     `user_input_transcribed` handler before persisting / emitting.
+Final fix (2026-06-01, locked by these tests):
+  The STT `prompt=` argument was REMOVED entirely (Option B). With no
+  corpus-bias text sent to Whisper there is nothing to echo, so the whole
+  failure class disappears at the source. Consequences locked here:
+  1. `agent_main.py` no longer passes `prompt=` to `openai.STT(...)`.
+  2. `is_prompt_echo` is NO LONGER wired into the pipeline — matching live
+     transcripts against an old prompt string would risk false-dropping a
+     real learner. (The pure function still exists + is unit-tested below.)
+  3. `stt_hallucination.is_likely_stt_hallucination(text)` still runs in
+     `stt_node` + the `user_input_transcribed` observer to drop the static
+     historical instructional phrases.
 """
 
 from __future__ import annotations
@@ -109,15 +115,30 @@ def test_prompt_echo_safe_without_prompt():
 
 def test_agent_main_imports_filter():
     assert "is_likely_stt_hallucination" in AGENT_MAIN
-    assert "is_prompt_echo" in AGENT_MAIN
 
 
-def test_agent_main_wires_prompt_echo_into_pipeline():
-    """stt_node + observer must call is_prompt_echo, and the prompt must be
-    handed to the agent so stt_node can see it."""
-    assert "is_prompt_echo(txt, _prompt)" in AGENT_MAIN  # stt_node chokepoint
-    assert "is_prompt_echo(text, stt_prompt)" in AGENT_MAIN  # observer
-    assert "agent._stt_prompt = stt_prompt" in AGENT_MAIN
+def test_agent_main_does_not_send_stt_prompt():
+    """Option B (2026-06-01): the STT `prompt=` arg was removed entirely so
+    Whisper has nothing to echo. If a future refactor re-adds it, the phantom
+    user bubble / AI self-reply bug returns — so lock the prompt OUT.
+
+    Scope the check to the `openai.STT(...)` constructor window (prose
+    comments elsewhere legitimately mention the word `prompt`)."""
+    assert "prompt=stt_prompt" not in AGENT_MAIN, (
+        "STT prompt= was re-introduced — Whisper will echo it as a fake turn"
+    )
+    stt_idx = AGENT_MAIN.index("openai.STT(")
+    stt_region = AGENT_MAIN[stt_idx : stt_idx + 700]
+    assert "prompt=" not in stt_region, "no prompt= kwarg should be passed to STT"
+
+
+def test_agent_main_does_not_wire_prompt_echo():
+    """is_prompt_echo must NOT be wired into the live pipeline: with no prompt
+    sent, comparing transcripts to a stale prompt string would false-drop real
+    learner speech that happens to match it."""
+    assert "is_prompt_echo(" not in AGENT_MAIN
+    assert "_stt_prompt" not in AGENT_MAIN
+    assert "stt_prompt =" not in AGENT_MAIN
 
 
 def test_agent_main_calls_filter_in_transcript_handler():

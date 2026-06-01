@@ -99,7 +99,7 @@ from profiles import scenario_roleplay, lesson_roleplay, custom_roleplay
 
 from audio_capture import UserAudioCapture
 from pronunciation import assess_pronunciation, is_english_utterance
-from stt_hallucination import is_likely_stt_hallucination, is_prompt_echo
+from stt_hallucination import is_likely_stt_hallucination
 
 
 load_dotenv()
@@ -118,6 +118,12 @@ class _FilteredAgent(Agent):
     the LLM generates a reply to its own STT prompt. Filtering inside
     `stt_node` removes the echoed SpeechEvent *before* it reaches either
     path, so no bubble, no LLM reply, no persisted turn.
+
+    NOTE (2026-06-01): the STT `prompt=` arg was removed entirely (no
+    corpus-bias text is sent to Whisper), so there is no dynamic prompt
+    string to echo and `is_prompt_echo` is no longer wired here — matching
+    against an old prompt string would risk false-dropping real learner
+    speech. Only the static instructional-phrase filter remains.
     """
 
     async def stt_node(self, audio, model_settings):  # type: ignore[override]
@@ -129,20 +135,14 @@ class _FilteredAgent(Agent):
             stt.SpeechEventType.INTERIM_TRANSCRIPT,
             stt.SpeechEventType.PREFLIGHT_TRANSCRIPT,
         )
-        _prompt = getattr(self, "_stt_prompt", None)
         async for ev in gen:
             try:
                 if getattr(ev, "type", None) in _drop_types:
                     alts = getattr(ev, "alternatives", None) or []
                     txt = (alts[0].text if alts else "") or ""
-                    # Two echo classes: (1) fixed instructional phrases, and
-                    # (2) long verbatim chunks of the (dynamic) prompt — e.g.
-                    # the scenario / vocab text — which Whisper emits on far /
-                    # noisy audio. Both surface as phantom user bubbles.
-                    if txt and (
-                        is_likely_stt_hallucination(txt)
-                        or is_prompt_echo(txt, _prompt)
-                    ):
+                    # Static instructional-phrase echoes only (the dynamic
+                    # prompt was removed, so there's nothing else to echo).
+                    if txt and is_likely_stt_hallucination(txt):
                         log.info("[STT] dropping prompt-echo at stt_node: %r", txt)
                         continue
             except Exception as e:  # noqa: BLE001
@@ -522,16 +522,11 @@ async def entrypoint(ctx: JobContext) -> None:
 
     log.info("Profile=%s, %d tasks", profile.value, len(sess_state.state.tasks))
 
-    # ── STT prompt — bias Whisper toward the roleplay scenario vocab ──
-    scenario_words: set[str] = set()
-    for t in sess_state.state.tasks:
-        for piece in (t.content or "").split():
-            scenario_words.add(piece.strip(".,!?;:\"'()[]_").lower())
-    stt_prompt = (
-        f"English conversation roleplay. The learner practices English. "
-        f"Scenario: {sess_state.state.scenario_name}. "
-        f"Keep the original language; do NOT translate."
-    )
+    # NOTE (2026-06-01): no STT `prompt=` is sent to Whisper. A corpus-bias
+    # prompt gets echoed back verbatim as a phantom learner turn on silent /
+    # far / noisy audio (phantom user bubble + AI self-reply). Dropping it at
+    # the source removes that whole failure class; far-field rejection is now
+    # handled by near_field noise reduction + server VAD + DTLN instead.
 
     # ── Agent (1.x API) ──────────────────────────────────────────────
     # _FilteredAgent overrides stt_node to drop Whisper prompt-echo
@@ -541,7 +536,6 @@ async def entrypoint(ctx: JobContext) -> None:
         stt=openai.STT(
             model="gpt-4o-transcribe",
             detect_language=True,
-            prompt=stt_prompt,
             # CRITICAL — livekit-plugins-openai 1.5.x defaults `use_realtime=False`,
             # which advertises `STTCapabilities(streaming=False, interim_results=False)`.
             # With our agent-level Silero VAD + client-side endpointing, that path
@@ -581,10 +575,6 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
         tools=[check_tasks, end_roleplay],
     )
-    # Hand the STT prompt to _FilteredAgent.stt_node so it can drop verbatim
-    # prompt echoes (incl. the dynamic scenario / vocab text) before they
-    # reach iOS/LLM.
-    agent._stt_prompt = stt_prompt
 
     # ── AgentSession with the production fixes baked in ──────────────
     tts_transforms: list[Any] = ["filter_markdown", "filter_emoji"]
@@ -720,10 +710,9 @@ async def entrypoint(ctx: JobContext) -> None:
         text = (getattr(ev, "transcript", "") or "").strip()
         if not text:
             return
-        # Whisper occasionally echoes the STT `prompt=` text back as a
-        # "final" transcript when the audio is silence / mic noise. Drop
-        # it — never persist or feed to the LLM (phantom user bubble bug).
-        if is_likely_stt_hallucination(text) or is_prompt_echo(text, stt_prompt):
+        # Defense-in-depth observer (stt_node already drops upstream). With
+        # no STT prompt sent, only static instructional-phrase echoes remain.
+        if is_likely_stt_hallucination(text):
             log.info("[STT] dropping likely prompt-echo hallucination: %r", text)
             return
         lang = (getattr(ev, "language", "") or "").lower()
