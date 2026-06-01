@@ -1,0 +1,770 @@
+"""LearnPath Tab 3 / RolePlay-tab voice agent — livekit-agents 1.x.
+
+Mirrors `linaoi-roleplay/agent/roleplay_agent.py` (Agent + AgentSession +
+function_tool + sync_transcription + turn detector + endpointing knobs +
+time watcher), while keeping LINAOI-v3 specifics:
+
+  * 3-profile dispatch  — LEARNING / ROLEPLAY / CUSTOM, picked from
+    `roleplay.typeLearning`. Each profile injects its own system prompt.
+  * Backend agent-context fetch (`/learn-pro/v1/internal/agent-context/
+    roleplay/{id}`) + progress persistence to
+    `history_roleplay_livekit` / `progress_roleplay_livekit`.
+  * iOS event contract preserved verbatim via `events.py`:
+        - `completed_tasks` event when a task completes
+        - `lesson.completed`     when the roleplay ends
+        - `evaluation_message`   for Azure pronunciation scores
+        - `first_user_message`   on first STT-confirmed user turn
+  * `agent_name="roleplay-agent"` matches backend's `ROLEPLAY_AGENT_NAME`.
+
+Fixes brought from agent-learnpath migration (don't regress):
+  - `sync_transcription=True`              (text/voice locked)
+  - `close_on_disconnect=False`            (survives iOS mic mute toggles)
+  - `user_away_timeout=1800`               (iOS keeps mic muted at start)
+  - `min_interruption_words=3`             ("uhm" doesn't cut AI off)
+  - `min_endpointing_delay=2.0`            (let learner finish sentences)
+  - `tts_text_transforms` filter markdown/emoji
+  - kickoff via `session.generate_reply(instructions=…)` not `session.say`
+  - `end_roleplay` tool awaits `ctx.wait_for_playout()` BEFORE emit
+    `lesson.completed` — prevents Result screen popping mid-goodbye
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from typing import Any
+
+from dotenv import load_dotenv
+from livekit import rtc
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    AutoSubscribe,
+    JobContext,
+    RoomInputOptions,
+    RoomOutputOptions,
+    RunContext,
+    WorkerOptions,
+    cli,
+    function_tool,
+)
+
+try:
+    from livekit.agents.voice.transcription.text_transforms import replace as text_replace
+    _TEXT_REPLACE_OK = True
+except Exception:  # pragma: no cover
+    _TEXT_REPLACE_OK = False
+
+from livekit.plugins import openai, silero
+
+try:
+    from livekit.plugins.turn_detector.multilingual import MultilingualModel
+    _TURN_DETECTOR_AVAILABLE = True
+except Exception:
+    _TURN_DETECTOR_AVAILABLE = False
+
+from openai import OpenAI as OpenAIClient
+
+from config import AgentConfig, load_config
+from context_client import AgentContextClient
+from events import (
+    emit_agent_state,
+    emit_completed_tasks,
+    emit_evaluation_result,
+    emit_evaluation_skipped,
+    emit_first_user_message,
+    emit_lesson_completed,
+)
+from roleplay_engine import RoleplayProfileType, RoleplayState, TaskState
+from progress_persist import (
+    DbConfig,
+    get_or_create_history,
+    insert_evaluation_history,
+    insert_progress,
+    update_history,
+)
+from profiles import scenario_roleplay, lesson_roleplay, custom_roleplay
+
+from audio_capture import UserAudioCapture
+from pronunciation import assess_pronunciation, is_english_utterance
+from stt_hallucination import is_likely_stt_hallucination
+
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("agent.main")
+
+
+def _parse_metadata(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+# ─── JSON-in-text safety net for end_roleplay ────────────────────────────────
+#
+# Sometimes (especially under the time-up wrap-up instruction) the LLM
+# writes `end_roleplay`'s JSON arguments as a TEXT bubble instead of
+# invoking the structured tool call. Without this guard the tool never
+# fires → `lesson.completed` never emits → iOS sits on the roleplay
+# screen forever showing raw JSON noise (bug 2026-06-01).
+#
+# Detection + extraction live in `end_roleplay_safety` (pure functions,
+# unit-testable without livekit stubs). This wrapper drives the same
+# end-of-roleplay flow that the `end_roleplay` tool would.
+
+from end_roleplay_safety import (  # noqa: E402
+    looks_like_end_roleplay_json as _looks_like_end_roleplay_json,
+    extract_end_roleplay_payload as _extract_end_roleplay_payload,
+)
+
+
+async def _force_end_from_text(sess: Any, room: Any, text: str) -> None:
+    """Drive the same end-of-roleplay flow as the `end_roleplay` tool
+    would, but triggered by detecting JSON-in-text in an assistant
+    message. Idempotent via `roleplay_end_triggered`."""
+    if sess.roleplay_end_triggered:
+        return
+    sess.roleplay_end_triggered = True
+    s = sess.state
+    s.is_finished = True
+    try:
+        sess.persist()
+    except Exception as e:  # noqa: BLE001
+        log.warning("[safety-net] persist failed: %s", e)
+
+    payload = _extract_end_roleplay_payload(text)
+    payload["completed_tasks"] = s.completed_task_count
+    payload["total_tasks"] = len(s.tasks)
+
+    # Give the in-flight TTS a moment to finish whatever it's reading
+    # (the LLM might still be mid-stream when this fires).
+    await asyncio.sleep(1.5)
+    try:
+        await emit_lesson_completed(room, json.dumps(payload, ensure_ascii=False))
+        log.info("[safety-net] emitted lesson.completed from extracted text")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[safety-net] emit_lesson_completed failed: %s", e)
+
+
+# ─── Session state — bundles everything the function_tool callbacks need ────
+
+class SessionState:
+    def __init__(
+        self,
+        *,
+        cfg: AgentConfig,
+        db_cfg: DbConfig,
+        room: rtc.Room,
+        user_id: str,
+        roleplay_id: int,
+        context: dict[str, Any],
+        learner_name: str,
+        native_language: str,
+    ) -> None:
+        self.cfg = cfg
+        self.db_cfg = db_cfg
+        self.room = room
+        self.user_id = user_id
+        self.roleplay_id = roleplay_id
+        self.context = context
+        self.learner_name = learner_name
+        self.native_language = native_language
+
+        rp = context["roleplay"]
+        profile_str = rp.get("typeLearning") or "ROLEPLAY"
+        try:
+            self.profile = RoleplayProfileType(profile_str)
+        except ValueError:
+            self.profile = RoleplayProfileType.ROLEPLAY
+
+        # Resume from history row if it exists (agentState column).
+        history = get_or_create_history(
+            db_cfg,
+            user_id=user_id,
+            roleplay_id=roleplay_id,
+        )
+        if history.get("agentState"):
+            self.state = RoleplayState.from_dict(history["agentState"])
+            self.resuming = True
+        else:
+            self.state = RoleplayState(
+                roleplay_id=roleplay_id,
+                profile=self.profile,
+                scenario_name=rp.get("name", ""),
+                ai_persona=rp.get("roleAI", ""),
+                user_role=rp.get("roleLearner", ""),
+                context=rp.get("scenario", ""),
+                opening_line=rp.get("openingLine") or "Hello!",
+                duration_min=5,
+                tasks=[
+                    TaskState(
+                        task_order=t["taskOrder"],
+                        task_id=t.get("id", 0),
+                        title=t.get("title", ""),
+                        content=t.get("content", ""),
+                        example=t.get("example", ""),
+                    )
+                    for t in rp.get("tasks", [])
+                ],
+            )
+            self.resuming = False
+        self.state.history_roleplay_id = history["id"]
+
+        self.turn_sequence = 0
+        self.first_user_emitted = False
+        self.last_user_progress_id: int | None = None
+        self.roleplay_end_triggered: bool = False
+
+    # ── DB writes ─────────────────────────────────────────────────────
+
+    def persist(self) -> None:
+        try:
+            update_history(
+                self.db_cfg,
+                history_id=self.state.history_roleplay_id,  # type: ignore[arg-type]
+                tasks=self.state.completed_task_orders,
+                completion_status=self.state.is_finished or self.state.all_tasks_completed,
+                completion_percentage=self.state.completion_percentage,
+                agent_state=self.state.to_dict(),
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("persist failed: %s", e)
+
+    def record_user_turn(self, text: str, current_task: int | None = None) -> int:
+        self.turn_sequence += 1
+        pid = insert_progress(
+            self.db_cfg,
+            history_id=self.state.history_roleplay_id,  # type: ignore[arg-type]
+            task=current_task,
+            user_type="user",
+            text=text,
+            sequence=self.turn_sequence,
+        )
+        self.last_user_progress_id = pid
+        return pid
+
+    def record_ai_turn(self, text: str, current_task: int | None = None) -> None:
+        self.turn_sequence += 1
+        try:
+            insert_progress(
+                self.db_cfg,
+                history_id=self.state.history_roleplay_id,  # type: ignore[arg-type]
+                task=current_task,
+                user_type="ai",
+                text=text,
+                sequence=self.turn_sequence,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("record_ai_turn failed: %s", e)
+
+
+# ─── Tools ──────────────────────────────────────────────────────────────────
+
+@function_tool(
+    description=(
+        "Evaluate which tasks the learner has completed based on their latest "
+        "response. Call AFTER every learner turn. completed_task_orders is a "
+        "JSON array of task order numbers (1, 2, 3, ...) including previously "
+        "completed ones."
+    )
+)
+async def check_tasks(
+    ctx: RunContext,  # type: ignore[no-untyped-def]
+    completed_task_orders: list[int],
+):
+    sess: SessionState = ctx.userdata
+    s = sess.state
+    newly_completed: list[int] = []
+    for order in completed_task_orders or []:
+        if s.mark_task_completed(int(order)):
+            newly_completed.append(int(order))
+            log.info(
+                "Task %s done (%d/%d)",
+                order, s.completed_task_count, len(s.tasks),
+            )
+    if newly_completed:
+        await emit_completed_tasks(sess.room, s.completed_task_orders)
+    sess.persist()
+
+    payload: dict[str, Any] = {
+        "completed_now": newly_completed,
+        "all_completed": s.all_tasks_completed,
+        "completion_percentage": s.completion_percentage,
+        "time_remaining_seconds": round(s.time_remaining_seconds),
+    }
+    if s.all_tasks_completed:
+        payload["instruction"] = (
+            "All tasks completed! In your NEXT spoken response, stay in "
+            "character and give a warm, polite closing (1-2 sentences) that "
+            "thanks the learner and wishes to see them again. Speak the "
+            "goodbye FIRST, THEN call end_roleplay in the SAME response. "
+            "Never call end_roleplay without the goodbye line first."
+        )
+    elif s.time_remaining_seconds < 60:
+        payload["instruction"] = (
+            "Time is almost up! In your next response, stay in character and "
+            "give a warm, polite closing — thank the learner and say a "
+            "friendly goodbye. Speak the goodbye FIRST, then call "
+            "end_roleplay in the same response."
+        )
+    return json.dumps(payload)
+
+
+@function_tool(
+    description=(
+        "End the roleplay session. Call AFTER speaking your goodbye line in "
+        "the SAME response. Scores are 0-100; highlights/suggestions are "
+        "lists of strings in the learner's native language; errors_json is a "
+        'JSON string of errors with shape [{"original","correction","explanation"}].'
+    )
+)
+async def end_roleplay(
+    ctx: RunContext,  # type: ignore[no-untyped-def]
+    comm_score: int = 70,
+    grammar_score: int = 70,
+    vocab_score: int = 70,
+    highlights: list[str] | None = None,
+    errors_json: str = "[]",
+    suggestions: list[str] | None = None,
+):
+    sess: SessionState = ctx.userdata
+    if sess.roleplay_end_triggered:
+        return json.dumps({"status": "already_ended"})
+    sess.roleplay_end_triggered = True
+
+    s = sess.state
+    s.is_finished = True
+    sess.persist()
+
+    # CRITICAL — same bug class as Tab 1: the LLM finishes generating the
+    # tool call BEFORE the TTS has finished playing the goodbye line. If we
+    # emit `lesson.completed` now, iOS pops the Result screen mid-speech.
+    # Wait for the SpeechHandle playout to drain.
+    try:
+        await asyncio.wait_for(ctx.wait_for_playout(), timeout=60.0)
+        log.info("[end_roleplay] TTS playout finished — emitting lesson.completed")
+    except asyncio.TimeoutError:
+        log.warning("[end_roleplay] TTS playout timeout — emitting anyway")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[end_roleplay] wait_for_playout failed: %s", e)
+
+    # Compose the iOS-shape lesson.completed message string with the
+    # evaluation payload so the Result screen has scores.
+    parsed_errors: list[Any] = []
+    if errors_json:
+        try:
+            parsed_errors = json.loads(errors_json)
+        except (json.JSONDecodeError, TypeError):
+            pass
+    summary = {
+        "comm_score": max(0, min(100, comm_score)),
+        "grammar_score": max(0, min(100, grammar_score)),
+        "vocab_score": max(0, min(100, vocab_score)),
+        "highlights": highlights or [],
+        "errors": parsed_errors,
+        "suggestions": suggestions or [],
+        "completed_tasks": s.completed_task_count,
+        "total_tasks": len(s.tasks),
+    }
+    await asyncio.sleep(0.3)
+    await emit_lesson_completed(sess.room, json.dumps(summary, ensure_ascii=False))
+    return json.dumps({"status": "roleplay_ended", **summary})
+
+
+# ─── Entrypoint ─────────────────────────────────────────────────────────────
+
+async def entrypoint(ctx: JobContext) -> None:
+    cfg = load_config()
+    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    log.info("Connected to room: %s", ctx.room.name)
+
+    participant = await ctx.wait_for_participant()
+    log.info("Participant joined: %s", participant.identity)
+
+    @ctx.room.on("track_subscribed")
+    def _on_track(track, _pub, p):  # type: ignore[no-untyped-def]
+        log.info("[track_subscribed] kind=%s from=%s", track.kind, p.identity)
+
+    job_meta = getattr(getattr(ctx, "job", None), "metadata", None) or ctx.room.metadata
+    md = _parse_metadata(job_meta)
+    if not md and getattr(participant, "metadata", None):
+        md = _parse_metadata(participant.metadata)
+    log.info("Dispatch metadata: %s", md)
+    user_id = str(md.get("userId") or md.get("user_id") or "")
+    roleplay_id = int(
+        md.get("roleplayId") or md.get("roleplay_id")
+        or md.get("lessonId") or md.get("lesson_id") or 0
+    )
+    if not user_id or not roleplay_id:
+        log.error("Missing userId/roleplayId in dispatch metadata")
+        return
+
+    context_client = AgentContextClient(cfg.backend_base_url, cfg.internal_agent_key)
+    try:
+        rp_ctx = await context_client.get_roleplay_context(roleplay_id, user_id)
+    except Exception as e:  # noqa: BLE001
+        log.exception("Failed to fetch roleplay context: %s", e)
+        return
+
+    user_block = rp_ctx.get("user") or {}
+    native_language = user_block.get("nativeLanguage") or "vi"
+    learner_name = md.get("learnerName") or user_block.get("name") or ""
+
+    db_cfg = DbConfig(
+        host=cfg.db_host,
+        port=cfg.db_port,
+        dbname=cfg.db_name,
+        user=cfg.db_user,
+        password=cfg.db_password,
+    )
+
+    sess_state = SessionState(
+        cfg=cfg,
+        db_cfg=db_cfg,
+        room=ctx.room,
+        user_id=user_id,
+        roleplay_id=roleplay_id,
+        context=rp_ctx,
+        learner_name=learner_name,
+        native_language=native_language,
+    )
+
+    # ── 3-profile dispatch ───────────────────────────────────────────
+    # LearnPath Tab 3 picks profile by `roleplay.typeLearning`. Demo only
+    # has the ROLEPLAY profile; we preserve all three because iOS UI
+    # routes to LEARNING and CUSTOM as well.
+    profile = sess_state.profile
+    if profile == RoleplayProfileType.LEARNING:
+        system_prompt = lesson_roleplay.build_prompt(rp_ctx, learner_name=learner_name)
+    elif profile == RoleplayProfileType.CUSTOM:
+        oa_client = OpenAIClient(api_key=cfg.openai_api_key)
+        system_prompt = custom_roleplay.build_prompt(
+            rp_ctx, learner_name=learner_name, openai_client=oa_client
+        )
+        # custom_roleplay may have generated ephemeral tasks; sync state.
+        rp_tasks_after = rp_ctx["roleplay"].get("tasks", [])
+        if not sess_state.state.tasks and rp_tasks_after:
+            sess_state.state.tasks = [
+                TaskState(
+                    task_order=t["taskOrder"],
+                    task_id=t.get("id", 0),
+                    title=t.get("title", ""),
+                    content=t.get("content", ""),
+                    example=t.get("example", ""),
+                )
+                for t in rp_tasks_after
+            ]
+            sess_state.persist()
+    else:
+        system_prompt = scenario_roleplay.build_prompt(rp_ctx, learner_name=learner_name)
+
+    log.info("Profile=%s, %d tasks", profile.value, len(sess_state.state.tasks))
+
+    # ── STT prompt — bias Whisper toward the roleplay scenario vocab ──
+    scenario_words: set[str] = set()
+    for t in sess_state.state.tasks:
+        for piece in (t.content or "").split():
+            scenario_words.add(piece.strip(".,!?;:\"'()[]_").lower())
+    stt_prompt = (
+        f"English conversation roleplay. The learner practices English. "
+        f"Scenario: {sess_state.state.scenario_name}. "
+        f"Keep the original language; do NOT translate."
+    )
+
+    # ── Agent (1.x API) ──────────────────────────────────────────────
+    agent = Agent(
+        instructions=system_prompt,
+        stt=openai.STT(
+            model="gpt-4o-transcribe",
+            detect_language=True,
+            prompt=stt_prompt,
+            # CRITICAL — livekit-plugins-openai 1.5.x defaults `use_realtime=False`,
+            # which advertises `STTCapabilities(streaming=False, interim_results=False)`.
+            # With our agent-level Silero VAD + client-side endpointing, that path
+            # silently fails to commit chunks for `gpt-4o-transcribe` → STT emits
+            # NO `user_input_transcribed` events. Pin `use_realtime=True` to open
+            # the OpenAI Realtime WSS endpoint, which has server-side VAD + interim
+            # transcripts. Verified the OpenAI key has access via
+            # `curl /v1/models | grep gpt-4o-transcribe`.
+            use_realtime=True,
+        ),
+        llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
+        tts=openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice),
+        vad=silero.VAD.load(
+            activation_threshold=0.7,
+            min_speech_duration=0.3,
+            min_silence_duration=0.8,
+        ),
+        tools=[check_tasks, end_roleplay],
+    )
+
+    # ── AgentSession with the production fixes baked in ──────────────
+    tts_transforms: list[Any] = ["filter_markdown", "filter_emoji"]
+    if _TEXT_REPLACE_OK:
+        tts_transforms = [text_replace({"<<<NEXT>>>": " "})] + tts_transforms
+
+    session_kwargs: dict[str, Any] = dict(
+        userdata=sess_state,
+        allow_interruptions=True,
+        min_interruption_duration=1.0,
+        min_interruption_words=3,
+        min_endpointing_delay=2.0,
+        max_endpointing_delay=8.0,
+        # iOS keeps mic muted at start; default 15s fires user_away before
+        # any audio arrives. 30 min keeps the session alive comfortably.
+        user_away_timeout=1800.0,
+        tts_text_transforms=tts_transforms,
+    )
+    if _TURN_DETECTOR_AVAILABLE:
+        try:
+            session_kwargs["turn_detection"] = MultilingualModel()
+            log.info("Turn detector enabled (MultilingualModel)")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Turn detector init failed: %s", e)
+
+    session = AgentSession(**session_kwargs)
+
+    # ── Keyboard input via built-in `text_input_cb` ──────────────────
+    # iOS LessonDetailViewModel for RolePlay also appends the typed
+    # bubble locally before sending; do NOT republish via transcription.
+    async def _on_text_input(sess, ev):  # type: ignore[no-untyped-def]
+        text = (getattr(ev, "text", "") or "").strip()
+        if not text:
+            return
+        log.info("[chat] keyboard text: %r", text)
+        # Active task = first incomplete one (for DB attribution).
+        active = next(
+            (t.task_order for t in sess_state.state.tasks if not t.completed),
+            None,
+        )
+        try:
+            sess_state.record_user_turn(text, current_task=active)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[chat] record_user_turn failed: %s", e)
+        sess.interrupt()
+        sess.generate_reply(user_input=text)
+
+    # ── Start session ────────────────────────────────────────────────
+    await session.start(
+        agent=agent,
+        room=ctx.room,
+        room_input_options=RoomInputOptions(
+            text_enabled=True,
+            audio_enabled=True,
+            text_input_cb=_on_text_input,
+            close_on_disconnect=False,
+        ),
+        room_output_options=RoomOutputOptions(
+            transcription_enabled=True,
+            audio_enabled=True,
+            sync_transcription=True,
+        ),
+    )
+    log.info("Agent session started")
+
+    # Replay any previously-completed task list when resuming so iOS
+    # progress bar paints the right state on entry.
+    if sess_state.resuming and sess_state.state.completed_task_orders:
+        await emit_completed_tasks(ctx.room, sess_state.state.completed_task_orders)
+
+    # ── Audio capture for Azure pronunciation (port from demo) ────────
+    audio_capture = UserAudioCapture(max_seconds=15.0)
+    audio_capture.attach(ctx.room, participant.identity)
+
+    async def _assess_and_broadcast(reference_text: str) -> None:
+        try:
+            if not cfg.azure_speech_key:
+                await emit_evaluation_skipped(ctx.room)
+                return
+            est = max(3.0, min(12.0, len(reference_text) / 25.0))
+            audio_bytes = await audio_capture.get_recent_audio(seconds=est + 1.0)
+            if len(audio_bytes) < 6400:
+                await emit_evaluation_skipped(ctx.room)
+                return
+            scores = await asyncio.to_thread(
+                assess_pronunciation,
+                audio_bytes,
+                reference_text,
+                speech_key=cfg.azure_speech_key,
+                speech_region=cfg.azure_speech_region,
+            )
+            if not scores:
+                await emit_evaluation_skipped(ctx.room)
+                return
+            try:
+                insert_evaluation_history(
+                    sess_state.db_cfg,
+                    user_id=sess_state.user_id,
+                    roleplay_id=sess_state.roleplay_id,
+                    reference_text=reference_text,
+                    recognized_text=scores.recognized_text or reference_text,
+                    pronunciation_score=float(scores.pron_score),
+                    accuracy_score=float(scores.accuracy_score),
+                    fluency_score=float(scores.fluency_score),
+                    completeness_score=float(scores.completeness_score),
+                    prosody_score=float(scores.prosody_score),
+                    final_score=float(scores.pron_score),
+                    raw_assessment_response=scores.raw,
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("insert_evaluation_history failed: %s", e)
+            await emit_evaluation_result(
+                ctx.room,
+                pron_score=scores.pron_score,
+                fluency_score=scores.fluency_score,
+                prosody_score=scores.prosody_score,
+                grammar_score=0,
+                comm_score=0,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.exception("_assess_and_broadcast failed: %s", e)
+
+    # ── Hook STT user transcripts ────────────────────────────────────
+    @session.on("user_input_transcribed")
+    def _on_user_transcribed(ev):  # type: ignore[no-untyped-def]
+        if not getattr(ev, "is_final", False):
+            return
+        text = (getattr(ev, "transcript", "") or "").strip()
+        if not text:
+            return
+        # Whisper occasionally echoes the STT `prompt=` text back as a
+        # "final" transcript when the audio is silence / mic noise. Drop
+        # it — never persist or feed to the LLM (phantom user bubble bug).
+        if is_likely_stt_hallucination(text):
+            log.info("[STT] dropping likely prompt-echo hallucination: %r", text)
+            return
+        lang = (getattr(ev, "language", "") or "").lower()
+        log.info("[STT] user said: %r (lang=%s)", text, lang or "?")
+        active = next(
+            (t.task_order for t in sess_state.state.tasks if not t.completed),
+            None,
+        )
+        try:
+            sess_state.record_user_turn(text, current_task=active)
+        except Exception as e:  # noqa: BLE001
+            log.warning("record_user_turn failed: %s", e)
+        if not sess_state.first_user_emitted:
+            sess_state.first_user_emitted = True
+            asyncio.create_task(emit_first_user_message(ctx.room, text))
+        # Azure pronunciation only for English utterances.
+        is_english = lang.startswith("en") if lang else is_english_utterance(
+            text, extra_english_words=scenario_words,
+        )
+        if is_english:
+            asyncio.create_task(_assess_and_broadcast(text))
+        else:
+            asyncio.create_task(emit_evaluation_skipped(ctx.room))
+
+    # ── Hook AI turn commits: persist to DB + JSON-in-text safety net ─
+    @session.on("conversation_item_added")
+    def _on_item(ev):  # type: ignore[no-untyped-def]
+        try:
+            item = ev.item
+            role = getattr(item, "role", "")
+            text = getattr(item, "text_content", None) or getattr(item, "content", "") or ""
+            if role != "assistant" or not isinstance(text, str) or not text.strip():
+                return
+            active = next(
+                (t.task_order for t in sess_state.state.tasks if not t.completed),
+                None,
+            )
+            sess_state.record_ai_turn(text, current_task=active)
+
+            # SAFETY NET — sometimes (especially after time-up wrap-up
+            # instruction) the LLM writes `end_roleplay`'s JSON arguments
+            # as TEXT in the chat bubble instead of using the structured
+            # tool-call API. When that happens, the tool never fires,
+            # `lesson.completed` never emits, and iOS sits on the
+            # roleplay screen forever with raw JSON noise. Detect the
+            # pattern, extract whatever scores we can, and force-fire
+            # `emit_lesson_completed` so the Result screen still appears.
+            if not sess_state.roleplay_end_triggered and _looks_like_end_roleplay_json(text):
+                log.warning(
+                    "[safety-net] assistant emitted end_roleplay JSON as "
+                    "TEXT instead of tool call — extracting + force-firing"
+                )
+                asyncio.create_task(_force_end_from_text(sess_state, ctx.room, text))
+        except Exception as e:  # noqa: BLE001
+            log.warning("conversation_item_added persist failed: %s", e)
+
+    # ── Timer watcher (port from demo) ───────────────────────────────
+    # Every 30s, check remaining time. At 0s, instruct the agent to wrap
+    # up. The agent's prompt makes it call end_roleplay after the goodbye.
+    async def _time_watcher():
+        while not sess_state.state.is_finished and not sess_state.roleplay_end_triggered:
+            await asyncio.sleep(30)
+            if sess_state.state.is_finished or sess_state.roleplay_end_triggered:
+                break
+            remaining = sess_state.state.time_remaining_seconds
+            if remaining <= 0:
+                log.info("[time] up — instructing agent to wrap up")
+                try:
+                    session.generate_reply(
+                        instructions=(
+                            "TIME IS UP. Stay IN CHARACTER and FIRST speak a "
+                            "warm, polite goodbye (1-2 sentences) that thanks "
+                            "the learner and wishes to see them again. AFTER "
+                            "the goodbye, INVOKE the end_roleplay tool with "
+                            "your evaluation scores via the structured "
+                            "function-call interface — do NOT write the JSON "
+                            "arguments as text in your message. Your visible "
+                            "message contains ONLY the goodbye sentence; the "
+                            "scores/highlights/suggestions go inside the tool "
+                            "call. Never call end_roleplay without the goodbye "
+                            "line first, and never type the JSON arguments out "
+                            "as chat text."
+                        )
+                    )
+                except Exception as e:  # noqa: BLE001
+                    log.warning("[time] generate_reply failed: %s", e)
+                break
+            elif remaining <= 60:
+                log.info("[time] %.0fs left — agent will be warned via check_tasks", remaining)
+
+    asyncio.create_task(_time_watcher())
+
+    # ── Kickoff: AI speaks the opening line ──────────────────────────
+    opening = sess_state.state.opening_line or "Hello!"
+    if sess_state.resuming:
+        kickoff_instructions = (
+            f"The learner is RESUMING this roleplay. Stay in character as "
+            f"{sess_state.state.ai_persona!r}. Give a brief 1-sentence "
+            f"'welcome back' line and naturally continue the conversation. "
+            f"Do NOT re-introduce the scenario."
+        )
+    else:
+        kickoff_instructions = (
+            f"Start the roleplay NOW. Speak this opening line in character "
+            f"as {sess_state.state.ai_persona!r}: \"{opening}\" "
+            f"Do NOT add explanation or meta-commentary."
+        )
+    log.info("[kickoff] firing generate_reply (resuming=%s)", sess_state.resuming)
+    try:
+        session.generate_reply(instructions=kickoff_instructions)
+    except Exception as e:  # noqa: BLE001
+        log.warning("[kickoff] generate_reply failed (%s) — falling back to say", e)
+        try:
+            session.say(opening, allow_interruptions=True)
+        except Exception as e2:  # noqa: BLE001
+            log.exception("[kickoff] say fallback also failed: %s", e2)
+
+
+def main() -> None:
+    cli.run_app(WorkerOptions(
+        entrypoint_fnc=entrypoint,
+        # Phải khớp với ROLEPLAY_AGENT_NAME backend constant.
+        agent_name="roleplay-agent",
+    ))
+
+
+if __name__ == "__main__":
+    main()

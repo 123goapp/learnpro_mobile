@@ -1,0 +1,1036 @@
+import { ChatRoleplayLivekitService } from '@modules/chat-roleplay-livekit/services/chat-roleplay-livekit.service';
+import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
+import { CoinService } from '@modules/coin/services/coin.service';
+import { EvaluationTypeEnum } from '@modules/evaluation/const/evaluation.const';
+import { EvaluationHistory } from '@modules/evaluation/entities/evalution-history.entity';
+import { EvaluationService } from '@modules/evaluation/services/evaluation.service';
+import { EvaluationHistoryService } from '@modules/evaluation/services/evalution-history.service';
+import {
+  UserProgressLearningLessonHistory,
+  UserType,
+} from '@modules/history/entities/history-progress-learning-lesson.entity';
+import { UserProgressHistory } from '@modules/history/entities/history-progress-learning.entity';
+import { LessonHistorySummary } from '@modules/history/entities/lesson-history.entity';
+import { LessonPartEnum } from '@modules/history/enums/lesson-part.enum';
+import { UserProgressLessonHistoryService } from '@modules/history/services/progress-lesson.service';
+import { WinstonLoggerService } from '@modules/logger/services/logger.service';
+import { OpenAIService } from '@modules/openai/services/openai.service';
+import { HistoryRoleplayLivekit } from '@modules/role-play-livekit/entities/history-roleplay-livekit.entity';
+import { Roleplay } from '@modules/role-play-livekit/entities/roleplay.entity';
+import { Speak } from '@modules/speaks/entities/speak.entity';
+import { SpeakProgressService } from '@modules/speaks/services/histories-speak.service';
+import { Step, StepType } from '@modules/step/entities/step.entity';
+import { HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { PronunciationAssessmentResult } from '@share/utils/evalution.utils';
+import { toIntDeep } from '@share/utils/format-int.utils';
+import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
+import { CacheKeyRegistry } from 'src/common/cache/cache-key.registry';
+import { CacheLockService } from 'src/common/cache/cache-lock.service';
+import { CacheTtlRegistry } from 'src/common/cache/cache-ttl.registry';
+import { CacheService } from 'src/common/cache/cache.service';
+import { Repository } from 'typeorm';
+import { LessonBundle } from '@modules/lessons/entities/lesson-bundle.entity';
+@Injectable()
+export class LessonsService {
+  constructor(
+    @InjectRepository(LessonBundle)
+    private readonly bundleRepo: Repository<LessonBundle>,
+    @InjectRepository(EvaluationHistory)
+    private readonly evalRepo: Repository<EvaluationHistory>,
+    @InjectRepository(UserProgressLearningLessonHistory)
+    private readonly learningHistoryRepo: Repository<UserProgressLearningLessonHistory>,
+    @InjectRepository(LessonHistorySummary)
+    private readonly lessonSummaryRepo: Repository<LessonHistorySummary>,
+    @InjectRepository(HistoryRoleplayLivekit)
+    private readonly roleplayHistoryRepo: Repository<HistoryRoleplayLivekit>,
+
+    @InjectRepository(Speak) private speakRepo: Repository<Speak>,
+    @InjectRepository(Roleplay) private roleplayRepo: Repository<Roleplay>,
+
+    private readonly cacheService: CacheService,
+    private readonly openaiService: OpenAIService,
+    private readonly logger: WinstonLoggerService,
+    private readonly evaluationHistoryService: EvaluationHistoryService,
+    private readonly evaluationService: EvaluationService,
+
+    private readonly chatRoleplayLivekitService: ChatRoleplayLivekitService,
+    private readonly speakProgressService: SpeakProgressService,
+    private readonly historiesLearningPathService: UserProgressLessonHistoryService,
+    private readonly cacheInvalidation: CacheInvalidationService,
+    private readonly cacheLockService: CacheLockService,
+    private readonly coinService: CoinService,
+  ) {}
+
+  async resetLesson(userId: string, lessonId: number) {
+    const lockKey = `lesson:reset:${userId}:${lessonId}`;
+    const acquired = await this.cacheLockService.acquire(lockKey, 15);
+
+    if (!acquired) {
+      throw new HttpException('RESET_LESSON_IN_PROGRESS', HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    try {
+      const lessonBundle = await this.bundleRepo.findOne({
+        where: { id: lessonId },
+        relations: ['roleplay', 'speak', 'learningLesson'],
+      });
+
+      if (!lessonBundle) {
+        throw new NotFoundException(`Lesson bundle not found: ${lessonId}`);
+      }
+
+      const stepResult: Record<string, boolean | string> = {};
+
+      if (lessonBundle.roleplay) {
+        await this.chatRoleplayLivekitService.resetProgress(userId, lessonBundle.roleplay.id);
+        stepResult.roleplayReset = true;
+      } else {
+        stepResult.roleplayReset = 'skip';
+      }
+
+      if (lessonBundle.speak) {
+        await this.speakProgressService.reset(lessonBundle.speak.id, userId);
+        stepResult.speakReset = true;
+      } else {
+        stepResult.speakReset = 'skip';
+      }
+
+      if (lessonBundle.learningLesson) {
+        try {
+          await this.historiesLearningPathService.deleteUserProgress({
+            userId,
+            lessonId: lessonBundle.learningLesson.id,
+          });
+          stepResult.learningReset = true;
+        } catch (error: unknown) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (
+            message.includes('Không tìm thấy tiến trình học cho bài học này') ||
+            message.includes(
+              'Không thể xoá tiến trình học: Không tìm thấy tiến trình học cho bài học này',
+            )
+          ) {
+            stepResult.learningReset = 'skip';
+          } else {
+            throw error;
+          }
+        }
+      } else {
+        stepResult.learningReset = 'skip';
+      }
+
+      const historiesLessonBundle = await this.lessonSummaryRepo.findOne({
+        where: {
+          userId,
+          lessonId,
+        },
+      });
+
+      if (historiesLessonBundle) {
+        historiesLessonBundle.completionPercentage = 0;
+        historiesLessonBundle.currentPart = LessonPartEnum.LEARNING;
+        historiesLessonBundle.completionStatus = null;
+        historiesLessonBundle.taskDone = 0;
+        historiesLessonBundle.vocabDone = 0;
+        await this.lessonSummaryRepo.save(historiesLessonBundle);
+        stepResult.lessonSummaryReset = true;
+      } else {
+        stepResult.lessonSummaryReset = 'skip';
+      }
+
+      await this.cacheService.del(CacheKeyRegistry.lessonResultRoleplay(userId, lessonId));
+      await this.cacheService.del(CacheKeyRegistry.lessonResultLearning(userId, lessonId));
+      await this.cacheService.del(CacheKeyRegistry.lessonResultSpeak(userId, lessonId));
+      await this.cacheService.del(CacheKeyRegistry.lessonResultOverall(userId, lessonId));
+      await this.cacheService.del(CacheKeyRegistry.lessonHistorySummary(userId, lessonId));
+      await this.cacheService.delByPattern(CacheKeyRegistry.lessonHistoryListPattern(userId));
+      stepResult.cacheCleared = true;
+
+      if (lessonBundle.learningLesson) {
+        await this.cacheInvalidation.invalidateLearning(userId, lessonBundle.learningLesson.id);
+        stepResult.learningCacheInvalidated = true;
+      } else {
+        stepResult.learningCacheInvalidated = 'skip';
+      }
+
+      return {
+        message: 'Delete Success',
+        data: stepResult,
+      };
+    } finally {
+      await this.cacheLockService.release(lockKey);
+    }
+  }
+
+  async getLessonDetail(lessonBundleId: number) {
+    const cacheKey = CacheKeyRegistry.lessonsBundleDetail(lessonBundleId);
+    const bundle = await this.cacheService.remember(
+      cacheKey,
+      CacheTtlRegistry.lessonResult(),
+      async () =>
+        await this.bundleRepo.findOne({
+          where: { id: lessonBundleId },
+          relations: [
+            'learningLesson',
+            'speak',
+            'speak.steps.speakContents',
+            'roleplay',
+            'roleplay.tasks',
+          ],
+        }),
+    );
+
+    if (!bundle) {
+      throw new NotFoundException(`Lesson bundle not found: ${lessonBundleId}`);
+    }
+
+    return {
+      learning: bundle.learningLesson ?? null,
+      speak: {
+        id: bundle.speak.id,
+        steps: bundle.speak.steps.map((step) => step.speakContents) ?? null,
+      },
+      roleplay: bundle.roleplay ?? null,
+    };
+  }
+
+  private avg(values: Array<number | null | undefined>, ignoreZero = false): number {
+    const filtered = values.filter((v) => typeof v === 'number' && !Number.isNaN(v)) as number[];
+    const usable = ignoreZero ? filtered.filter((v) => v > 0) : filtered;
+    if (usable.length === 0) return 0;
+    return usable.reduce((s, v) => s + v, 0) / usable.length;
+  }
+
+  private avgBy<T>(
+    items: T[],
+    getter: (item: T) => number | null | undefined,
+    ignoreZero = false,
+  ): number {
+    return this.avg(items.map(getter), ignoreZero);
+  }
+
+  private getGptNumber(
+    history: EvaluationHistory,
+    key: 'grammar_score' | 'vocab_score' | 'comm_score',
+  ) {
+    const gpt = (history.evaluationResult as Record<string, unknown>)?.gpt_eval as
+      | { grammar_score?: number; vocab_score?: number; comm_score?: number }
+      | undefined;
+    return gpt?.[key] ?? 0;
+  }
+
+  private extractWordScores(raw?: PronunciationAssessmentResult | null) {
+    const words = raw?.NBest?.[0]?.Words ?? [];
+    return words
+      .map((w) => ({
+        word: w.Word ?? '',
+        accuracyScore: typeof w.AccuracyScore === 'number' ? w.AccuracyScore : null,
+        errorType: w.ErrorType ?? null,
+      }))
+      .filter((w) => w.word);
+  }
+
+  private extractLowPronWords(
+    history: EvaluationHistory,
+    threshold = 50,
+  ): Array<{
+    word: string;
+    accuracyScore: number | null;
+    errorType: string | null;
+    pronScore: number | null;
+    sentence: string | null;
+    historyId: string;
+    createdAt: Date;
+  }> {
+    const raw = history.rawAssessmentResponse as PronunciationAssessmentResult | null | undefined;
+    const wordScores = this.extractWordScores(raw);
+    const pronScore =
+      typeof history.pronunciationScore === 'number' ? history.pronunciationScore : null;
+    const sentence = history.referenceText ?? history.recognizedText ?? null;
+    return wordScores
+      .filter((w) => typeof w.accuracyScore === 'number' && w.accuracyScore < threshold && w.word)
+      .map((w) => ({
+        word: w.word,
+        accuracyScore: w.accuracyScore,
+        errorType: w.errorType,
+        pronScore,
+        sentence,
+        historyId: history.id,
+        createdAt: history.createdAt,
+      }));
+  }
+
+  private mapHistoryItem(history: EvaluationHistory) {
+    const raw = history.rawAssessmentResponse as PronunciationAssessmentResult | null | undefined;
+    const wordScores = this.extractWordScores(raw);
+    return {
+      id: history.id,
+      evaluationType: history.evaluationType,
+      stepType: history.stepType ?? null,
+      wordId: history.wordId ?? null,
+      referenceText: history.referenceText ?? null,
+      recognizedText: history.recognizedText ?? null,
+      sentence: history.referenceText ?? history.recognizedText ?? null,
+      totalScore: history.finalScore ?? history.pronunciationScore ?? 0,
+      wordScores,
+      createdAt: history.createdAt,
+    };
+  }
+
+  async getContinueLessonBundle(lessonBundleId: number, userId: string) {
+    const bundle = await this.bundleRepo.findOne({
+      where: { id: lessonBundleId },
+      relations: ['learningLesson'],
+    });
+    if (!bundle?.learningLesson?.id) {
+      throw new NotFoundException(`Lesson bundle not found: ${lessonBundleId}`);
+    }
+
+    const allHistories = await this.evalRepo
+      .createQueryBuilder('h')
+      .select([
+        'h.id',
+        'h.evaluationType',
+        'h.stepType',
+        'h.wordId',
+        'h.referenceText',
+        'h.recognizedText',
+        'h.finalScore',
+        'h.pronunciationScore',
+        'h.rawAssessmentResponse',
+        'h.createdAt',
+      ])
+      .where('h.userId = :userId', { userId })
+      .andWhere('h.lessonId = :lessonId', { lessonId: bundle.learningLesson.id })
+      .andWhere('h.evaluationType IN (:...types)', {
+        types: [EvaluationTypeEnum.LEARNING, EvaluationTypeEnum.SPEAK, EvaluationTypeEnum.ROLEPLAY],
+      })
+      .orderBy('h.createdAt', 'DESC')
+      .getMany();
+
+    const histories = allHistories.filter((h) => h.evaluationType === EvaluationTypeEnum.LEARNING);
+    const speakHistories = allHistories.filter(
+      (h) => h.evaluationType === EvaluationTypeEnum.SPEAK,
+    );
+    const roleplayHistories = allHistories.filter(
+      (h) => h.evaluationType === EvaluationTypeEnum.ROLEPLAY,
+    );
+
+    const learningItems = histories.map((h) => this.mapHistoryItem(h));
+    const speakItems = speakHistories.map((h) => this.mapHistoryItem(h));
+    const roleplayItems = roleplayHistories.map((h) => this.mapHistoryItem(h));
+
+    return {
+      lessonBundleId,
+      lessonId: bundle.learningLesson.id,
+      learning: {
+        totalScore: this.avgBy(histories, (h) => h.finalScore),
+        items: learningItems,
+      },
+      speak: {
+        totalScore: this.avgBy(speakHistories, (h) => h.finalScore),
+        items: speakItems,
+      },
+      roleplay: {
+        totalScore: this.avgBy(roleplayHistories, (h) => h.finalScore),
+        items: roleplayItems,
+      },
+    };
+  }
+
+  private percent(done: number, total: number): number {
+    if (!total) return 0;
+    return (done / total) * 100;
+  }
+
+  private rowCountMap<T extends string>(
+    rows: Array<{ type: T; cnt: string | number }>,
+  ): Partial<Record<T, number>> {
+    return rows.reduce<Partial<Record<T, number>>>((acc, row) => {
+      acc[row.type] = Number(row.cnt ?? 0);
+      return acc;
+    }, {});
+  }
+
+  private async buildLearningResult(lessonBundleId: number, userId: string) {
+    const bundle = await this.bundleRepo.findOne({
+      where: { id: lessonBundleId },
+      relations: ['learningLesson'],
+    });
+
+    if (!bundle?.learningLesson?.id) {
+      throw new NotFoundException(`Lesson bundle not found: ${lessonBundleId}`);
+    }
+
+    const lessonId = bundle.learningLesson.id;
+
+    // Score sources (CRITICAL — see also `tests/.../learning.service.spec.ts`):
+    //
+    // The previous query joined `user_progress_learning_lesson_history.step`
+    // against `steps.id` to count "correct" turns. The Python LearnPath
+    // agent doesn't populate `h.step` as an FK (it stores a logical step
+    // counter), and never sets `h.isCorrect=true`, so that join returned 0
+    // rows and Grammar/Vocabulary on the Result screen were always 0.
+    //
+    // The agent DOES write authoritative score data to `evaluation_histories`
+    // every time the `record_attempt` tool fires:
+    //   - step_type = 'vocabulary' for vocab attempts
+    //   - step_type = 'blank'      for fill-blank attempts
+    //   - final_score = 85-95 if correct+first-try, 70-80 if correct+retry,
+    //                   30-50 if wrong  (see agent_main.py:record_attempt)
+    //
+    // We use final_score >= 70 as the "correct" threshold (matches the
+    // demo's `correct && first_attempt` check on attempt_log).
+    const ATTEMPT_STEP_TYPES = ['vocabulary', 'blank'];
+
+    const evalCountRows = await this.evalRepo
+      .createQueryBuilder('h')
+      .where('h.userId = :userId', { userId })
+      .andWhere('h.lessonId = :lessonId', { lessonId })
+      .andWhere('h.evaluationType = :type', { type: EvaluationTypeEnum.LEARNING })
+      .andWhere('h.stepType IN (:...stepTypes)', { stepTypes: ATTEMPT_STEP_TYPES })
+      .select('h.stepType', 'stepType')
+      .addSelect('COUNT(*)', 'total')
+      .addSelect("COUNT(*) FILTER (WHERE h.finalScore >= 70)", 'correct')
+      .groupBy('h.stepType')
+      .getRawMany<{ stepType: string; total: string; correct: string }>();
+
+    const histories = await this.evalRepo.find({
+      where: {
+        userId,
+        lessonId,
+        evaluationType: EvaluationTypeEnum.LEARNING,
+      },
+      select: {
+        id: true,
+        finalScore: true,
+        createdAt: true,
+      },
+      order: { createdAt: 'DESC' },
+    });
+
+    const vocabAggr = evalCountRows.find((r) => r.stepType === 'vocabulary');
+    const blankAggr = evalCountRows.find((r) => r.stepType === 'blank');
+
+    const percentVocabs = vocabAggr
+      ? this.percent(Number(vocabAggr.correct), Number(vocabAggr.total))
+      : 0;
+    const percentGrammar = blankAggr
+      ? this.percent(Number(blankAggr.correct), Number(blankAggr.total))
+      : 0;
+
+    const previousHistories = histories.slice(1);
+
+    const averageScore = histories.length ? this.avgBy(histories, (h) => h.finalScore) : 0;
+
+    const previousAverageScore = previousHistories.length
+      ? this.avgBy(previousHistories, (h) => h.finalScore)
+      : null;
+
+    const history = this.evaluationHistoryService.buildHistory({
+      userId: userId,
+      lessonId: bundle.learningLesson.id,
+      evaluationType: EvaluationTypeEnum.LEARNING,
+      finalScore: averageScore,
+      evaluationResult: { grammar_score: percentGrammar, vocab_score: percentVocabs },
+    });
+
+    this.evaluationService.fireAndForgetSave(history, userId, bundle.learningLesson.id);
+
+    return {
+      lessonBundleId,
+      lessonId,
+      averageScore,
+      averageSkillScores: [
+        {
+          skill: 'grammar',
+          score: percentGrammar,
+        },
+        {
+          skill: 'vocabulary',
+          score: percentVocabs,
+        },
+      ],
+      deltaAverageScore: previousAverageScore !== null ? averageScore - previousAverageScore : null,
+      // deltaAverageScore: 11,
+    };
+  }
+
+  async getLearningResult(lessonBundleId: number, userId: string) {
+    const cacheKey = CacheKeyRegistry.lessonResultLearning(userId, lessonBundleId);
+    return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () =>
+      this.buildLearningResult(lessonBundleId, userId),
+    );
+  }
+
+  private buildLearningSummaryPrompt(result: {
+    averageScore: number;
+    averageSkillScores: Array<{ skill: string; score: number }>;
+    deltaAverageScore: number | null;
+  }): string {
+    const averageGrammar =
+      result.averageSkillScores.find((item) => item.skill === 'grammar')?.score ?? 0;
+    const averageVocabulary =
+      result.averageSkillScores.find((item) => item.skill === 'vocabulary')?.score ?? 0;
+    return `
+Bạn là giáo viên tiếng Anh. Hãy viết nhận xét tổng quan ngắn gọn cho học viên dựa trên điểm Learning.
+
+Thông tin:
+- averageScore: ${result.averageScore}
+- averageGrammar: ${averageGrammar}
+- averageVocabulary: ${averageVocabulary}
+- deltaAverageScore: ${result.deltaAverageScore}
+
+Yêu cầu:
+- Viết bằng tiếng Việt (1-2 câu, dùng từ "bạn").
+- Nhấn mạnh xu hướng tăng/giảm nếu có.
+- Đưa 1 gợi ý cải thiện cụ thể.
+`.trim();
+  }
+
+  async getLearningResultStream(
+    lessonBundleId: number,
+    userId: string,
+    stream: {
+      onEvaluation: (payload: Record<string, unknown>) => void;
+      onCommentToken: (token: string) => void;
+      onCommentDone: (payload: { comment: string; evaluation: Record<string, unknown> }) => void;
+    },
+  ) {
+    const result = toIntDeep(await this.buildLearningResult(lessonBundleId, userId));
+    stream.onEvaluation(result);
+
+    const prompt = this.buildLearningSummaryPrompt({
+      averageScore: result.averageScore,
+      averageSkillScores: [
+        {
+          skill: 'vocabulary',
+          score: result.averageSkillScores[1].score,
+        },
+        {
+          skill: 'grammar',
+          score: result.averageSkillScores[0].score,
+        },
+      ],
+      deltaAverageScore: result.deltaAverageScore,
+    });
+    try {
+      const comment = await this.openaiService.streamPrompt(prompt, {
+        temperature: 0.2,
+        max_completion_tokens: 200,
+        onToken: stream.onCommentToken,
+      });
+      stream.onCommentDone({ comment, evaluation: result });
+    } catch (err) {
+      this.logger.error(
+        `[LearningResult] OpenAI summary failed: ${err instanceof Error ? err.message : String(err)}`,
+        err instanceof Error ? (err.stack ?? err.message) : String(err),
+      );
+      stream.onCommentDone({ comment: '', evaluation: result });
+    }
+  }
+
+  async getSpeakResult(lessonBundleId: number, userId: string) {
+    // const cacheKey = CacheKeyRegistry.lessonResultSpeak(userId, lessonBundleId);
+    // return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () => {
+    const bundle = await this.speakRepo.findOne({
+      where: { id: lessonBundleId },
+    });
+    if (!bundle?.id) {
+      throw new NotFoundException(`Lesson bundle not found: ${lessonBundleId}`);
+    }
+
+    const histories = await this.evalRepo
+      .createQueryBuilder('h')
+      .select([
+        'h.id',
+        'h.finalScore',
+        'h.fluencyScore',
+        'h.pronunciationScore',
+        'h.prosodyScore',
+        'h.completenessScore',
+        'h.evaluationResult',
+        'h.rawAssessmentResponse',
+        'h.referenceText',
+        'h.createdAt',
+      ])
+      .where('h.userId = :userId', { userId })
+      .andWhere('h.lessonId = :lessonId', { lessonId: bundle.id })
+      .andWhere('h.evaluationType = :type', { type: EvaluationTypeEnum.SPEAK })
+      .orderBy('h.createdAt', 'DESC')
+      .getMany();
+
+    const previousHistories = histories.slice(1);
+    const averageScore = this.avgBy(histories, (h) => h.finalScore);
+    const averageFluency = this.avgBy(histories, (h) => h.fluencyScore);
+    const averageAccuracy = this.avgBy(histories, (h) => h.pronunciationScore);
+    const averageProsody = this.avgBy(histories, (h) => h.prosodyScore);
+    const averageComScore = this.avgBy(histories, (h) => h.completenessScore);
+    const previousAverageScore = this.avgBy(previousHistories, (h) => h.finalScore);
+    const hasPrevious = previousHistories.length > 0;
+    const lowPronWords = histories.map((h) => {
+      const wordScores = this.extractWordScores(
+        h.rawAssessmentResponse as PronunciationAssessmentResult | null | undefined,
+      );
+      return {
+        referenceText: h.referenceText ?? null,
+        pronunciationScore: typeof h.pronunciationScore === 'number' ? h.pronunciationScore : null,
+        evaluationResult: wordScores,
+      };
+    });
+    return {
+      lessonBundleId,
+      lessonId: bundle.id,
+      averageScore,
+      averageSkillScores: [
+        { skill: 'fluency', score: averageFluency },
+        { skill: 'pronunciation', score: averageAccuracy },
+        { skill: 'prosody', score: averageProsody },
+        { skill: 'communication', score: averageComScore },
+      ],
+      previousAverageScore: hasPrevious ? previousAverageScore : null,
+      deltaAverageScore: hasPrevious ? averageScore - previousAverageScore : null,
+      // deltaAverageScore: 11,
+      lowPronWords,
+    };
+    // });
+  }
+
+  async getDemoResult(userId: string) {
+    const cacheKey = CacheKeyRegistry.lessonResultDemo(userId);
+
+    const histories = await this.evalRepo.find({
+      where: {
+        userId,
+        evaluationType: EvaluationTypeEnum.DEMO,
+      },
+      order: { createdAt: 'DESC' },
+    });
+
+    this.logger.log(`[DemoResult] userId=${userId} fetchedHistories=${histories.length}`);
+
+    const averageScore = this.avgBy(histories, (h) => h.finalScore);
+    const averageFluency = this.avgBy(histories, (h) => h.fluencyScore);
+    const averageAccuracy = this.avgBy(histories, (h) => h.pronunciationScore);
+    const averageProsody = this.avgBy(histories, (h) => h.prosodyScore);
+    const averageGrammar = this.avgBy(
+      histories,
+      (h) => this.getGptNumber(h, 'grammar_score'),
+      true,
+    );
+    const averageCom = this.avgBy(histories, (h) => h.completenessScore);
+
+    const result = {
+      lessonId: 0,
+      averageScore,
+      averageSkillScores: [
+        { skill: 'fluency', score: averageFluency },
+        { skill: 'pronunciation', score: averageAccuracy },
+        { skill: 'prosody', score: averageProsody },
+        { skill: 'grammar', score: averageGrammar },
+        { skill: 'completenessScore', score: averageCom },
+        { skill: 'communication', score: averageCom },
+      ],
+      histories: histories.map((h) => ({
+        referenceText: h.referenceText || h.recognizedText || null,
+        finalScore: h.finalScore ?? 0,
+        evaluationResult: h.evaluationResult,
+      })),
+      sentences: histories.length,
+    };
+
+    if (histories.length > 0) {
+      await this.cacheService.set(cacheKey, result, CacheTtlRegistry.lessonResult());
+      const deleted = await this.evalRepo.delete({
+        userId,
+        evaluationType: EvaluationTypeEnum.DEMO,
+      });
+      this.logger.log(
+        `[DemoResult] userId=${userId} cached=true deletedRows=${deleted.affected ?? 0}`,
+      );
+    } else {
+      this.logger.warn(`[DemoResult] userId=${userId} no-demo-history`);
+    }
+
+    return result;
+  }
+
+  private buildRoleplaySummaryPrompt(result: {
+    averageScore: number;
+    averageSkillScores: Array<{ skill: string; score: number }>;
+    deltaAverageScore: number | null;
+  }): string {
+    const skillScore = (skill: string) =>
+      result.averageSkillScores.find((item) => item.skill === skill)?.score ?? 0;
+
+    return `
+Bạn là giáo viên tiếng Anh. Hãy viết nhận xét tổng quan ngắn gọn cho học viên dựa trên điểm Roleplay.
+
+Thông tin:
+- averageScore: ${result.averageScore}
+- fluency: ${skillScore('fluency')}
+- pronunciation: ${skillScore('pronunciation')}
+- prosody: ${skillScore('prosody')}
+- grammar: ${skillScore('grammar')}
+- communication: ${skillScore('communication')}
+- deltaAverageScore: ${result.deltaAverageScore}
+
+Yêu cầu:
+- Viết bằng tiếng Việt (1-2 câu, dùng từ "bạn").
+- Nhấn mạnh xu hướng tăng/giảm nếu có.
+- Đưa 1 gợi ý cải thiện cụ thể.
+`.trim();
+  }
+
+  async getRoleplayResult(lessonBundleId: number, userId: string) {
+    const cacheKey = CacheKeyRegistry.lessonResultRoleplay(userId, lessonBundleId);
+    return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () => {
+      const bundle = await this.roleplayRepo.findOne({
+        where: { id: lessonBundleId },
+      });
+      if (!bundle.id) {
+        throw new NotFoundException(`Lesson bundle not found: ${lessonBundleId}`);
+      }
+
+      const histories = await this.evalRepo.find({
+        where: {
+          userId,
+          lessonId: bundle.id,
+          evaluationType: EvaluationTypeEnum.ROLEPLAY,
+        },
+        order: { createdAt: 'DESC' },
+      });
+
+      const previousHistories = histories.slice(1);
+      const averageScore = this.avgBy(histories, (h) => h.finalScore);
+      const averageFluency = this.avgBy(histories, (h) => h.fluencyScore);
+      const averageAccuracy = this.avgBy(histories, (h) => h.pronunciationScore);
+      const averageProsody = this.avgBy(histories, (h) => h.prosodyScore);
+      const averageGrammar = this.avgBy(
+        histories,
+        (h) => this.getGptNumber(h, 'grammar_score'),
+        true,
+      );
+      const averageCom = this.avgBy(histories, (h) => h.completenessScore);
+
+      const previousAverageScore = this.avgBy(previousHistories, (h) => h.finalScore);
+      const hasPrevious = previousHistories.length > 0;
+
+      const result = {
+        lessonBundleId,
+        lessonId: bundle.id,
+        averageScore,
+        averageSkillScores: [
+          { skill: 'fluency', score: averageFluency },
+          { skill: 'pronunciation', score: averageAccuracy },
+          { skill: 'prosody', score: averageProsody },
+          { skill: 'grammar', score: averageGrammar },
+          { skill: 'communication', score: averageCom },
+        ],
+        previousAverageScore: hasPrevious ? previousAverageScore : null,
+        deltaAverageScore: hasPrevious ? averageScore - previousAverageScore : null,
+        histories: histories.map((h) => ({
+          id: h.id,
+          finalScore: h.finalScore ?? 0,
+          createdAt: h.createdAt,
+        })),
+      };
+
+      const prompt = this.buildRoleplaySummaryPrompt({
+        averageScore: result.averageScore,
+        averageSkillScores: result.averageSkillScores,
+        deltaAverageScore: result.deltaAverageScore,
+      });
+
+      try {
+        const comment = await this.openaiService.callPrompt(prompt, {
+          temperature: 0.2,
+          max_completion_tokens: 200,
+        });
+        return { ...result, comment };
+      } catch (err) {
+        this.logger.error(
+          `[RoleplayResult] OpenAI summary failed: ${err instanceof Error ? err.message : String(err)}`,
+          err instanceof Error ? (err.stack ?? err.message) : String(err),
+        );
+        return { ...result, comment: '' };
+      }
+    });
+  }
+
+  async getOverallResult(lessonBundleId: number, userId: string) {
+    const cacheKey = CacheKeyRegistry.lessonResultOverall(userId, lessonBundleId);
+    return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () => {
+      const bundle = await this.bundleRepo.findOne({
+        where: { id: lessonBundleId },
+        select: ['id', 'learningLessonId', 'roleplayId', 'speakId'], // thêm speakId
+      });
+      if (!bundle?.learningLessonId) {
+        throw new NotFoundException(`Lesson bundle not found: ${lessonBundleId}`);
+      }
+
+      const allHistories = await this.evalRepo
+        .createQueryBuilder('h')
+        .select([
+          'h.id',
+          'h.evaluationType',
+          'h.finalScore',
+          'h.fluencyScore',
+          'h.pronunciationScore',
+          'h.prosodyScore',
+          'h.evaluationResult',
+          'h.referenceText',
+          'h.recognizedText',
+          'h.createdAt',
+        ])
+        .where('h.userId = :userId', { userId })
+        .andWhere(
+          `(
+      (h.evaluationType = :learning AND h.lessonId = :learningLessonId)
+      OR (h.evaluationType = :speak AND h.lessonId = :speakId)
+      OR (h.evaluationType = :roleplay AND h.lessonId = :roleplayId)
+    )`,
+          {
+            learning: EvaluationTypeEnum.LEARNING,
+            speak: EvaluationTypeEnum.SPEAK,
+            roleplay: EvaluationTypeEnum.ROLEPLAY,
+            learningLessonId: bundle.learningLessonId,
+            speakId: bundle.speakId ?? 0,
+            roleplayId: bundle.roleplayId ?? 0,
+          },
+        )
+        .orderBy('h.createdAt', 'DESC')
+        .getMany();
+
+      const previousHistories = allHistories.slice(1);
+
+      const learningHistories = allHistories.filter(
+        (h) => h.evaluationType === EvaluationTypeEnum.LEARNING,
+      );
+      const speakHistories = allHistories.filter(
+        (h) => h.evaluationType === EvaluationTypeEnum.SPEAK,
+      );
+      const roleplayHistories = allHistories.filter(
+        (h) => h.evaluationType === EvaluationTypeEnum.ROLEPLAY,
+      );
+
+      const previousLearningHistories = previousHistories.filter(
+        (h) => h.evaluationType === EvaluationTypeEnum.LEARNING,
+      );
+      const previousSpeakHistories = previousHistories.filter(
+        (h) => h.evaluationType === EvaluationTypeEnum.SPEAK,
+      );
+      const previousRoleplayHistories = previousHistories.filter(
+        (h) => h.evaluationType === EvaluationTypeEnum.ROLEPLAY,
+      );
+
+      const learningAvg = this.avg(learningHistories.map((h) => h.finalScore));
+      const speakAvg = this.avg(speakHistories.map((h) => h.finalScore));
+      const roleplayAvg = this.avg(roleplayHistories.map((h) => h.finalScore));
+
+      const previousLearningAvg = this.avg(previousLearningHistories.map((h) => h.finalScore));
+      const previousSpeakAvg = this.avg(previousSpeakHistories.map((h) => h.finalScore));
+      const previousRoleplayAvg = this.avg(previousRoleplayHistories.map((h) => h.finalScore));
+
+      const vocabCompleted = await this.learningHistoryRepo
+        .createQueryBuilder('h')
+        .innerJoin(UserProgressHistory, 'p', 'p.id = h.userProgressHistoryId')
+        .innerJoin(Step, 's', 's.id = h.step')
+        .where('p.userId = :userId', { userId })
+        .andWhere('p.lessonId = :lessonId', { lessonId: bundle.learningLessonId })
+        .andWhere('h.userType = :userType', { userType: UserType.AI })
+        .andWhere('h.isCorrect = :isCorrect', { isCorrect: true })
+        .andWhere('h.attemptNumber <= :attempt', { attempt: 3 })
+        .andWhere('s.type = :type', { type: StepType.VOCABULARY })
+        .select('COUNT(DISTINCT h.step)', 'cnt')
+        .getRawOne<{ cnt: string }>();
+
+      const roleplayId = bundle.roleplayId ?? 0;
+      const roleplayTasksRaw = await this.roleplayHistoryRepo
+        .createQueryBuilder('h')
+        .select('COALESCE(MAX(cardinality(h.tasks)), 0)', 'max')
+        .where('h.userId = :userId', { userId })
+        .andWhere('h.roleplayId = :roleplayId', { roleplayId })
+        .getRawOne<{ max: string }>();
+      const totalTasksCompleted = Number(roleplayTasksRaw?.max ?? 0);
+
+      const lessonSummary = await this.lessonSummaryRepo.findOne({
+        where: { userId, lessonId: bundle.learningLessonId },
+        select: ['completionPercentage'],
+      });
+
+      const averageTabScore = this.avg([learningAvg, speakAvg, roleplayAvg], true);
+      const previousAverageTabScore = this.avg(
+        [previousLearningAvg, previousSpeakAvg, previousRoleplayAvg],
+        true,
+      );
+      const averageFluency = this.avg(allHistories.map((h) => h.fluencyScore));
+      const averagePronunciation = this.avg(allHistories.map((h) => h.pronunciationScore));
+      const averageGrammar = this.avg(
+        allHistories.map((h) => this.getGptNumber(h, 'grammar_score')),
+        true,
+      );
+      const averageCom = this.avg(
+        allHistories.map((h) => this.getGptNumber(h, 'comm_score')),
+        true,
+      );
+      const averageVocabulary = this.avg(
+        allHistories.map((h) => this.getGptNumber(h, 'vocab_score')),
+        true,
+      );
+
+      const previousAverageFluency = this.avg(previousHistories.map((h) => h.fluencyScore));
+      const previousAveragePronunciation = this.avg(
+        previousHistories.map((h) => h.pronunciationScore),
+      );
+      const previousAverageGrammar = this.avg(
+        previousHistories.map((h) => this.getGptNumber(h, 'grammar_score')),
+        true,
+      );
+      const previousAverageCom = this.avg(
+        previousHistories.map((h) => this.getGptNumber(h, 'comm_score')),
+        true,
+      );
+      const previousAverageVocabulary = this.avg(
+        previousHistories.map((h) => this.getGptNumber(h, 'vocab_score')),
+        true,
+      );
+
+      const hasPrevious = previousHistories.length > 0;
+
+      return {
+        lessonBundleId,
+        lessonId: bundle.learningLessonId,
+        averageTabScore,
+        averageSkillScores: [
+          { skill: 'fluency', score: averageFluency },
+          { skill: 'pronunciation', score: averagePronunciation },
+          { skill: 'grammar', score: averageGrammar },
+          { skill: 'communication', score: averageCom },
+          { skill: 'vocabulary', score: averageVocabulary },
+        ],
+        previousAverageTabScore: hasPrevious ? previousAverageTabScore : null,
+        previousSkillScores: hasPrevious
+          ? [
+              { skill: 'fluency', score: previousAverageFluency },
+              { skill: 'pronunciation', score: previousAveragePronunciation },
+              { skill: 'grammar', score: previousAverageGrammar },
+              { skill: 'communication', score: previousAverageCom },
+              { skill: 'vocabulary', score: previousAverageVocabulary },
+            ]
+          : null,
+        deltaAverageTabScore: hasPrevious ? averageTabScore - previousAverageTabScore : null,
+        // deltaAverageTabScore: 11,
+        deltaSkillScores: hasPrevious
+          ? [
+              { skill: 'fluency', score: averageFluency - previousAverageFluency },
+              {
+                skill: 'pronunciation',
+                score: averagePronunciation - previousAveragePronunciation,
+              },
+              { skill: 'grammar', score: averageGrammar - previousAverageGrammar },
+              { skill: 'communication', score: averageCom - previousAverageCom },
+              { skill: 'vocabulary', score: averageVocabulary - previousAverageVocabulary },
+            ]
+          : null,
+        tabAverages: [
+          { evaluationType: EvaluationTypeEnum.LEARNING, finalScore: learningAvg },
+          { evaluationType: EvaluationTypeEnum.SPEAK, finalScore: speakAvg },
+          { evaluationType: EvaluationTypeEnum.ROLEPLAY, finalScore: roleplayAvg },
+        ],
+        totalVocabularyCompleted: Number(vocabCompleted?.cnt ?? 0),
+        totalTasksCompleted,
+        completionPercentage: lessonSummary?.completionPercentage ?? 0,
+      };
+    });
+  }
+
+  private buildOverallSummaryPrompt(result: {
+    averageTabScore: number;
+    averageSkillScores: Array<{ skill: string; score: number }>;
+    previousAverageTabScore: number | null;
+    previousSkillScores: Array<{ skill: string; score: number }> | null;
+    deltaAverageTabScore: number | null;
+    deltaSkillScores: Array<{ skill: string; score: number }> | null;
+    tabAverages: Array<{ evaluationType: EvaluationTypeEnum; finalScore: number }>;
+    totalVocabularyCompleted: number;
+    totalTasksCompleted: number;
+    completionPercentage: number;
+  }): string {
+    const skillScore = (skill: string) =>
+      result.averageSkillScores.find((item) => item.skill === skill)?.score ?? 0;
+    const previousSkillScore = (skill: string) =>
+      result.previousSkillScores?.find((item) => item.skill === skill)?.score ?? null;
+    const deltaSkillScore = (skill: string) =>
+      result.deltaSkillScores?.find((item) => item.skill === skill)?.score ?? null;
+    const tabScore = (type: EvaluationTypeEnum) =>
+      result.tabAverages.find((item) => item.evaluationType === type)?.finalScore ?? 0;
+
+    return `
+Bạn là giáo viên tiếng Anh. Hãy viết nhận xét tổng quan ngắn gọn cho học viên dựa trên kết quả toàn bộ lesson.
+
+Thông tin:
+- averageTabScore: ${result.averageTabScore}
+- previousAverageTabScore: ${result.previousAverageTabScore}
+- deltaAverageTabScore: ${result.deltaAverageTabScore}
+- learningScore: ${tabScore(EvaluationTypeEnum.LEARNING)}
+- speakScore: ${tabScore(EvaluationTypeEnum.SPEAK)}
+- roleplayScore: ${tabScore(EvaluationTypeEnum.ROLEPLAY)}
+- fluency: ${skillScore('fluency')} | previous: ${previousSkillScore('fluency')} | delta: ${deltaSkillScore('fluency')}
+- pronunciation: ${skillScore('pronunciation')} | previous: ${previousSkillScore('pronunciation')} | delta: ${deltaSkillScore('pronunciation')}
+- grammar: ${skillScore('grammar')} | previous: ${previousSkillScore('grammar')} | delta: ${deltaSkillScore('grammar')}
+- communication: ${skillScore('communication')} | previous: ${previousSkillScore('communication')} | delta: ${deltaSkillScore('communication')}
+- vocabulary: ${skillScore('vocabulary')} | previous: ${previousSkillScore('vocabulary')} | delta: ${deltaSkillScore('vocabulary')}
+- totalVocabularyCompleted: ${result.totalVocabularyCompleted}
+- totalTasksCompleted: ${result.totalTasksCompleted}
+- completionPercentage: ${result.completionPercentage}
+
+Yêu cầu:
+- Viết bằng tiếng Việt (1-2 câu, dùng từ "bạn").
+- Nhận xét điểm mạnh và điểm cần cải thiện rõ ràng.
+- Nếu có delta, nhấn mạnh xu hướng tăng/giảm đáng chú ý.
+- Đưa 1 gợi ý luyện tập cụ thể cho bước tiếp theo.
+`.trim();
+  }
+
+  async getOverallResultStream(
+    lessonBundleId: number,
+    userId: string,
+    stream: {
+      onEvaluation: (payload: Record<string, unknown>) => void;
+      onCommentToken: (token: string) => void;
+      onCommentDone: (payload: { comment: string; evaluation: Record<string, unknown> }) => void;
+    },
+  ) {
+    const result = toIntDeep(await this.getOverallResult(lessonBundleId, userId)) as Record<
+      string,
+      unknown
+    >;
+
+    const completionPercentage = Number(result?.completionPercentage ?? 0);
+    if (completionPercentage === 100) {
+      await this.coinService.applyBySource(userId, CoinTransactionSource.COMPLETE_ALL_TABS);
+    }
+
+    stream.onEvaluation(result);
+
+    const prompt = this.buildOverallSummaryPrompt(
+      result as unknown as Parameters<typeof this.buildOverallSummaryPrompt>[0],
+    );
+    try {
+      const comment = await this.openaiService.streamPrompt(prompt, {
+        temperature: 0.2,
+        max_completion_tokens: 220,
+        onToken: stream.onCommentToken,
+      });
+      stream.onCommentDone({ comment, evaluation: result });
+    } catch (err) {
+      this.logger.error(
+        `[OverallResult] OpenAI summary failed: ${err instanceof Error ? err.message : String(err)}`,
+        err instanceof Error ? (err.stack ?? err.message) : String(err),
+      );
+      stream.onCommentDone({ comment: '', evaluation: result });
+    }
+  }
+}

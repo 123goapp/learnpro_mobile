@@ -1,0 +1,1947 @@
+import { AzurePronunciationService } from '@modules/azure-pronunciation/services/azure-pronunciation.service';
+import {
+  UserProgressLearningLessonHistory,
+  UserType,
+} from '@modules/history/entities/history-progress-learning-lesson.entity';
+import { UserProgressHistory } from '@modules/history/entities/history-progress-learning.entity';
+import { HistoriesLearningPathService } from '@modules/history/services/histories-learning.service';
+import { LearningLesson } from '@modules/learning/entities/lesson.entity';
+import { WinstonLoggerService } from '@modules/logger/services/logger.service';
+import { OpenAIService } from '@modules/openai/services/openai.service';
+import { Profile } from '@modules/profile/entities/profile.entity';
+import { ProfileLevelService } from '@modules/profile-level/services/profile-level.service';
+import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
+import { CoinService } from '@modules/coin/services/coin.service';
+import { User } from '@modules/user/entities/user.entity';
+import { HistoryRoleplayLivekit } from '@modules/role-play-livekit/entities/history-roleplay-livekit.entity';
+import {
+  ProgressRoleplayLivekit,
+  UserType as RoleplayProgressUserType,
+} from '@modules/role-play-livekit/entities/progress-roleplay-livekit.entity';
+import {
+  Roleplay,
+  TypeRoleplayLearning,
+} from '@modules/role-play-livekit/entities/roleplay.entity';
+import { ProgressSpeak } from '@modules/speaks/entities/progress-speak.entity';
+import { Speak, TypeSpeak } from '@modules/speaks/entities/speak.entity';
+import { SpeaksService } from '@modules/speaks/services/speaks.service';
+import { Step, StepType } from '@modules/step/entities/step.entity';
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { downloadVoiceUrlToBuffer } from '@share/utils/download-wav.utils';
+import {
+  calculateCommunicationScore,
+  calculateCompletionRate,
+  calculateFluencyScore,
+  calculateGrammarScore,
+  calculateGrammarTab1Score,
+  calculatePronunciationScore,
+  calculateTab1Score,
+  calculateVocabAccuracy,
+  calculateVocabularyScore,
+  evaluatePronunciationByMode,
+  mappingLevel,
+  PronunciationAssessmentResult,
+} from '@share/utils/evalution.utils';
+import { toIntDeep } from '@share/utils/format-int.utils';
+import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
+import { API_MESSAGE } from 'src/common/constants/api-message.constant';
+import { Level } from 'src/common/enums/level.enum';
+import { DataSource, DeepPartial } from 'typeorm';
+import {
+  EvaluationModeEnum,
+  EvaluationTypeEnum,
+  LearningStepTypeEnum,
+} from '../const/evaluation.const';
+import { DemoEvaluationDto } from '../dtos/demo-evaluation.dto';
+import { LearningEvaluationDto } from '../dtos/learning-evaluation.dto';
+import { RoleplayEvaluationDto } from '../dtos/roleplay-evaluation.dto';
+import { SpeakEvaluationDto } from '../dtos/speak-evaluation.dto';
+import { EvaluationHistory } from '../entities/evalution-history.entity';
+import { LessonEvaluationSummary } from '../entities/lesson-evaluation-summary.entity';
+import {
+  extractPaAvg,
+  extractPronunciationIssues,
+  getRecognizedText,
+  getWavMetaFromBuffer,
+  getWavMetaFromPath,
+  pickLatestByKey,
+  PronunciationIssue,
+  safeUnlink,
+} from '../helper/evalution.helper';
+import { EvaluationHistoryService } from './evalution-history.service';
+
+type FormattedAssessmentScore = {
+  key:
+    | 'pron_score'
+    | 'fluency_score'
+    | 'prosody_score'
+    | 'grammar_score'
+    | 'comm_score'
+    | 'accuracy_score';
+  score: number;
+};
+
+type AzureWordDetail = {
+  Word?: string;
+  AccuracyScore?: number;
+  Syllables?: Array<{
+    Grapheme?: string;
+    AccuracyScore?: number;
+  }>;
+  Phonemes?: Array<{
+    Phoneme?: string;
+    AccuracyScore?: number;
+  }>;
+};
+
+type AzureAssessmentDetail = PronunciationAssessmentResult & {
+  CompletenessScore: number;
+  NBest?: Array<{
+    Words?: AzureWordDetail[];
+  }>;
+};
+
+@Injectable()
+export class EvaluationService {
+  constructor(
+    private readonly azureService: AzurePronunciationService,
+    private readonly profileLevelService: ProfileLevelService,
+    private readonly evalutionHistoryService: EvaluationHistoryService,
+    private readonly dataSource: DataSource,
+    private readonly openaiService: OpenAIService,
+    private readonly logger: WinstonLoggerService,
+    private readonly cacheInvalidation: CacheInvalidationService,
+    private readonly speaksService: SpeaksService,
+    private readonly historiesLearningPathService: HistoriesLearningPathService,
+    private readonly coinService: CoinService,
+  ) {}
+
+  private buildEvaluationHistory(
+    base: {
+      userId: string;
+      lessonId?: number;
+      evaluationType: EvaluationTypeEnum;
+      mode: EvaluationModeEnum;
+      recognizedText: string;
+      audioFileName: string;
+      finalScore: number;
+      commScore: number;
+      mappedLevel: Level;
+      fluencyScore: number;
+      pronunciationScore: number;
+      prosodyScore: number;
+      paEval: unknown;
+      azureRaw: unknown;
+    },
+    extra: DeepPartial<EvaluationHistory> = {},
+  ): EvaluationHistory {
+    return this.evalutionHistoryService.buildHistory({
+      userId: base.userId,
+      lessonId: base.lessonId,
+      evaluationType: base.evaluationType,
+      mode: base.mode,
+      recognizedText: base.recognizedText,
+      audioFileName: base.audioFileName,
+      finalScore: base.finalScore,
+      prosodyScore: base.prosodyScore,
+      completenessScore: base.commScore,
+      pronunciationScore: base.pronunciationScore,
+      fluencyScore: base.fluencyScore,
+      mappedLevel: base.mappedLevel,
+      evaluationResult: base.paEval as unknown as Record<string, unknown>,
+      rawAssessmentResponse: base.azureRaw as Record<string, unknown>,
+      ...extra, // wordId, referenceText, ... nếu có
+    });
+  }
+
+  async assessLearning(dto: LearningEvaluationDto) {
+    const progressById = await this.historiesLearningPathService.getMessageProgressById(
+      dto.progressId,
+    );
+
+    const audioPath = undefined;
+    const audioBuffer = await downloadVoiceUrlToBuffer(progressById.voiceUrl);
+    try {
+      const wavMeta = await this.resolveWavMeta(audioPath, audioBuffer);
+      const azure = await this.azureService.assess({
+        audioPath,
+        audioBuffer,
+        mode: EvaluationModeEnum.UNSCRIPTED,
+        sampleRate: wavMeta.sampleRate,
+      });
+
+      // const { paEval, recognizedText, finalScore, mappedLevel } = this.buildEvaluationResult(
+      //   azure.raw,
+      // );
+
+      // const evaluationResult = {
+      //   ...paEval,
+      // } as Record<string, unknown>;
+      // const evaluationResultInt = toIntDeep(evaluationResult);
+      // const paEvalInt = toIntDeep(paEval);
+      // const azureRawInt = toIntDeep(azure.raw);
+
+      const recognizedText = getRecognizedText(azure.raw);
+
+      // const detectedLanguage = this.detectiveLanguageService.detect(recognizedText);
+      // if (detectedLanguage.language !== 'en') {
+      //   throw new BadRequestException(
+      //     `Detected language is not English: ${detectedLanguage.language}`,
+      //   );
+      // }
+
+      const paEval = evaluatePronunciationByMode('UNSCRIPTED', azure.raw);
+      const finalScore = Math.round(Number(paEval.raw_best.pron_score) ?? 0);
+      const mappedLevel = mappingLevel(finalScore);
+
+      const gptEval = await this.evaluateRoleplayWithOpenAI({
+        userAnswer: recognizedText,
+      });
+      const evaluationResult = {
+        ...paEval,
+        gpt_eval: gptEval,
+      } as Record<string, unknown>;
+      const evaluationResultInt = toIntDeep(evaluationResult);
+      const paEvalInt = toIntDeep(paEval);
+      const azureRawInt = toIntDeep(azure.raw);
+      const formattedAssessmentResponse = this.formatAssessmentResponse({
+        paEval: paEvalInt,
+        gptEval,
+        azureRaw: azureRawInt,
+      });
+
+      const scoreMap = new Map(
+        formattedAssessmentResponse.scores.map((score) => [score.key, score.score]),
+      );
+
+      const history = this.buildEvaluationHistory(
+        {
+          userId: dto.userId,
+          lessonId: dto.lessonId,
+          evaluationType: EvaluationTypeEnum.LEARNING,
+          mode: EvaluationModeEnum.UNSCRIPTED,
+          recognizedText,
+          audioFileName: progressById.voiceUrl,
+          finalScore,
+          fluencyScore: scoreMap.get('fluency_score') ?? 0,
+          pronunciationScore: scoreMap.get('pron_score') ?? 0,
+          prosodyScore: scoreMap.get('prosody_score') ?? 0,
+          commScore: scoreMap.get('comm_score') ?? 0,
+          mappedLevel,
+          paEval: formattedAssessmentResponse,
+          azureRaw: null,
+        },
+        {
+          stepType: dto.stepType || null,
+          evaluationResult: null,
+        },
+      );
+      this.fireAndForgetSave(
+        history,
+        dto.userId,
+        dto.lessonId,
+        null,
+        EvaluationTypeEnum.LEARNING,
+        dto.progressId,
+      );
+      return {
+        success: true,
+        message: API_MESSAGE.CREATE_SUCCESS,
+        data: {
+          progressId: dto.progressId,
+          comment: gptEval.comment,
+          evaluationType: EvaluationTypeEnum.LEARNING,
+          evaluationResult: evaluationResultInt,
+          mappedLevel,
+          rawAssessmentResponse: this.formatAssessmentResponse({
+            paEval: paEvalInt,
+            azureRaw: azureRawInt,
+          }),
+        },
+      };
+    } finally {
+      await safeUnlink(audioPath);
+    }
+  }
+
+  private async resolveWavMeta(filePath: string | undefined, buffer: Buffer) {
+    return filePath ? await getWavMetaFromPath(filePath) : getWavMetaFromBuffer(buffer);
+  }
+
+  // private buildEvaluationResult(raw: PronunciationAssessmentResult) {
+  //   const paEval = evaluatePronunciationByMode('UNSCRIPTED', raw);
+  //   return {
+  //     paEval,
+  //     recognizedText: getRecognizedText(raw),
+  //     finalScore: paEval.pa_avg.pron_score,
+  //     mappedLevel: mappingLevel(paEval.pa_avg.pron_score),
+  //   };
+  // }
+
+  private formatAssessmentResponse(params: {
+    paEval?: unknown;
+    gptEval?: unknown;
+    azureRaw?: PronunciationAssessmentResult | PronunciationAssessmentResult[];
+  }): {
+    scores: FormattedAssessmentScore[];
+    words: Array<Record<string, unknown>>;
+    message: string | undefined;
+  } {
+    const scores: FormattedAssessmentScore[] = [];
+    const paEval = params.paEval as { raw_best?: Record<string, unknown> } | undefined;
+    const gptEval = params.gptEval as Record<string, unknown> | undefined;
+    const paAvg = paEval?.raw_best;
+
+    this.pushFormattedScore(scores, 'pron_score', paAvg?.pron_score);
+    this.pushFormattedScore(scores, 'fluency_score', paAvg?.fluency_score);
+    this.pushFormattedScore(scores, 'prosody_score', paAvg?.prosody_score);
+    this.pushFormattedScore(scores, 'grammar_score', gptEval?.grammar_score);
+    this.pushFormattedScore(scores, 'comm_score', paAvg?.comm_score);
+    this.pushFormattedScore(scores, 'accuracy_score', paAvg?.accuracy_score);
+
+    const utterances = Array.isArray(params.azureRaw)
+      ? params.azureRaw
+      : params.azureRaw
+        ? [params.azureRaw]
+        : [];
+
+    const words: Array<Record<string, unknown>> = [];
+    for (const utterance of utterances as AzureAssessmentDetail[]) {
+      const best = utterance.NBest?.[0];
+      this.pushFormattedScore(scores, 'comm_score', best.CompletenessScore);
+      if (!Array.isArray(best?.Words)) continue;
+
+      for (const word of best.Words) {
+        const formattedWord: Record<string, unknown> = {};
+        if (typeof word.Word === 'string') formattedWord.word = word.Word;
+        if (typeof word.AccuracyScore === 'number') {
+          formattedWord.accuracy_score = word.AccuracyScore;
+        }
+
+        const syllables = (word.Syllables ?? [])
+          .map((syllable) => {
+            const item: Record<string, unknown> = {};
+            if (typeof syllable.Grapheme === 'string') item.grapheme = syllable.Grapheme;
+            if (typeof syllable.AccuracyScore === 'number') {
+              item.accuracy_score = syllable.AccuracyScore;
+            }
+            return item;
+          })
+          .filter((item) => Object.keys(item).length > 0);
+        if (syllables.length > 0) formattedWord.syllables = syllables;
+
+        const phonemes = (word.Phonemes ?? [])
+          .map((phoneme) => {
+            const item: Record<string, unknown> = {};
+            if (typeof phoneme.Phoneme === 'string') item.phoneme = phoneme.Phoneme;
+            if (typeof phoneme.AccuracyScore === 'number') {
+              item.accuracy_score = phoneme.AccuracyScore;
+            }
+            return item;
+          })
+          .filter((item) => Object.keys(item).length > 0);
+        if (phonemes.length > 0) formattedWord.phonemes = phonemes;
+
+        if (Object.keys(formattedWord).length > 0) words.push(formattedWord);
+      }
+    }
+
+    return {
+      scores: toIntDeep(scores),
+      words: toIntDeep(words),
+      message: gptEval ? (gptEval.comment as string | '') : '',
+    };
+  }
+
+  private pushFormattedScore(
+    scores: FormattedAssessmentScore[],
+    key: FormattedAssessmentScore['key'],
+    score: unknown,
+  ) {
+    if (typeof score !== 'number' || Number.isNaN(score)) return;
+    scores.push({ key, score });
+  }
+
+  fireAndForgetSave(
+    history: EvaluationHistory,
+    userId: string,
+    lessonId?: number,
+    wordId?: number,
+    type?: EvaluationTypeEnum,
+    progressId?: number,
+  ) {
+    const run = async () => {
+      const evalutionHistory = await this.evalutionHistoryService.saveEvaluationHistory(history);
+      if (type === EvaluationTypeEnum.LEARNING) {
+        await this.linkLearnPathEvaluationToProgress({
+          evaluationHistoryId: evalutionHistory.id,
+          userId,
+          lessonId,
+          progressId,
+        });
+      }
+
+      if (type === EvaluationTypeEnum.ROLEPLAY) {
+        await this.linkRoleplayEvaluationToProgress({
+          evaluationHistoryId: evalutionHistory.id,
+          userId,
+          lessonId,
+          progressId,
+        });
+      }
+      await this.afterEvaluationHistorySaved(history, userId, lessonId, wordId);
+    };
+    run().catch((err) => this.logger.error('Error updating summaries', err));
+  }
+
+  private async afterEvaluationHistorySaved(
+    history: EvaluationHistory,
+    userId: string,
+    lessonId?: number,
+    wordId?: number,
+  ) {
+    await this.cacheInvalidation.invalidateEvaluation(userId, lessonId);
+    await this.cacheInvalidation.invalidateLessonResultsByUser(userId);
+    await Promise.all([
+      lessonId ? this.updateLessonSummary(userId, lessonId) : Promise.resolve(),
+      this.updateOverallUserSummary(userId),
+    ]);
+    if (history.evaluationType === EvaluationTypeEnum.SPEAK) {
+      await this.cacheInvalidation.invalidateSpeakOverview(userId, lessonId);
+      await this.speaksService.updateIsEvaluationWord(wordId, lessonId);
+    }
+  }
+
+  private async linkLearnPathEvaluationToProgress(params: {
+    evaluationHistoryId?: string;
+    userId: string;
+    lessonId: number;
+    progressId?: number;
+  }) {
+    if (!params.evaluationHistoryId) return;
+    const progressRepo = this.dataSource.getRepository(UserProgressLearningLessonHistory);
+    if (params.progressId) {
+      await progressRepo.update(
+        {
+          id: params.progressId,
+          userType: RoleplayProgressUserType.USER,
+        },
+        { evaluationHistoryId: params.evaluationHistoryId },
+      );
+      return;
+    }
+
+    const historyId = await this.dataSource.getRepository(UserProgressHistory).findOne({
+      where: { userId: params.userId, lessonId: params.lessonId },
+      order: { createdAt: 'DESC' },
+      select: ['id'],
+    });
+    if (!historyId) return;
+
+    const progress = await progressRepo
+      .createQueryBuilder('progress')
+      .where('progress.historyRoleplayId = :historyId', { historyId })
+      .andWhere('progress.userType = :userType', { userType: UserType.USER })
+      .andWhere('progress.evaluationHistoryId IS NULL')
+      .orderBy('progress.createdAt', 'DESC')
+      .addOrderBy('progress.id', 'DESC')
+      .getOne();
+
+    if (!progress) return;
+    await progressRepo.update(progress.id, { evaluationHistoryId: params.evaluationHistoryId });
+  }
+
+  private async linkRoleplayEvaluationToProgress(params: {
+    evaluationHistoryId?: string;
+    userId: string;
+    lessonId: number;
+    progressId?: number;
+  }) {
+    if (!params.evaluationHistoryId) return;
+
+    const progressRepo = this.dataSource.getRepository(ProgressRoleplayLivekit);
+    if (params.progressId) {
+      await progressRepo.update(
+        {
+          id: params.progressId,
+          userType: RoleplayProgressUserType.USER,
+        },
+        { evaluationHistoryId: params.evaluationHistoryId },
+      );
+      return;
+    }
+
+    const historyId = await this.dataSource.getRepository(HistoryRoleplayLivekit).findOne({
+      where: { userId: params.userId, roleplayId: params.lessonId },
+      order: { createdAt: 'DESC' },
+      select: ['id'],
+    });
+
+    if (!historyId) return;
+
+    const progress = await progressRepo
+      .createQueryBuilder('progress')
+      .where('progress.historyRoleplayId = :historyId', { historyId })
+      .andWhere('progress.userType = :userType', { userType: RoleplayProgressUserType.USER })
+      .andWhere('progress.evaluationHistoryId IS NULL')
+      .orderBy('progress.createdAt', 'DESC')
+      .addOrderBy('progress.id', 'DESC')
+      .getOne();
+
+    if (!progress) return;
+    await progressRepo.update(progress.id, { evaluationHistoryId: params.evaluationHistoryId });
+  }
+
+  //   private async getLatestLearningStepContext(
+  //     userId: string,
+  //     lessonId: number,
+  //     stepType: LearningStepTypeEnum,
+  //   ): Promise<{
+  //     stepId?: number;
+  //     stepTitle?: string;
+  //     wordOrStructure?: string;
+  //     stepContent?: string;
+  //   } | null> {
+  //     const historyRepo = this.dataSource.getRepository(UserProgressLearningLessonHistory);
+
+  //     const raw = await historyRepo
+  //       .createQueryBuilder('h')
+  //       .innerJoin(UserProgressHistory, 'p', 'p.id = h.userProgressHistoryId')
+  //       .innerJoin(Step, 's', 's.id = h.step')
+  //       .leftJoin('s.contents', 'sc', 'sc.language = s.language')
+  //       .where('p.userId = :userId', { userId })
+  //       .andWhere('p.lessonId = :lessonId', { lessonId })
+  //       .andWhere('h.userType = :userType', { userType: UserType.USER })
+  //       .andWhere('s.type = :stepType', { stepType })
+  //       .orderBy('h.createdAt', 'DESC')
+  //       .select([
+  //         'h.step AS stepId',
+  //         's.title AS stepTitle',
+  //         's.word_or_structure AS wordOrStructure',
+  //         'sc.content AS stepContent',
+  //       ])
+  //       .limit(1)
+  //       .getRawOne<{
+  //         stepId?: number;
+  //         stepTitle?: string;
+  //         wordOrStructure?: string;
+  //         stepContent?: string;
+  //       }>();
+
+  //     this.logger.log(`Get history report learning: ${raw}`);
+
+  //     if (!raw) return null;
+  //     return {
+  //       stepId: raw.stepId,
+  //       stepTitle: raw.stepTitle,
+  //       wordOrStructure: raw.wordOrStructure,
+  //       stepContent: raw.stepContent,
+  //     };
+  //   }
+
+  //   private async evaluateVocabGrammarWithOpenAI(params: {
+  //     userAnswer: string;
+  //     stepType: LearningStepTypeEnum;
+  //     target: string;
+  //     stepTitle: string;
+  //     stepContent: string;
+  //     timeoutMs?: number;
+  //   }): Promise<{ vocab_score: number; grammar_score: number; is_relevant: boolean }> {
+  //     const { userAnswer, stepType, target, stepTitle, stepContent } = params;
+
+  //     if (!userAnswer?.trim()) {
+  //       return { vocab_score: 0, grammar_score: 0, is_relevant: false };
+  //     }
+  //     if (!target && !stepContent) {
+  //       this.logger.log('[EvalLearning] Missing target and stepContent for GPT eval');
+  //       return { vocab_score: 0, grammar_score: 0, is_relevant: false };
+  //     }
+
+  //     this.logger.log(
+  //       `[EvalLearning] GPT context stepType=${stepType} target="${target}" stepTitle="${stepTitle}"`,
+  //     );
+
+  //     const prompt = `
+  // You are an English teacher. Evaluate the user's answer for vocabulary and grammar.
+
+  // Step type: ${stepType}
+  // Target word/structure: "${target}"
+  // Step title: "${stepTitle}"
+  // Step content/context: "${stepContent}"
+  // User answer: "${userAnswer}"
+
+  // Rules:
+  // - Return JSON only.
+  // - Scores are 0-100.
+  // - If the answer is unrelated to the target OR the step content/context, set vocab_score=0, grammar_score=0, is_relevant=false.
+  // - Otherwise, is_relevant=true and score accordingly.
+
+  // JSON format:
+  // {"vocab_score": number, "grammar_score": number, "is_relevant": boolean}
+  // `.trim();
+
+  //     try {
+  //       const timeoutMs = params.timeoutMs ?? 7000;
+  //       const raw = await Promise.race([
+  //         this.openaiService.callPrompt(prompt, {
+  //           temperature: 0,
+  //           max_completion_tokens: 200,
+  //         }),
+  //         new Promise<string>((_, reject) =>
+  //           setTimeout(() => reject(new Error('OpenAI eval timeout')), timeoutMs),
+  //         ),
+  //       ]);
+  //       const parsed = JSON.parse(raw) as {
+  //         vocab_score?: number;
+  //         grammar_score?: number;
+  //         is_relevant?: boolean;
+  //       };
+  //       this.logger.log(`OpenAI eval raw: ${raw}`);
+  //       return {
+  //         vocab_score: Number(parsed.vocab_score ?? 0),
+  //         grammar_score: Number(parsed.grammar_score ?? 0),
+  //         is_relevant: Boolean(parsed.is_relevant),
+  //       };
+  //     } catch (err) {
+  //       this.logger.error(
+  //         `[EvalLearning] OpenAI eval failed: ${err instanceof Error ? err.message : String(err)}`,
+  //         err instanceof Error ? (err.stack ?? err.message) : String(err),
+  //       );
+  //       return { vocab_score: 0, grammar_score: 0, is_relevant: false };
+  //     }
+  //   }
+
+  private async evaluateRoleplayWithOpenAI(params: {
+    userAnswer: string;
+    timeoutMs?: number;
+  }): Promise<{ grammar_score: number; comm_score: number; comment: string }> {
+    const { userAnswer } = params;
+    if (!userAnswer?.trim()) {
+      return { grammar_score: 0, comm_score: 0, comment: 'You doing great' };
+    }
+
+    const prompt = `
+You are an English teacher. Evaluate the user's answer for grammar quality and communication effectiveness.
+
+User answer: "${userAnswer}"
+
+Rules:
+- Return JSON only.
+- Score is 0-100.
+- communication effectiveness considers clarity, relevance, and coherence.
+
+JSON format:
+{"grammar_score": number, "comm_score": number, "comment": "a comment in English under 10 words"}
+`.trim();
+
+    try {
+      const timeoutMs = params.timeoutMs ?? 7000;
+      const raw = await Promise.race([
+        this.openaiService.callPrompt(prompt, {
+          temperature: 0,
+          max_completion_tokens: 120,
+        }),
+        new Promise<string>((_, reject) =>
+          setTimeout(() => reject(new Error('OpenAI eval timeout')), timeoutMs),
+        ),
+      ]);
+      const parsed = JSON.parse(raw) as {
+        grammar_score?: number;
+        comm_score?: number;
+        comment: string;
+      };
+      this.logger.log(`OpenAI roleplay eval raw: ${raw}`);
+      return {
+        grammar_score: Number(parsed.grammar_score ?? 0),
+        comm_score: Number(parsed.comm_score ?? 0),
+        comment: parsed.comment,
+      };
+    } catch (err) {
+      this.logger.error(
+        `[EvalRoleplay] OpenAI eval failed: ${err instanceof Error ? err.message : String(err)}`,
+        err instanceof Error ? (err.stack ?? err.message) : String(err),
+      );
+      return { grammar_score: 0, comm_score: 0, comment: 'You doing great' };
+    }
+  }
+
+  private buildSpeakFeedbackPrompt(
+    attempts: Array<{
+      recognizedText: string;
+      issues: PronunciationIssue[];
+    }>,
+    nativeLanguage: string,
+  ): string {
+    const payload = attempts.map((attempt, index) => ({
+      attempt: index + 1,
+      recognized_text: attempt.recognizedText,
+      issues: attempt.issues,
+    }));
+
+    return `
+You are an English pronunciation coach.
+Write feedback in the user's native language: "${nativeLanguage}".
+
+Input JSON (attempts in chronological order):
+${JSON.stringify(payload)}
+
+Requirements:
+- Output must be valid Markdown.
+- Write 1 concise sentences focused on pronunciation quality.
+- If there are mispronounced words, mention each word and include its standard IPA in parentheses (example: word (/wɜːd/)).
+- If there are multiple attempts, mention improvement trend or repeated mistakes.
+- If no clear mistakes are found, give short praise and 1 small suggestion.
+`.trim();
+  }
+
+  // private async evaluateSpeakFeedbackWithOpenAI(params: {
+  //   attempts: Array<{ recognizedText: string; issues: PronunciationIssue[] }>;
+  //   timeoutMs?: number;
+  // }): Promise<string> {
+  //   const prompt = this.buildSpeakFeedbackPrompt(params.attempts);
+  //   try {
+  //     const timeoutMs = params.timeoutMs ?? 9000;
+  //     const raw = await Promise.race([
+  //       this.openaiService.callPrompt(prompt, {
+  //         temperature: 0.2,
+  //         max_completion_tokens: 220,
+  //       }),
+  //       new Promise<string>((_, reject) =>
+  //         setTimeout(() => reject(new Error('OpenAI speak eval timeout')), timeoutMs),
+  //       ),
+  //     ]);
+  //     this.logger.log(`OpenAI speak eval raw: ${raw}`);
+  //     return raw;
+  //   } catch (err) {
+  //     this.logger.error(
+  //       `[EvalSpeak] OpenAI eval failed: ${err instanceof Error ? err.message : String(err)}`,
+  //       err instanceof Error ? (err.stack ?? err.message) : String(err),
+  //     );
+  //     return '';
+  //   }
+  // }
+
+  private async streamSpeakFeedbackWithOpenAI(params: {
+    userId: string;
+    attempts: Array<{ recognizedText: string; issues: PronunciationIssue[] }>;
+    onToken: (token: string) => void;
+  }): Promise<string> {
+    const profile = await this.dataSource.getRepository(Profile).findOne({
+      where: { userId: params.userId },
+      select: ['nativeLanguage'],
+    });
+    const nativeLanguage = profile?.nativeLanguage?.trim() || 'English';
+    const prompt = this.buildSpeakFeedbackPrompt(params.attempts, nativeLanguage);
+    console.log('Promt;: ', prompt);
+    return await this.openaiService.streamPrompt(prompt, {
+      temperature: 0.2,
+      max_completion_tokens: 220,
+      onToken: params.onToken,
+    });
+  }
+
+  // private extractIssuesFromHistory(history: EvaluationHistory): PronunciationIssue[] {
+  //   const result = history?.evaluationResult as Record<string, unknown> | null | undefined;
+  //   const gptEval = (result?.gpt_eval as Record<string, unknown>) ?? undefined;
+  //   const issues = gptEval?.issues as PronunciationIssue[] | undefined;
+  //   if (Array.isArray(issues) && issues.length > 0) {
+  //     return issues.filter((item) => Boolean(item?.word));
+  //   }
+
+  //   const raw = history?.rawAssessmentResponse as PronunciationAssessmentResult | undefined;
+  //   if (!raw) return [];
+  //   return extractPronunciationIssues(raw);
+  // }
+
+  private extractIssuesFromFolderHistory(history: EvaluationHistory): PronunciationIssue[] {
+    const result = history?.evaluationResult as Record<string, unknown> | null | undefined;
+    const gptEval = (result?.gpt_eval as Record<string, unknown>) ?? undefined;
+    const issues = gptEval?.issues as PronunciationIssue[] | undefined;
+    if (Array.isArray(issues) && issues.length > 0) {
+      return issues.filter((item) => Boolean(item?.word));
+    }
+
+    const raw = history?.rawAssessmentResponse as PronunciationAssessmentResult | undefined;
+    if (!raw) return [];
+    return extractPronunciationIssues(raw);
+  }
+
+  private async collectSpeakAttemptsFolder(params: {
+    userId: string;
+    lessonId?: number;
+    folderId?: string;
+    wordId?: number;
+    referenceText?: string;
+    current: { recognizedText: string; issues: PronunciationIssue[] };
+    limit?: number;
+  }): Promise<Array<{ recognizedText: string; issues: PronunciationIssue[] }>> {
+    const lessonId =
+      typeof params.lessonId === 'number'
+        ? params.lessonId
+        : params.folderId
+          ? Number(params.folderId)
+          : undefined;
+    const histories = lessonId
+      ? await this.evalutionHistoryService.getSpeakHistoryForAggregate({
+          userId: params.userId,
+          lessonId,
+          wordId: params.wordId,
+          referenceText: params.referenceText,
+          limit: params.limit ?? 5,
+        })
+      : [];
+
+    const previousAttempts = histories
+      .slice()
+      .reverse()
+      .map((history) => ({
+        recognizedText:
+          getRecognizedText(history.rawAssessmentResponse as PronunciationAssessmentResult) ?? '',
+        issues: this.extractIssuesFromFolderHistory(history),
+      }));
+
+    return [...previousAttempts, params.current];
+  }
+
+  private async computeLearningMetricsByHistory(userId: string, lessonId?: number) {
+    const historyRepo = this.dataSource.getRepository(UserProgressLearningLessonHistory);
+    const progressRepo = this.dataSource.getRepository(UserProgressHistory);
+    const stepRepo = this.dataSource.getRepository(Step);
+
+    let lessonIds: number[] = [];
+    if (lessonId) {
+      lessonIds = [lessonId];
+    } else {
+      const rawLessons = await progressRepo
+        .createQueryBuilder('p')
+        .select('DISTINCT p.lessonId', 'lessonId')
+        .where('p.userId = :userId', { userId })
+        .andWhere('p.lessonId IS NOT NULL')
+        .getRawMany<{ lessonId: number }>();
+      lessonIds = rawLessons.map((r) => r.lessonId).filter((id) => typeof id === 'number');
+    }
+
+    if (lessonIds.length === 0) {
+      return {
+        vocabAccuracy: 0,
+        fillBlankScore: 0,
+        ownExampleScore: 0,
+        grammarTab1Score: 0,
+        completionRate: 0,
+        tab1Score: 0,
+        totals: { vocab: 0, grammar: 0, blank: 0 },
+        corrects: { vocab: 0, grammar: 0, blank: 0 },
+      };
+    }
+
+    const countTotal = async (type: StepType) => {
+      return stepRepo
+        .createQueryBuilder('s')
+        .where('s.lessonId IN (:...lessonIds)', { lessonIds })
+        .andWhere('s.type = :type', { type })
+        .getCount();
+    };
+
+    const countCorrect = async (type: StepType) => {
+      const qb = historyRepo
+        .createQueryBuilder('h')
+        .innerJoin(UserProgressHistory, 'p', 'p.id = h.userProgressHistoryId')
+        .innerJoin(Step, 's', 's.id = h.step')
+        .where('p.userId = :userId', { userId })
+        .andWhere('h.userType = :userType', { userType: UserType.AI })
+        .andWhere('h.isCorrect = :isCorrect', { isCorrect: true })
+        .andWhere('s.type = :type', { type })
+        .andWhere('h.step IS NOT NULL');
+
+      if (lessonId) {
+        qb.andWhere('s.lessonId = :lessonId', { lessonId });
+      } else {
+        qb.andWhere('s.lessonId IN (:...lessonIds)', { lessonIds });
+      }
+
+      const raw = await qb.select('COUNT(DISTINCT h.step)', 'cnt').getRawOne<{ cnt: string }>();
+      return Number(raw?.cnt ?? 0);
+    };
+
+    const [vocabTotal, grammarTotal, blankTotal, vocabCorrect, grammarCorrect, blankCorrect] =
+      await Promise.all([
+        countTotal(StepType.VOCABULARY),
+        countTotal(StepType.GRAMMAR),
+        countTotal(StepType.BLANK),
+        countCorrect(StepType.VOCABULARY),
+        countCorrect(StepType.GRAMMAR),
+        countCorrect(StepType.BLANK),
+      ]);
+
+    const vocabAccuracy = calculateVocabAccuracy(vocabCorrect, vocabTotal);
+    const fillBlankScore = calculateVocabAccuracy(blankCorrect, blankTotal);
+    const ownExampleScore = calculateVocabAccuracy(grammarCorrect, grammarTotal);
+    const grammarTab1Score = calculateGrammarTab1Score(fillBlankScore, ownExampleScore);
+
+    const completedSteps =
+      (vocabTotal > 0 && vocabCorrect >= vocabTotal ? 1 : 0) +
+      (grammarTotal > 0 && grammarCorrect >= grammarTotal ? 1 : 0) +
+      (blankTotal > 0 && blankCorrect >= blankTotal ? 1 : 0);
+    const completionRate = calculateCompletionRate(completedSteps, 3);
+
+    const tab1Score = calculateTab1Score(vocabAccuracy, grammarTab1Score, completionRate);
+
+    return {
+      vocabAccuracy,
+      fillBlankScore,
+      ownExampleScore,
+      grammarTab1Score,
+      completionRate,
+      tab1Score,
+      totals: { vocab: vocabTotal, grammar: grammarTotal, blank: blankTotal },
+      corrects: { vocab: vocabCorrect, grammar: grammarCorrect, blank: blankCorrect },
+    };
+  }
+
+  // async assessSpeak(dto: SpeakEvaluationDto, file: Express.Multer.File) {
+  //   if (!file) throw new BadRequestException('Audio file is required');
+  //   if (!dto.referenceText)
+  //     throw new BadRequestException('referenceText is required for scripted speak');
+
+  //   const filePath = file.path;
+  //   try {
+  //     const wavMeta = filePath
+  //       ? await getWavMetaFromPath(filePath)
+  //       : getWavMetaFromBuffer(file.buffer);
+  //     this.logger.log(
+  //       `[EvalSpeak] audio_bytes=${file.size} duration_ms=${wavMeta.durationMs} sampleRate=${wavMeta.sampleRate}`,
+  //     );
+
+  //     const azure = await this.azureService.assess({
+  //       audioPath: filePath,
+  //       audioBuffer: filePath ? undefined : file.buffer,
+  //       mode: EvaluationModeEnum.SCRIPTED,
+  //       referenceText: dto.referenceText,
+  //       sampleRate: wavMeta.sampleRate,
+  //     });
+
+  //     const paEval = evaluatePronunciationByMode('SCRIPTED', azure.raw, dto.referenceText);
+  //     const recognizedText = getRecognizedText(azure.raw);
+  //     const finalScore = paEval.pa_avg.pron_score;
+  //     const mappedLevel = mappingLevel(finalScore);
+
+  //     const issues = extractPronunciationIssues(azure.raw);
+  //     const attempts = await this.collectSpeakAttemptsFolder({
+  //       userId: dto.userId,
+  //       lessonId: dto.lessonId,
+  //       wordId: dto.wordId,
+  //       referenceText: dto.referenceText,
+  //       current: { recognizedText: recognizedText ?? '', issues },
+  //     });
+  //     const comment = await this.evaluateSpeakFeedbackWithOpenAI({ attempts });
+  //     const evaluationResult = {
+  //       ...paEval,
+  //       gpt_eval: {
+  //         comment,
+  //         issues,
+  //         attempts: attempts.length,
+  //       },
+  //     } as Record<string, unknown>;
+
+  //     const history = this.buildEvaluationHistory(
+  //       {
+  //         userId: dto.userId,
+  //         lessonId: dto.lessonId,
+  //         evaluationType: EvaluationTypeEnum.SPEAK,
+  //         mode: EvaluationModeEnum.SCRIPTED,
+  //         recognizedText,
+  //         audioFileName: file.originalname,
+  //         finalScore,
+  //         mappedLevel,
+  //         paEval,
+  //         azureRaw: azure.raw,
+  //       },
+  //       {
+  //         wordId: dto.wordId,
+  //         referenceText: dto.referenceText,
+  //         evaluationResult,
+  //       }, // extra
+  //     );
+
+  //     this.fireAndForgetSave(history, dto.userId, dto.lessonId);
+
+  //     return {
+  //       success: true,
+  //       message: API_MESSAGE.CREATE_SUCCESS,
+  //       data: {
+  //         evaluationType: EvaluationTypeEnum.SPEAK,
+  //         evaluationResult,
+  //         mappedLevel,
+  //         rawAssessmentResponse: azure.raw,
+  //       },
+  //     };
+  //   } finally {
+  //     await safeUnlink(filePath);
+  //   }
+  // }
+
+  // async assessSpeakFolderStream(
+  //   dto: SpeakEvaluationFolderDto,
+  //   file: Express.Multer.File,
+  //   stream: {
+  //     onEvaluation: (payload: {
+  //       evaluationType: EvaluationTypeEnum;
+  //       evaluationResult: Record<string, unknown>;
+  //       mappedLevel: Level;
+  //       rawAssessmentResponse: unknown;
+  //     }) => void;
+  //     onCommentToken: (token: string) => void;
+  //     onCommentDone: (payload: {
+  //       comment: string;
+  //       evaluationResult: Record<string, unknown>;
+  //     }) => void;
+  //   },
+  // ) {
+  //   if (!file) throw new BadRequestException('Audio file is required');
+  //   if (!dto.referenceText)
+  //     throw new BadRequestException('referenceText is required for scripted speak');
+
+  //   const filePath = file.path;
+  //   try {
+  //     const wavMeta = filePath
+  //       ? await getWavMetaFromPath(filePath)
+  //       : getWavMetaFromBuffer(file.buffer);
+  //     this.logger.log(
+  //       `[EvalSpeak] audio_bytes=${file.size} duration_ms=${wavMeta.durationMs} sampleRate=${wavMeta.sampleRate}`,
+  //     );
+
+  //     const azure = await this.azureService.assess({
+  //       audioPath: filePath,
+  //       audioBuffer: filePath ? undefined : file.buffer,
+  //       mode: EvaluationModeEnum.SCRIPTED,
+  //       referenceText: dto.referenceText,
+  //       sampleRate: wavMeta.sampleRate,
+  //     });
+
+  //     const paEval = evaluatePronunciationByMode('SCRIPTED', azure.raw, dto.referenceText);
+  //     const recognizedText = getRecognizedText(azure.raw);
+  //     const finalScore = paEval.pa_avg.pron_score;
+  //     const mappedLevel = mappingLevel(finalScore);
+  //     const issues = extractPronunciationIssues(azure.raw);
+  //     const attempts = await this.collectSpeakAttemptsFolder({
+  //       userId: dto.userId,
+  //       lessonId: null,
+  //       folderId: dto.folderId,
+  //       wordId: dto.wordId,
+  //       referenceText: dto.referenceText,
+  //       current: { recognizedText: recognizedText ?? '', issues },
+  //     });
+
+  //     const evaluationResultBase = {
+  //       ...paEval,
+  //       gpt_eval: {
+  //         comment: '',
+  //         issues,
+  //         attempts: attempts.length,
+  //       },
+  //     } as Record<string, unknown>;
+
+  //     stream.onEvaluation({
+  //       evaluationType: EvaluationTypeEnum.SPEAK,
+  //       evaluationResult: toIntDeep(evaluationResultBase),
+  //       mappedLevel,
+  //       rawAssessmentResponse: this.formatAssessmentResponse({
+  //         paEval: toIntDeep(paEval),
+  //         azureRaw: toIntDeep(azure.raw),
+  //       }),
+  //     });
+
+  //     const comment = await this.streamSpeakFeedbackWithOpenAI({
+  //       attempts,
+  //       onToken: stream.onCommentToken,
+  //     });
+
+  //     const evaluationResult = {
+  //       ...paEval,
+  //       gpt_eval: {
+  //         comment,
+  //         issues,
+  //         attempts: attempts.length,
+  //       },
+  //     } as Record<string, unknown>;
+  //     const evaluationResultInt = toIntDeep(evaluationResult);
+  //     const paEvalInt = toIntDeep(paEval);
+  //     const azureRawInt = toIntDeep(azure.raw);
+
+  //     const history = this.buildEvaluationHistory(
+  //       {
+  //         userId: dto.userId,
+  //         lessonId: Number(dto.folderId),
+  //         evaluationType: EvaluationTypeEnum.SPEAK,
+  //         mode: EvaluationModeEnum.SCRIPTED,
+  //         recognizedText,
+  //         audioFileName: file.originalname,
+  //         finalScore,
+  //         mappedLevel,
+  //         paEval: paEvalInt,
+  //         azureRaw: azureRawInt,
+  //       },
+  //       {
+  //         wordId: dto.wordId,
+  //         referenceText: dto.referenceText,
+  //         evaluationResult: evaluationResultInt,
+  //       },
+  //     );
+
+  //     this.fireAndForgetSave(history, dto.userId, Number(dto.folderId));
+
+  //     stream.onCommentDone({ comment, evaluationResult: evaluationResultInt });
+  //   } finally {
+  //     await safeUnlink(filePath);
+  //   }
+  // }
+
+  async assessSpeakStream(
+    dto: SpeakEvaluationDto,
+    file: Express.Multer.File,
+    stream: {
+      onEvaluation: (payload: {
+        evaluationType: EvaluationTypeEnum;
+        mappedLevel: Level;
+        rawAssessmentResponse: unknown;
+      }) => void;
+      onCommentToken: (token: string) => void;
+      onCommentDone: (payload: {
+        comment: string;
+        evaluationResult: Record<string, unknown>;
+      }) => void;
+    },
+  ) {
+    const speakContent = dto.lessonId
+      ? await this.speaksService.getWordIntoLessonById(dto.lessonId, dto.wordId)
+      : null;
+
+    const referenceText = dto.referenceText ?? speakContent?.content ?? 'default reference text';
+
+    if (!file) throw new BadRequestException('Audio file is required');
+    if (!referenceText)
+      throw new BadRequestException('referenceText is required for scripted speak');
+
+    const filePath = file.path;
+    try {
+      const wavMeta = filePath
+        ? await getWavMetaFromPath(filePath)
+        : getWavMetaFromBuffer(file.buffer);
+
+      const azure = await this.azureService.assess({
+        audioPath: filePath,
+        audioBuffer: filePath ? undefined : file.buffer,
+        mode: EvaluationModeEnum.SCRIPTED,
+        referenceText: referenceText,
+        sampleRate: wavMeta.sampleRate,
+      });
+
+      const recognizedText = getRecognizedText(azure.raw);
+
+      // const detectedLanguage = this.detectiveLanguageService.detect(recognizedText);
+      // if (detectedLanguage.language !== 'en') {
+      //   throw new BadRequestException(
+      //     `Detected language is not English: ${detectedLanguage.language}`,
+      //   );
+      // }
+
+      const paEval = evaluatePronunciationByMode('SCRIPTED', azure.raw, referenceText);
+
+      const finalScore = Math.round(Number(paEval.raw_best.pron_score) ?? 0);
+      const mappedLevel = mappingLevel(finalScore);
+
+      const issues = extractPronunciationIssues(azure.raw);
+      const attempts = await this.collectSpeakAttemptsFolder({
+        userId: dto.userId,
+        lessonId: dto.lessonId,
+        folderId: null,
+        wordId: dto.wordId,
+        referenceText: referenceText,
+        current: { recognizedText: recognizedText ?? '', issues },
+      });
+
+      const paEvalInt = toIntDeep(paEval);
+      const azureRawInt = toIntDeep(azure.raw);
+      const evaluationFormat = this.formatAssessmentResponse({
+        paEval: paEvalInt,
+        azureRaw: azureRawInt,
+      });
+
+      stream.onEvaluation({
+        evaluationType: EvaluationTypeEnum.SPEAK,
+        mappedLevel,
+        rawAssessmentResponse: evaluationFormat,
+      });
+
+      const comment = await this.streamSpeakFeedbackWithOpenAI({
+        userId: dto.userId,
+        attempts,
+        onToken: stream.onCommentToken,
+      });
+      const evaluationResult = {
+        ...evaluationFormat,
+        gpt_eval: {
+          comment,
+          issues,
+          attempts: attempts.length,
+        },
+      } as Record<string, unknown>;
+      const evaluationResultInt = toIntDeep(evaluationResult);
+
+      if (dto.lessonId) {
+        const scoreMap = new Map(evaluationFormat.scores.map((score) => [score.key, score.score]));
+        const history = this.buildEvaluationHistory(
+          {
+            userId: dto.userId,
+            lessonId: dto.lessonId,
+            evaluationType: EvaluationTypeEnum.SPEAK,
+            mode: EvaluationModeEnum.SCRIPTED,
+            recognizedText,
+            audioFileName: file.originalname,
+            finalScore,
+            fluencyScore: scoreMap.get('fluency_score') ?? 0,
+            pronunciationScore: scoreMap.get('pron_score') ?? 0,
+            prosodyScore: scoreMap.get('prosody_score') ?? 0,
+            commScore: scoreMap.get('comm_score') ?? 0,
+            mappedLevel,
+            paEval: evaluationResult,
+            azureRaw: null,
+          },
+          {
+            wordId: dto.wordId,
+            referenceText: referenceText,
+          },
+        );
+        await this.speaksService.saveSpeakPractice(dto.userId, dto.lessonId, dto.wordId);
+        if (!dto.referenceText) {
+          this.fireAndForgetSave(history, dto.userId, dto.lessonId, dto.wordId);
+        }
+      }
+      stream.onCommentDone({ comment, evaluationResult: evaluationResultInt });
+    } catch (error) {
+      this.logger.error(
+        `[EvalSpeak] Assessment failed: ${error instanceof Error ? error.message : String(error)}`,
+        error instanceof Error ? (error.stack ?? error.message) : String(error),
+      );
+      throw new BadRequestException(
+        `Assessment failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      this.logger.warn(`[EvalSpeak] keep_uploaded_file_for_debug path=${filePath}`);
+      // await safeUnlink(filePath);
+    }
+  }
+
+  async assessRoleplay(dto: RoleplayEvaluationDto, file: Express.Multer.File) {
+    if (!file) throw new BadRequestException('Audio file is required');
+
+    const filePath = file.path;
+    try {
+      const wavMeta = filePath
+        ? await getWavMetaFromPath(filePath)
+        : getWavMetaFromBuffer(file.buffer);
+      this.logger.log(
+        `[EvalRoleplay] audio_bytes=${file.size} duration_ms=${wavMeta.durationMs} sampleRate=${wavMeta.sampleRate}`,
+      );
+
+      const azure = await this.azureService.assess({
+        audioPath: filePath,
+        audioBuffer: filePath ? undefined : file.buffer,
+        mode: EvaluationModeEnum.UNSCRIPTED,
+        sampleRate: wavMeta.sampleRate,
+      });
+
+      const recognizedText = getRecognizedText(azure.raw);
+      // const detectedLanguage = this.detectiveLanguageService.detect(recognizedText);
+      // if (detectedLanguage.language !== 'en') {
+      //   throw new BadRequestException(
+      //     `Detected language is not English: ${detectedLanguage.language}`,
+      //   );
+      // }
+      const paEval = evaluatePronunciationByMode('UNSCRIPTED', azure.raw);
+      const finalScore = Math.round(Number(paEval.raw_best.pron_score) ?? 0);
+      const mappedLevel = mappingLevel(finalScore);
+
+      const gptEval = await this.evaluateRoleplayWithOpenAI({
+        userAnswer: recognizedText,
+      });
+      const evaluationResult = {
+        ...paEval,
+        gpt_eval: gptEval,
+      } as Record<string, unknown>;
+      const evaluationResultInt = toIntDeep(evaluationResult);
+      const paEvalInt = toIntDeep(paEval);
+      const azureRawInt = toIntDeep(azure.raw);
+      const formattedAssessmentResponse = this.formatAssessmentResponse({
+        paEval: paEvalInt,
+        gptEval,
+        azureRaw: azureRawInt,
+      });
+
+      const scoreMap = new Map(
+        formattedAssessmentResponse.scores.map((score) => [score.key, score.score]),
+      );
+      const history = this.buildEvaluationHistory(
+        {
+          userId: dto.userId,
+          lessonId: dto.lessonId,
+          evaluationType: EvaluationTypeEnum.ROLEPLAY,
+          mode: EvaluationModeEnum.UNSCRIPTED,
+          recognizedText,
+          audioFileName: file.originalname,
+          finalScore,
+          fluencyScore: scoreMap.get('fluency_score') ?? 0,
+          pronunciationScore: scoreMap.get('pron_score') ?? 0,
+          prosodyScore: scoreMap.get('prosody_score') ?? 0,
+          commScore: scoreMap.get('comm_score') ?? 0,
+          mappedLevel,
+          paEval: formattedAssessmentResponse,
+          azureRaw: null,
+        },
+        {
+          evaluationResult: null,
+        },
+      );
+
+      this.fireAndForgetSave(
+        history,
+        dto.userId,
+        dto.lessonId,
+        null,
+        EvaluationTypeEnum.ROLEPLAY,
+        dto.progressId,
+      );
+      return {
+        success: true,
+        message: API_MESSAGE.CREATE_SUCCESS,
+        data: {
+          comment: gptEval.comment,
+          finalScore: finalScore,
+          evaluationType: EvaluationTypeEnum.ROLEPLAY,
+          evaluationResult: evaluationResultInt,
+          mappedLevel,
+          rawAssessmentResponse: formattedAssessmentResponse,
+        },
+      };
+    } finally {
+      await safeUnlink(filePath);
+    }
+  }
+
+  async assessDemo(dto: DemoEvaluationDto, file: Express.Multer.File) {
+    if (!file) {
+      throw new BadRequestException('Audio file is required');
+    }
+
+    const filePath = file.path;
+    try {
+      const wavMeta = filePath
+        ? await getWavMetaFromPath(filePath)
+        : getWavMetaFromBuffer(file.buffer);
+      this.logger.log(
+        `[EvalDemo] audio_bytes=${file.size} duration_ms=${wavMeta.durationMs} sampleRate=${wavMeta.sampleRate} mimetype=${file.mimetype} originalname=${file.originalname}`,
+      );
+
+      const azure = await this.azureService.assess({
+        audioPath: filePath,
+        audioBuffer: filePath ? undefined : file.buffer,
+        mode: EvaluationModeEnum.UNSCRIPTED,
+        sampleRate: wavMeta.sampleRate,
+      });
+
+      this.logger.log(
+        `[EvalDemo] azure_ok recognitionStatus=${(azure.raw as { RecognitionStatus?: string })?.RecognitionStatus ?? 'unknown'} offset=${(azure.raw as { Offset?: number })?.Offset ?? 'n/a'} duration=${(azure.raw as { Duration?: number })?.Duration ?? 'n/a'}`,
+      );
+
+      const recognizedText = getRecognizedText(azure.raw);
+      // const detectedLanguage = this.detectiveLanguageService.detect(recognizedText);
+      // if (detectedLanguage.language !== 'en') {
+      //   throw new BadRequestException(
+      //     `Detected language is not English: ${detectedLanguage.language}`,
+      //   );
+      // }
+      const paEval = evaluatePronunciationByMode('UNSCRIPTED', azure.raw);
+      const finalScore = Math.round(Number(paEval.raw_best.pron_score) ?? 0);
+      const gptEval = await this.evaluateRoleplayWithOpenAI({
+        userAnswer: recognizedText,
+      });
+      const evaluationResult = {
+        ...paEval,
+        gpt_eval: gptEval,
+      } as Record<string, unknown>;
+      const evaluationResultInt = toIntDeep(evaluationResult);
+      const paEvalInt = toIntDeep(paEval);
+      const azureRawInt = toIntDeep(azure.raw);
+      const formattedAssessmentResponse = this.formatAssessmentResponse({
+        paEval: paEvalInt,
+        gptEval,
+        azureRaw: azureRawInt,
+      });
+
+      const scoreMap = new Map(
+        formattedAssessmentResponse.scores.map((score) => [score.key, score.score]),
+      );
+      const history = this.buildEvaluationHistory(
+        {
+          userId: dto.userId,
+          evaluationType: EvaluationTypeEnum.DEMO,
+          mode: EvaluationModeEnum.UNSCRIPTED,
+          recognizedText,
+          audioFileName: file.originalname,
+          finalScore,
+          fluencyScore: scoreMap.get('fluency_score') ?? 0,
+          pronunciationScore: scoreMap.get('pron_score') ?? 0,
+          prosodyScore: scoreMap.get('prosody_score') ?? 0,
+          commScore: scoreMap.get('comm_score') ?? 0,
+          mappedLevel: null,
+          paEval: formattedAssessmentResponse,
+          azureRaw: null,
+        },
+        {
+          evaluationResult: formattedAssessmentResponse,
+        },
+      );
+
+      this.fireAndForgetSave(history, dto.userId, 0);
+
+      return {
+        success: true,
+        message: API_MESSAGE.CREATE_SUCCESS,
+        data: {
+          evaluationType: EvaluationTypeEnum.DEMO,
+          evaluationResult: evaluationResultInt,
+          rawAssessmentResponse: formattedAssessmentResponse,
+        },
+      };
+    } finally {
+      await safeUnlink(filePath);
+    }
+  }
+
+  async getEvaluationSnapshot(userId: string) {
+    const overallUserEvaluation = await this.evalutionHistoryService.findOneUserSummary(userId);
+
+    const dimensions = (overallUserEvaluation?.dimensions ?? {}) as {
+      pronunciation?: number;
+      fluency?: number;
+      vocabulary?: number;
+      grammar?: number;
+      communication?: number;
+      trend?: {
+        previous?: { totalScore?: number | null };
+        delta?: { totalScore?: number | null };
+      };
+    };
+    const averageSkillScores = [
+      { skill: 'pronunciation', score: dimensions.pronunciation ?? 0 },
+      { skill: 'fluency', score: dimensions.fluency ?? 0 },
+      { skill: 'vocabulary', score: dimensions.vocabulary ?? 0 },
+      { skill: 'grammar', score: dimensions.grammar ?? 0 },
+      { skill: 'communication', score: dimensions.communication ?? 0 },
+    ];
+    const totalScoreCurrent = overallUserEvaluation?.totalScore ?? 0;
+    const totalScoreDelta = dimensions.trend?.delta?.totalScore ?? null;
+
+    return {
+      currentLevel: overallUserEvaluation?.mappedLevel ?? null,
+      averageSkillScores,
+      totalScoreCurrent,
+      totalScoreDelta,
+    };
+  }
+
+  private calculateWeightedTabScore(tabs: {
+    learningScore?: number | null;
+    speakScore?: number | null;
+    roleplayScore?: number | null;
+  }) {
+    const entries = [
+      { value: tabs.learningScore, weight: 0.4 },
+      { value: tabs.speakScore, weight: 0.35 },
+      { value: tabs.roleplayScore, weight: 0.25 },
+    ].filter((item) => typeof item.value === 'number');
+
+    if (entries.length === 0) return 0;
+
+    const totalWeight = entries.reduce((sum, item) => sum + item.weight, 0);
+    if (totalWeight <= 0) return 0;
+
+    return (
+      entries.reduce((sum, item) => sum + (item.value as number) * item.weight, 0) / totalWeight
+    );
+  }
+
+  private clampPercent(value: number): number {
+    if (!Number.isFinite(value)) return 0;
+    return Math.max(0, Math.min(100, Math.round(value)));
+  }
+
+  private getLevelMaxScore(level: Level): number {
+    const levelMaxScoreRange: Partial<Record<Level, number>> = {
+      [Level.A1]: 32,
+      [Level.A2]: 48,
+      [Level.B1]: 64,
+      [Level.B2]: 78,
+      [Level.C1]: 91,
+      [Level.C2]: 100,
+    };
+    return levelMaxScoreRange[level] ?? 100;
+  }
+
+  private calculateLevelProgressPercent(params: {
+    totalScoreCurrent: number;
+    currentLevel: Level;
+    learningCompletionPercent: number;
+  }): number {
+    const scorePercent = this.clampPercent(
+      (params.totalScoreCurrent / this.getLevelMaxScore(params.currentLevel)) * 100,
+    );
+    return this.clampPercent(scorePercent * 0.5 + params.learningCompletionPercent * 0.5);
+  }
+
+  private async updateLessonSummary(userId: string, lessonId: number) {
+    const t0 = Date.now();
+    const [learning, others] = await Promise.all([
+      this.evalutionHistoryService.getLearningHistory(userId, lessonId),
+      this.evalutionHistoryService.getOthersHistory(userId, lessonId),
+    ]);
+    const t1 = Date.now();
+
+    const learningMap = pickLatestByKey(learning, (h) => h.stepType ?? undefined);
+    const otherMap = pickLatestByKey(others, (h) => h.evaluationType ?? undefined);
+
+    const vocab = learningMap.get(LearningStepTypeEnum.VOCABULARY);
+    const grammar = learningMap.get(LearningStepTypeEnum.GRAMMAR);
+    const blank = learningMap.get(LearningStepTypeEnum.BLANK);
+
+    const speak = otherMap.get(EvaluationTypeEnum.SPEAK);
+    const roleplay = otherMap.get(EvaluationTypeEnum.ROLEPLAY);
+
+    const learningMetrics = await this.computeLearningMetricsByHistory(userId, lessonId);
+    const vocabAccuracy = learningMetrics.vocabAccuracy;
+    const grammarScore = learningMetrics.grammarTab1Score;
+    const learningScore =
+      learningMetrics.totals.vocab || learningMetrics.totals.grammar || learningMetrics.totals.blank
+        ? learningMetrics.tab1Score
+        : null;
+
+    const speakPa = extractPaAvg(speak);
+    const roleplayPa = extractPaAvg(roleplay);
+
+    const pronunciation = calculatePronunciationScore({
+      LP_Tab2_Speak: { pron_score: speakPa.pron },
+      Standalone_Speak: { pron_score: roleplayPa.pron },
+      Standalone_RolePlay: { pa_avg: { pron_score: roleplayPa.pron } },
+    });
+
+    const fluency = calculateFluencyScore({
+      LP_Tab2_Speak: { fluency_score: speakPa.fluency, prosody_score: speakPa.prosody },
+      Standalone_Speak: { fluency_score: roleplayPa.fluency, prosody_score: roleplayPa.prosody },
+      Standalone_RolePlay: { pa_avg: { fluency_score: roleplayPa.fluency } },
+    });
+
+    const vocabulary = calculateVocabularyScore({
+      LP_Tab1: { vocab_accuracy: vocabAccuracy },
+    });
+
+    const roleplayGrammarScore =
+      (
+        (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
+          grammar_score?: number;
+        }
+      )?.grammar_score ?? 0;
+    const roleplayCommScore =
+      (
+        (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
+          comm_score?: number;
+        }
+      )?.comm_score ?? 0;
+
+    const grammarDimension = calculateGrammarScore({
+      LP_Tab1: { grammar_tab1_score: grammarScore },
+      LP_Tab3_Conversation: { gpt_eval: { grammar_score: roleplayGrammarScore } },
+      Standalone_RolePlay: { gpt_eval: { grammar_score: roleplayGrammarScore } },
+    });
+
+    const gptEval = {
+      vocabulary: (vocab?.evaluationResult as Record<string, unknown>)?.gpt_eval ?? null,
+      grammar: (grammar?.evaluationResult as Record<string, unknown>)?.gpt_eval ?? null,
+      blank: (blank?.evaluationResult as Record<string, unknown>)?.gpt_eval ?? null,
+    };
+
+    const communication = calculateCommunicationScore({
+      LP_Tab3_Conversation: {
+        gpt_eval: { comm_score: roleplayCommScore },
+        pa_avg: { prosody_score: roleplayPa.prosody },
+      },
+      Standalone_RolePlay: {
+        gpt_eval: { comm_score: roleplayCommScore },
+        pa_avg: { prosody_score: roleplayPa.prosody },
+      },
+    });
+
+    const overallScore = this.calculateWeightedTabScore({
+      learningScore,
+      speakScore: speakPa.pron,
+      roleplayScore: roleplayPa.pron,
+    });
+
+    const mappedLevel = mappingLevel(overallScore);
+
+    const t2 = Date.now();
+    const existing = await this.evalutionHistoryService.findOneSummeryByLesson(userId, lessonId);
+
+    const previousScores = existing
+      ? {
+          learningScore: existing.learningScore ?? null,
+          speakScore: existing.speakScore ?? null,
+          roleplayScore: existing.roleplayScore ?? null,
+          totalEvaluationScore: existing.totalEvaluationScore ?? null,
+        }
+      : null;
+
+    const deltaScores = existing
+      ? {
+          learningScore:
+            typeof existing.learningScore === 'number'
+              ? learningScore - existing.learningScore
+              : null,
+          speakScore:
+            typeof existing.speakScore === 'number' ? speakPa.pron - existing.speakScore : null,
+          roleplayScore:
+            typeof existing.roleplayScore === 'number'
+              ? roleplayPa.pron - existing.roleplayScore
+              : null,
+          totalEvaluationScore:
+            typeof existing.totalEvaluationScore === 'number'
+              ? overallScore - existing.totalEvaluationScore
+              : null,
+        }
+      : null;
+    const t3 = Date.now();
+
+    let summary: LessonEvaluationSummary;
+    if (existing) {
+      summary = Object.assign(existing, {
+        learningScore,
+        speakScore: speakPa.pron,
+        roleplayScore: roleplayPa.pron,
+        totalEvaluationScore: overallScore,
+        mappedLevel,
+        dimensions: {
+          pronunciation,
+          fluency,
+          vocabulary,
+          grammar: grammarDimension,
+          communication,
+          gpt_eval: gptEval,
+          trend: {
+            previous: previousScores,
+            delta: deltaScores,
+          },
+        },
+      });
+    } else {
+      summary = await this.evalutionHistoryService.createSummary(
+        {
+          userId,
+          lessonId,
+          learningScore,
+          speakScore: speakPa.pron,
+          roleplayScore: roleplayPa.pron,
+          totalEvaluationScore: overallScore,
+          mappedLevel,
+        } as LessonEvaluationSummary,
+        { pronunciation, fluency, vocabulary, grammarDimension, communication },
+      );
+
+      summary.dimensions = {
+        ...(summary.dimensions ?? {}),
+        gpt_eval: gptEval,
+        trend: {
+          previous: null,
+          delta: null,
+        },
+      };
+    }
+
+    const t4 = Date.now();
+    await this.evalutionHistoryService.saveSummary(summary as LessonEvaluationSummary);
+    const t5 = Date.now();
+
+    this.logger.log(`[LessonSummary] fetch_ms=${t1 - t0} find_ms=${t3 - t2} save_ms=${t5 - t4}`);
+  }
+
+  private async getLearningCompletionProgressByLevel(userId: string, level: Level) {
+    const lessons = await this.dataSource.getRepository(LearningLesson).find({
+      where: { level },
+      select: ['id'],
+    });
+
+    const lessonIds = lessons.map((lesson) => lesson.id);
+    if (lessonIds.length === 0) {
+      return { totalLessons: 0, completedLessons: 0, percent: 0 };
+    }
+
+    const [learningDoneRows, speakDoneRows, roleplayDoneRows] = await Promise.all([
+      this.dataSource
+        .getRepository(UserProgressHistory)
+        .createQueryBuilder('uph')
+        .select('DISTINCT uph.lessonId', 'lessonId')
+        .where('uph.userId = :userId', { userId })
+        .andWhere('uph.lessonId IN (:...lessonIds)', { lessonIds })
+        .andWhere('uph.completionStatus = :status', { status: true })
+        .getRawMany<{ lessonId: number }>(),
+      this.dataSource
+        .getRepository(ProgressSpeak)
+        .createQueryBuilder('ps')
+        .innerJoin(Speak, 's', 's.id = ps.lessonId')
+        .select('DISTINCT ps.lessonId', 'lessonId')
+        .where('ps.userId = :userId', { userId })
+        .andWhere('ps.lessonId IN (:...lessonIds)', { lessonIds })
+        .andWhere('ps.completionStatus = :status', { status: true })
+        .andWhere('s.typeLearning = :typeLearning', { typeLearning: TypeSpeak.LEARNING })
+        .getRawMany<{ lessonId: number }>(),
+      this.dataSource
+        .getRepository(HistoryRoleplayLivekit)
+        .createQueryBuilder('hr')
+        .innerJoin(Roleplay, 'r', 'r.id = hr.roleplayId')
+        .select('DISTINCT hr.roleplayId', 'lessonId')
+        .where('hr.userId = :userId', { userId })
+        .andWhere('hr.roleplayId IN (:...lessonIds)', { lessonIds })
+        .andWhere('hr.completionStatus = :status', { status: true })
+        .andWhere('r.typeLearning = :typeLearning', { typeLearning: TypeRoleplayLearning.LEARNING })
+        .getRawMany<{ lessonId: number }>(),
+    ]);
+
+    const learningDoneSet = new Set(learningDoneRows.map((row) => Number(row.lessonId)));
+    const speakDoneSet = new Set(speakDoneRows.map((row) => Number(row.lessonId)));
+    const roleplayDoneSet = new Set(roleplayDoneRows.map((row) => Number(row.lessonId)));
+
+    let completedLessons = 0;
+    for (const lessonId of lessonIds) {
+      if (
+        learningDoneSet.has(lessonId) &&
+        speakDoneSet.has(lessonId) &&
+        roleplayDoneSet.has(lessonId)
+      ) {
+        completedLessons += 1;
+      }
+    }
+
+    const percent = Math.round((completedLessons / lessonIds.length) * 100);
+    return { totalLessons: lessonIds.length, completedLessons, percent };
+  }
+
+  private async updateOverallUserSummary(userId: string) {
+    const [learning, others] = await Promise.all([
+      this.evalutionHistoryService.getOverallSummary(userId),
+      this.evalutionHistoryService.getOthersOverallSummary(userId),
+    ]);
+
+    const learningMap = pickLatestByKey(learning, (h) => h.stepType ?? undefined);
+    const otherMap = pickLatestByKey(others, (h) => h.evaluationType ?? undefined);
+
+    const vocab = learningMap.get(LearningStepTypeEnum.VOCABULARY);
+    const grammar = learningMap.get(LearningStepTypeEnum.GRAMMAR);
+    const blank = learningMap.get(LearningStepTypeEnum.BLANK);
+
+    const speak = otherMap.get(EvaluationTypeEnum.SPEAK);
+    const roleplay = otherMap.get(EvaluationTypeEnum.ROLEPLAY);
+    const demo = otherMap.get(EvaluationTypeEnum.DEMO);
+
+    const learningMetrics = await this.computeLearningMetricsByHistory(userId);
+    const vocabAccuracy = learningMetrics.vocabAccuracy;
+    const grammarScore = learningMetrics.grammarTab1Score;
+    const learningScore =
+      learningMetrics.totals.vocab || learningMetrics.totals.grammar || learningMetrics.totals.blank
+        ? learningMetrics.tab1Score
+        : null;
+    const speakPa = extractPaAvg(speak);
+    const roleplayPa = extractPaAvg(roleplay);
+    const demoPa = extractPaAvg(demo);
+    const pronunciation = calculatePronunciationScore({
+      LP_Tab2_Speak: { pron_score: speakPa.pron },
+      Standalone_Speak: { pron_score: demoPa.pron },
+      Standalone_RolePlay: { pa_avg: { pron_score: roleplayPa.pron } },
+    });
+
+    const fluency = calculateFluencyScore({
+      LP_Tab2_Speak: { fluency_score: speakPa.fluency, prosody_score: speakPa.prosody },
+      Standalone_Speak: { fluency_score: demoPa.fluency, prosody_score: demoPa.prosody },
+      Standalone_RolePlay: { pa_avg: { fluency_score: roleplayPa.fluency } },
+    });
+
+    const vocabulary = calculateVocabularyScore({
+      LP_Tab1: { vocab_accuracy: vocabAccuracy },
+    });
+
+    const roleplayGrammarScore =
+      (
+        (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
+          grammar_score?: number;
+        }
+      )?.grammar_score ?? 0;
+    const roleplayCommScore =
+      (
+        (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
+          comm_score?: number;
+        }
+      )?.comm_score ?? 0;
+
+    const grammarDimension = calculateGrammarScore({
+      LP_Tab1: { grammar_tab1_score: grammarScore },
+      LP_Tab3_Conversation: { gpt_eval: { grammar_score: roleplayGrammarScore } },
+      Standalone_RolePlay: { gpt_eval: { grammar_score: roleplayGrammarScore } },
+    });
+
+    const gptEval = {
+      vocabulary: (vocab?.evaluationResult as Record<string, unknown>)?.gpt_eval ?? null,
+      grammar: (grammar?.evaluationResult as Record<string, unknown>)?.gpt_eval ?? null,
+      blank: (blank?.evaluationResult as Record<string, unknown>)?.gpt_eval ?? null,
+    };
+
+    const communication = calculateCommunicationScore({
+      LP_Tab3_Conversation: {
+        gpt_eval: { comm_score: roleplayCommScore },
+        pa_avg: { prosody_score: roleplayPa.prosody },
+      },
+      Standalone_RolePlay: {
+        gpt_eval: { comm_score: roleplayCommScore },
+        pa_avg: { prosody_score: roleplayPa.prosody },
+      },
+    });
+
+    const overallScore = this.calculateWeightedTabScore({
+      learningScore,
+      speakScore: speakPa.pron,
+      roleplayScore: roleplayPa.pron,
+    });
+
+    const mappedLevel = mappingLevel(overallScore);
+
+    const existing = await this.evalutionHistoryService.findOneUserSummary(userId);
+    const summary = existing
+      ? Object.assign(existing, {
+          totalScore: overallScore,
+          mappedLevel,
+          dimensions: {
+            pronunciation,
+            fluency,
+            vocabulary,
+            grammar: grammarDimension,
+            communication,
+            gpt_eval: gptEval,
+            trend: {
+              previous: { totalScore: existing.totalScore ?? null },
+              delta:
+                typeof existing.totalScore === 'number'
+                  ? { totalScore: overallScore - existing.totalScore }
+                  : { totalScore: null },
+            },
+          },
+          latestSources: {
+            vocabHistoryId: vocab?.id ?? null,
+            grammarHistoryId: grammar?.id ?? null,
+            blankHistoryId: blank?.id ?? null,
+            speakHistoryId: speak?.id ?? null,
+            roleplayHistoryId: roleplay?.id ?? null,
+            demoHistoryId: demo?.id ?? null,
+          },
+        })
+      : await this.evalutionHistoryService.createUserSummary({
+          userId,
+          totalScore: overallScore,
+          mappedLevel,
+          dimensions: {
+            pronunciation,
+            fluency,
+            vocabulary,
+            grammar: grammarDimension,
+            communication,
+            gpt_eval: gptEval,
+            trend: { previous: { totalScore: null }, delta: { totalScore: null } },
+          },
+          latestSources: {
+            vocabHistoryId: vocab?.id ?? null,
+            grammarHistoryId: grammar?.id ?? null,
+            blankHistoryId: blank?.id ?? null,
+            speakHistoryId: speak?.id ?? null,
+            roleplayHistoryId: roleplay?.id ?? null,
+            demoHistoryId: demo?.id ?? null,
+          },
+        });
+
+    const saved = await this.evalutionHistoryService.saveUserSummary(summary);
+
+    const userRepo = this.dataSource.getRepository(User);
+    const rewardUser = await userRepo.findOne({ where: { id: userId } });
+    if (
+      rewardUser &&
+      !rewardUser.isPronunciationMilestoneRewarded &&
+      typeof pronunciation === 'number' &&
+      pronunciation > 80
+    ) {
+      await this.coinService.applyBySource(
+        userId,
+        CoinTransactionSource.PRONUNCIATION_MILESTONE_80,
+      );
+      rewardUser.isPronunciationMilestoneRewarded = true;
+      await userRepo.save(rewardUser);
+    }
+
+    const existingProfile = await this.dataSource
+      .getRepository(Profile)
+      .findOne({ where: { userId } });
+    const activeLearningLevel = (existingProfile?.currentLevel ??
+      existingProfile?.level ??
+      mappedLevel ??
+      Level.A1) as Level;
+    const learningProgress = await this.getLearningCompletionProgressByLevel(
+      userId,
+      activeLearningLevel,
+    );
+    const progressLevel = this.calculateLevelProgressPercent({
+      totalScoreCurrent: overallScore,
+      currentLevel: activeLearningLevel,
+      learningCompletionPercent: learningProgress.percent,
+    });
+
+    if (progressLevel < 100 || learningProgress.percent < 100) {
+      return { summary: saved, levelChanged: false };
+    }
+
+    const levelUpdate = await this.profileLevelService.updateProfileLevelIfNeeded(
+      userId,
+      mappedLevel,
+    );
+
+    if (!levelUpdate.levelChanged) {
+      return { summary: saved, levelChanged: false };
+    }
+
+    const updatedActiveLearningLevel = levelUpdate.currentLevel ?? mappedLevel;
+    const updatedLearningProgress = await this.getLearningCompletionProgressByLevel(
+      userId,
+      updatedActiveLearningLevel,
+    );
+
+    if (updatedLearningProgress.percent < 100) {
+      return { summary: saved, levelChanged: true };
+    }
+
+    if (updatedActiveLearningLevel === Level.C2) {
+      return { summary: saved, levelChanged: true };
+    }
+
+    const bumpedToNextLevel = await this.profileLevelService.updateProfileLevelIfNeeded(
+      userId,
+      (Number(updatedActiveLearningLevel) + 1) as Level,
+    );
+
+    return {
+      summary: saved,
+      levelChanged: levelUpdate.levelChanged || bumpedToNextLevel.levelChanged,
+    };
+  }
+}

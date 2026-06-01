@@ -1,0 +1,60 @@
+version: '3.2'
+
+services:
+  learn_pro:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: learn_pro
+    # depends_on:
+    #   - db
+    ports:
+      - "5000:5000"
+    networks:
+      - nest-application
+    # environment:
+    #   DB_HOST: db
+      # REDIS_HOST: ${REDIS_HOST}
+      # REDIS_PORT: ${REDIS_PORT}
+      # REDIS_PASSWORD: eYVX7EwVmmxKPCDmwMtyKVge8oLd4123
+    working_dir: /usr/src/app
+  # cache:
+  #   image: redis:6.2-alpine
+  #   restart: always
+  #   ports:
+  #     - '6379:6379'
+  #   command: redis-server --save 20 1 --loglevel warning --requirepass eYVX7EwVmmxKPCDmwMtyKVge8oLd4123
+  #   volumes: 
+  #     - cache:/data
+  # db:
+  #   image: postgres:16.1-alpine
+  #   ports:
+  #     - ${DATABASE_PORT}:5432
+  #   volumes:
+  #     - boilerplate-db:/var/lib/postgresql/data
+  #   environment:
+  #     POSTGRES_HOST: ${DATABASE_HOST}
+  #     POSTGRES_USER: ${DATABASE_USERNAME}
+  #     POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
+  #     POSTGRES_DB: ${DATABASE_NAME}
+  #   networks:
+  #     - nest-application
+  # db:
+  #   image: mysql:latest
+  #   container_name: mysql-docker-2
+  #   environment:
+  #     MYSQL_ROOT_PASSWORD: ${DB_PASS}
+  #     MYSQL_DATABASE: ${DB_DATABASE}
+  #   restart: unless-stopped
+  #   ports:
+  #     - '3306:3306'
+  #   networks:
+  #     - nest-application
+volumes:
+  cache:
+    driver: local
+  # boilerplate-db:
+  #   driver: local
+networks:
+  nest-application:
+    driver: bridge

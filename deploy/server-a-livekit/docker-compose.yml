@@ -1,0 +1,22 @@
+version: "3.9"
+
+# Server A — LearnPro_LiveKit_Demo (69.164.245.138)
+# Chạy MỘT MÌNH LiveKit server. Agent + Backend ở Server B (153).
+#
+# Bring up:
+#   cd /root/linaoi-livekit
+#   cp .env.example .env  # điền LIVEKIT_API_KEY + SECRET
+#   docker compose up -d
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.7
+    container_name: linaoi-livekit
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    environment:
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    network_mode: host  # required for UDP port range 50000-50100

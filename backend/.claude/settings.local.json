@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl *)",
+      "Bash(npm run *)",
+      "Bash(bash -n \"/mnt/c/Users/ADMIN/Documents/ProxProject/learn-pro/scripts/monitor-discord.sh\")",
+      "Bash(DISCORD_WEBHOOK_URL=\"https://example.com/webhook\" APP_CONTAINER_NAME=\"learn-pro\" APP_HEALTH_URL=\"http://127.0.0.1:5000/learn-pro/v1/health/ready\" APP_METRICS_URL=\"http://127.0.0.1:5000/learn-pro/v1/metrics\" \"/mnt/c/Users/ADMIN/Documents/ProxProject/learn-pro/scripts/monitor-discord.sh\")",
+      "Bash(bash -n \"scripts/monitor-discord.sh\")",
+      "Bash(DISCORD_WEBHOOK_URL=\"https://example.com/webhook\" APP_CONTAINER_NAME=\"learn-pro\" APP_HEALTH_URL=\"http://127.0.0.1:5000/learn-pro/v1/health/ready\" APP_METRICS_URL=\"http://127.0.0.1:5000/learn-pro/v1/metrics\" bash \"scripts/monitor-discord.sh\")",
+      "Bash(python3 *)",
+      "Bash(grep -RIn \"-10\" src/modules/coin src/modules)"
+    ]
+  }
+}

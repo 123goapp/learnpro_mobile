@@ -1,0 +1,23 @@
+# env
+.env
+.env.local
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# node
+**/node_modules/
+**/dist/
+
+# logs
+*.log
+logs/
+
+# misc
+.DS_Store
+.idea/
+.vscode/

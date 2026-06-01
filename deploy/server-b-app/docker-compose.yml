@@ -1,0 +1,132 @@
+version: "3.9"
+
+# Server B — LearnPro_Agent+Backend_Demo (69.164.245.153)
+# Chạy: postgres + redis + backend + agent-learnpath + agent-roleplay.
+# Postgres chạy LOCAL (DB riêng learn_pro, volume pgdata). Backend + agents
+# trỏ về service "postgres" nội bộ (DATABASE_HOST=postgres trong .env).
+# Đã tách khỏi DB ngoài 153.75.226.165 (DB đó hay bị snapshot-restore đè,
+# xoá mất các cột additive như subTheme/agentState).
+# LiveKit ở Server A (69.164.245.138).
+#
+# Bring up:
+#   cd /root/linaoi-v3
+#   docker compose -f deploy/server-b-app/docker-compose.yml --env-file .env up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: linaoi-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DATABASE_USERNAME}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
+      POSTGRES_DB: ${DATABASE_NAME}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USERNAME} -d ${DATABASE_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: linaoi-redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}"]
+    # NOTE: NOT exposed to host — only backend container reaches via internal network.
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    container_name: linaoi-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../../.env
+    environment:
+      # DATABASE_HOST=postgres (local service) đặt trong .env.
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_HOST_CRON: redis
+      REDIS_PORT_CRON: "6379"
+      LIVEKIT_WS_URL: ws://69.164.245.138:7880
+      DATABASE_SYNCHRONIZE: "false"
+    ports:
+      - "${APP_PORT:-3000}:3000"
+
+  agent-learnpath:
+    build:
+      context: ../../agent-learnpath
+      dockerfile: Dockerfile
+    container_name: linaoi-agent-learnpath
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    env_file:
+      - ../../.env
+    environment:
+      LIVEKIT_URL: ws://69.164.245.138:7880
+      BACKEND_BASE_URL: http://backend:3000
+      # Agents need their own DB env (different naming than backend).
+      # Pull from .env: DATABASE_* maps onto DB_*.
+      DB_HOST: ${DATABASE_HOST}
+      DB_PORT: ${DATABASE_PORT}
+      DB_NAME: ${DATABASE_NAME}
+      DB_USER: ${DATABASE_USERNAME}
+      DB_PASSWORD: ${DATABASE_PASSWORD}
+
+  agent-roleplay:
+    build:
+      context: ../../agent-roleplay
+      dockerfile: Dockerfile
+    container_name: linaoi-agent-roleplay
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    env_file:
+      - ../../.env
+    environment:
+      LIVEKIT_URL: ws://69.164.245.138:7880
+      BACKEND_BASE_URL: http://backend:3000
+      DB_HOST: ${DATABASE_HOST}
+      DB_PORT: ${DATABASE_PORT}
+      DB_NAME: ${DATABASE_NAME}
+      DB_USER: ${DATABASE_USERNAME}
+      DB_PASSWORD: ${DATABASE_PASSWORD}
+
+  # Freetalk agent (PRD §5, registered with agent_name=freetalk-agent).
+  # No DB env needed — everything goes via backend internal HTTP API.
+  agent-freetalk:
+    build:
+      context: ../../agent-freetalk
+      dockerfile: Dockerfile
+    container_name: linaoi-agent-freetalk
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_started
+    env_file:
+      - ../../.env
+    environment:
+      LIVEKIT_URL: ws://69.164.245.138:7880
+      BACKEND_BASE_URL: http://backend:3000
+
+volumes:
+  pgdata:

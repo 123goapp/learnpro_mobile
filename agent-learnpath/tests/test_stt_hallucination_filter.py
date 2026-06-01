@@ -1,0 +1,84 @@
+"""Regression lock for the 2026-06-01 Whisper STT prompt-echo bug (LearnPath Tab 1).
+
+What happened:
+  agent-learnpath passes a bilingual `prompt=` to OpenAI STT to bias
+  transcription toward the lesson's English vocab. Whisper treats the
+  prompt as a SAMPLE corpus, not an instruction. During silence /
+  background noise, the model echoes the prompt back as if the user
+  said it → iOS chat shows a phantom user bubble, and the LLM replies
+  to its own STT prompt ("Okay, mình sẽ giữ nguyên...").
+
+Fix (locked by these tests):
+  1. `stt_hallucination.is_likely_stt_hallucination(text)` rejects any
+     transcript containing the instructional prompt phrases.
+  2. `agent_main.py` imports the filter AND calls it inside the
+     `user_input_transcribed` handler before persisting / emitting.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from stt_hallucination import is_likely_stt_hallucination
+
+
+AGENT_MAIN = (Path(__file__).resolve().parent.parent / "agent_main.py").read_text(
+    encoding="utf-8"
+)
+
+
+# ── Filter behavior ──────────────────────────────────────────────────
+
+
+def test_filter_drops_learnpath_stt_prompt_echo():
+    """The exact static text of the LearnPath STT prompt must be flagged."""
+    text = (
+        "This is a bilingual English lesson. The learner may speak Vietnamese "
+        "or English. Lesson: Greetings. Target English vocab: hello, goodbye. "
+        "Keep the original language; do NOT translate."
+    )
+    assert is_likely_stt_hallucination(text) is True
+
+
+def test_filter_drops_partial_echoes():
+    assert is_likely_stt_hallucination("this is a bilingual english lesson") is True
+    assert is_likely_stt_hallucination("Keep the original language") is True
+    assert is_likely_stt_hallucination("do NOT translate") is True
+
+
+def test_filter_drops_empty_or_whitespace():
+    assert is_likely_stt_hallucination("") is True
+    assert is_likely_stt_hallucination("   ") is True
+
+
+def test_filter_keeps_real_learner_speech():
+    """Real utterances must pass through (no false positives)."""
+    for ok in (
+        "Hello, how are you?",
+        "Tôi muốn học tiếng Anh",
+        "I go to school every day",
+        "Xin chào",
+        "My favorite food is pho",
+    ):
+        assert is_likely_stt_hallucination(ok) is False, ok
+
+
+# ── Wiring lock (source-level) ───────────────────────────────────────
+
+
+def test_agent_main_imports_filter():
+    assert "from stt_hallucination import is_likely_stt_hallucination" in AGENT_MAIN
+
+
+def test_agent_main_calls_filter_in_transcript_handler():
+    """The handler must drop hallucinations before record_user_turn.
+
+    Scope the check to the `_on_user_transcribed` handler — `record_user_turn`
+    also appears in the keyboard handler earlier in the file, so a whole-file
+    index would compare against the wrong call site.
+    """
+    assert "is_likely_stt_hallucination(text)" in AGENT_MAIN
+    handler = AGENT_MAIN[AGENT_MAIN.index("def _on_user_transcribed") :]
+    drop_idx = handler.index("is_likely_stt_hallucination(text)")
+    persist_idx = handler.index("record_user_turn(text)")
+    assert drop_idx < persist_idx, "filter must run before record_user_turn"

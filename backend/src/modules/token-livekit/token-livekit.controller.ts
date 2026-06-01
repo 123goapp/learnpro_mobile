@@ -1,0 +1,274 @@
+import { FreetalkHistoryType } from '@modules/freetalk/const/freetalk.const';
+import { FreetalkService } from '@modules/freetalk/services/freetalk.service';
+import { UserService } from '@modules/user/services/user.service';
+import { BadRequestException, Body, Controller, Post, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import {
+  generateToken,
+  generateTokenDemo,
+  generateTokenLearnPath,
+  generateTokenRoleplay,
+  generateTokenTranslate,
+} from '@share/utils/aes-function';
+import { randomUUID } from 'crypto';
+import { AuthGuard } from 'src/common/guards/auth.guard';
+import { LivekitDTO, TokenLivekitTranslate } from './dto/token-livekit.dto';
+/**
+ * Build a human-readable default name for an auto-created Freetalk
+ * conversation. iOS hides any row with `name == null` from the
+ * history list ("Gần đây"), so we always seed a label here. Format
+ * keeps it short + locale-friendly Vietnamese: "Trò chuyện HH:mm
+ * DD/MM" (the agent's actual topic title can replace this later in
+ * a phase-2 LLM-generated summary step).
+ */
+function buildDefaultFreetalkName(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const hh = pad(now.getHours());
+  const mm = pad(now.getMinutes());
+  const dd = pad(now.getDate());
+  const mo = pad(now.getMonth() + 1);
+  return `Trò chuyện ${hh}:${mm} ${dd}/${mo}`;
+}
+
+@Controller('token-livekit')
+@ApiBearerAuth()
+@UseGuards(AuthGuard)
+@ApiTags('Token LiveKit')
+export class TokenLiveKitController {
+  constructor(
+    private readonly userService: UserService,
+    private readonly freetalkService: FreetalkService,
+  ) {}
+
+  @Post('generate')
+  @ApiOperation({
+    summary: 'Generate LiveKit token',
+    description: 'Generate LiveKit access token for a user (used in realtime / audio / video)',
+  })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      example: {
+        token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...',
+      },
+    },
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'User not found',
+  })
+  async generateTokenLiveKit(@Body() data: LivekitDTO) {
+    if (!data?.userId) {
+      throw new BadRequestException('userId is required');
+    }
+    const user = (await this.userService.findProfile(data.userId)).data;
+
+    if (!user) {
+      throw new BadRequestException('User not found');
+    }
+
+    // Freetalk fresh-entry: iOS does NOT pre-create a FreetalkHistory
+    // before requesting a token. When `lessonId` is missing or 0, we
+    // bootstrap a conversation here so the Python agent worker has a
+    // real `conversationId` to fetch context against. Re-entry (resume)
+    // still works — iOS passes the existing FreetalkHistory.id as
+    // `lessonId` and we forward it unchanged.
+    //
+    // The default `name` matters: iOS `FreeTalkService.swift:41` does
+    // `compactMap { guard let name = item.name }`, filtering out any
+    // conversation with a null name. Without a default, the auto-
+    // created row never appears in the "Gần đây" history list.
+    // Phase 2 will replace this with an LLM-generated topic title
+    // derived from the first user turn.
+    let conversationId = data.lessonId;
+    if (!conversationId || conversationId <= 0) {
+      const created = await this.freetalkService.createConversation({
+        userId: data.userId,
+        type: FreetalkHistoryType.FREETALK,
+        name: buildDefaultFreetalkName(),
+      });
+      conversationId = created?.data?.id;
+      if (!conversationId) {
+        throw new BadRequestException(
+          'Failed to bootstrap Freetalk conversation',
+        );
+      }
+    }
+
+    const token = await generateToken({
+      identity: data.userId,
+      lessonId: conversationId,
+      name: user.name,
+      room: `room_${user.id}_${randomUUID()}`,
+      language: user.nativeLanguage,
+      level: user?.level || 1,
+      paymentStatus: user.paymentStatus,
+      conversationType: FreetalkHistoryType.FREETALK,
+    });
+
+    // Return the conversation id alongside the token so iOS can use
+    // it for subsequent calls (hint / messages / exit-time). Adding
+    // fields is forward-compatible with the current iOS Codable which
+    // only decodes `token`.
+    return { token, conversationId };
+  }
+
+  @Post('generate-learn-path')
+  @ApiOperation({
+    summary: 'Generate LiveKit token for learn path',
+    description:
+      'Generate LiveKit access token for a user in learn path (used in realtime / audio / video)',
+  })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      example: {
+        token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...',
+      },
+    },
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'User not found',
+  })
+  async generateTokenLiveKitLearnPath(@Body() data: LivekitDTO) {
+    if (!data?.userId) {
+      throw new BadRequestException('userId is required');
+    }
+    const user = (await this.userService.findProfile(data.userId)).data;
+
+    if (!user) {
+      throw new BadRequestException('User not found');
+    }
+
+    const roomName = `learn_pro_room_${user.id}_${randomUUID()}`;
+
+    const token = await generateTokenLearnPath({
+      identity: data.userId,
+      name: user.name,
+      room: roomName,
+      lessonId: data.lessonId,
+    });
+
+    return { token, roomName };
+  }
+
+  @Post('generate-role-play')
+  @ApiOperation({
+    summary: 'Generate LiveKit token for role play',
+    description:
+      'Generate LiveKit access token for a user in role play (used in realtime / audio / video)',
+  })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      example: {
+        token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...',
+      },
+    },
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'User not found',
+  })
+  async generateTokenLiveKitRoleplay(@Body() data: LivekitDTO) {
+    if (!data?.userId) {
+      throw new BadRequestException('userId is required');
+    }
+    const profile = (await this.userService.findProfile(data.userId)).data;
+
+    if (!profile) {
+      throw new BadRequestException('profile not found');
+    }
+
+    const token = await generateTokenRoleplay({
+      identity: data.userId,
+      name: profile.name,
+      room: `roleplay_room_${profile.id}_${randomUUID()}`,
+      lessonId: data.lessonId,
+      language: profile.nativeLanguage,
+      level: profile?.level || 1,
+      paymentStatus: profile.paymentStatus,
+    });
+
+    return { token };
+  }
+
+  @Post('generate-demo')
+  @ApiOperation({
+    summary: 'Generate LiveKit token for demo',
+    description:
+      'Generate LiveKit access token for a user in demo (used in realtime / audio / video)',
+  })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      example: {
+        token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...',
+      },
+    },
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'User not found',
+  })
+  async generateTokenLivekiteDemo(@Body() data: LivekitDTO) {
+    if (!data?.userId) {
+      throw new BadRequestException('userId is required');
+    }
+    const profile = (await this.userService.findProfile(data.userId)).data;
+
+    if (!profile) {
+      throw new BadRequestException('User not found');
+    }
+
+    const token = await generateTokenDemo({
+      identity: data.userId,
+      name: profile.name,
+      level: profile.level,
+      nativeLanguage: profile.nativeLanguage,
+      room: `demo_room_${data.userId}_${randomUUID()}`,
+    });
+
+    return { token };
+  }
+
+  @Post('generate-translate')
+  @ApiOperation({
+    summary: 'Generate LiveKit token for translate live',
+    description:
+      'Generate LiveKit access token for a user in translate live (used in realtime / audio / video)',
+  })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      example: {
+        token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...',
+      },
+    },
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'User not found',
+  })
+  async generateTokenLivekitTranslate(@Body() data: TokenLivekitTranslate) {
+    if (!data?.userId) {
+      throw new BadRequestException('userId is required');
+    }
+    const user = (await this.userService.findOne(data.userId)).data;
+
+    if (!user) {
+      throw new BadRequestException('User not found');
+    }
+
+    const token = await generateTokenTranslate({
+      identity: user.id.toString(),
+      sourceLanguage: data.sourceLanguage,
+      targetLanguage: data.targetLanguage,
+      room: `translate_room_${user.id}_${randomUUID()}`,
+      conversationType: FreetalkHistoryType.TRANSLATE,
+    });
+
+    return { token };
+  }
+}

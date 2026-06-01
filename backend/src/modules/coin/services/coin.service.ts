@@ -1,0 +1,308 @@
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
+
+const DAILY_LOGIN_REWARD = 2;
+const DEFAULT_TIMEZONE = 'GMT+7';
+const TIMEZONE_REGEX = /^GMT([+-])(\d{1,2})$/;
+import { User } from '@modules/user/entities/user.entity';
+import { UserStreak } from '@modules/streak/entities/user-streak.entity';
+import {
+  CoinTransaction,
+  CoinTransactionSource,
+  CoinTransactionType,
+} from '../entities/coin-transaction.entity';
+import { CoinHistoryQueryDto } from '../dtos/coin-history-query.dto';
+import { SpendCoinDto } from '../dtos/spend-coin.dto';
+import { WinstonLoggerService } from '@modules/logger/services/logger.service';
+import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
+
+@Injectable()
+export class CoinService {
+  constructor(
+    @InjectRepository(CoinTransaction)
+    private readonly txRepo: Repository<CoinTransaction>,
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
+    @InjectRepository(UserStreak)
+    private readonly streakRepo: Repository<UserStreak>,
+    private readonly dataSource: DataSource,
+    private readonly logger: WinstonLoggerService,
+    private readonly cacheInvalidation: CacheInvalidationService,
+  ) {}
+
+  getRank(balance: number) {
+    if (balance >= 5000) return 'Bạch Kim';
+    if (balance >= 2500) return 'Vàng';
+    if (balance >= 1000) return 'Bạc';
+    return 'Đồng';
+  }
+
+  async getUserBalance(userId: string) {
+    const user = await this.userRepo.findOne({ where: { id: userId } });
+    if (!user) throw new NotFoundException('User not found');
+    const balance = Number(user.balance ?? 0);
+    return { balance, rank: this.getRank(balance) };
+  }
+
+  async getUserCoins(userId: string, query: CoinHistoryQueryDto) {
+    const { balance, rank } = await this.getUserBalance(userId);
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 50;
+
+    // ✅ Lấy danh sách transactions (phân trang)
+    const [items, total] = await this.txRepo.findAndCount({
+      where: { userId },
+      order: { createdAt: 'DESC' },
+      skip: (page - 1) * limit,
+      take: limit,
+    });
+
+    // ✅ Gộp tổng coins theo từng source/type
+    const summaryRaw = await this.txRepo
+      .createQueryBuilder('tx')
+      .select('tx.source', 'source')
+      .addSelect('SUM(tx.amount)', 'total')
+      .addSelect('COUNT(*)', 'count')
+      .where('tx.userId = :userId', { userId })
+      .groupBy('tx.source')
+      .getRawMany();
+
+    const summary = summaryRaw.map((row) => ({
+      source: row.source as CoinTransactionSource,
+      total: Number(row.total),
+      count: Number(row.count),
+    }));
+
+    return {
+      balance,
+      rank,
+      summary, // ✅ tổng theo từng type
+      transactions: items,
+      pagination: {
+        page,
+        limit,
+        total,
+      },
+    };
+  }
+
+  private async ensureStreakRow(userId: string) {
+    let streak = await this.streakRepo.findOne({ where: { userId } });
+    if (!streak) {
+      streak = this.streakRepo.create({
+        userId,
+        streakDays: 0,
+        longestStreak: 0,
+        streakFreezeRemaining: 0,
+        coinBalance: 0,
+      });
+      await this.streakRepo.save(streak);
+    }
+    return streak;
+  }
+
+  private readonly sourceAmountMap: Partial<Record<CoinTransactionSource, number>> = {
+    [CoinTransactionSource.DAILY_LOGIN]: 2,
+    [CoinTransactionSource.STREAK_MILESTONE_7]: 50,
+    [CoinTransactionSource.STREAK_MILESTONE_30]: 200,
+    [CoinTransactionSource.SPEND_STREAK_FREEZE]: -50,
+    [CoinTransactionSource.SPEND_BONUS_LESSON]: -30,
+    [CoinTransactionSource.SPEND_ROLEPLAY_HINT]: -10,
+    [CoinTransactionSource.SPEND_HINT]: -10,
+    [CoinTransactionSource.COMPLETE_LESSON_LEARN]: 5,
+    [CoinTransactionSource.COMPLETE_LESSON_SPEAK]: 5,
+    [CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY]: 10,
+    [CoinTransactionSource.COMPLETE_ALL_TABS]: 20,
+    [CoinTransactionSource.PRONUNCIATION_MILESTONE_80]: 80,
+  };
+
+  private resolveAmount(source: CoinTransactionSource, amountOverride?: number) {
+    if (source === CoinTransactionSource.SPEND_CHARACTER) {
+      if (amountOverride === undefined || amountOverride === null || amountOverride <= 0) {
+        throw new BadRequestException('Amount is required for SPEND_CHARACTER');
+      }
+      return -Math.abs(amountOverride);
+    }
+
+    const amount = this.sourceAmountMap[source];
+    if (amount === undefined) {
+      throw new BadRequestException(`Source ${source} is not configured`);
+    }
+    return amount;
+  }
+
+  private isHintSource(source: CoinTransactionSource) {
+    return (
+      source === CoinTransactionSource.SPEND_HINT ||
+      source === CoinTransactionSource.SPEND_ROLEPLAY_HINT
+    );
+  }
+
+  private async hasRecentTransaction(
+    userId: string,
+    source: CoinTransactionSource,
+    dedupeWindowMs: number,
+  ) {
+    const since = new Date(Date.now() - dedupeWindowMs);
+    const existing = await this.txRepo
+      .createQueryBuilder('tx')
+      .where('tx.userId = :userId', { userId })
+      .andWhere('tx.source = :source', { source })
+      .andWhere('tx.createdAt >= :since', { since })
+      .getCount();
+    return existing > 0;
+  }
+
+  async applyBySource(
+    userId: string,
+    source: CoinTransactionSource,
+    amountOverride?: number,
+    dedupeWindowMs?: number,
+  ) {
+    const amount = this.resolveAmount(source, amountOverride);
+
+    if (dedupeWindowMs && this.isHintSource(source)) {
+      const isDuplicated = await this.hasRecentTransaction(userId, source, dedupeWindowMs);
+      if (isDuplicated) {
+        const user = await this.userRepo.findOne({ where: { id: userId }, select: ['balance'] });
+        const balance = Number(user?.balance ?? 0);
+        return { balance, rank: this.getRank(balance) };
+      }
+    }
+
+    const queryRunner = this.dataSource.createQueryRunner();
+    await queryRunner.connect();
+    await queryRunner.startTransaction();
+    try {
+      const user = await queryRunner.manager.findOne(User, { where: { id: userId } });
+      if (!user) throw new NotFoundException('User not found');
+
+      const streak = await this.ensureStreakRow(userId);
+      const currentBalance = Number(user.balance ?? 0);
+      const nextBalance = currentBalance + amount;
+
+      if (nextBalance < 0) {
+        throw new BadRequestException('Insufficient coin balance');
+      }
+
+      user.balance = nextBalance.toFixed(2);
+      streak.coinBalance = nextBalance;
+
+      await queryRunner.manager.save(user);
+      await queryRunner.manager.save(streak);
+      await queryRunner.manager.save(
+        this.txRepo.create({
+          userId,
+          amount,
+          type: amount >= 0 ? CoinTransactionType.CREDIT : CoinTransactionType.DEBIT,
+          source,
+        }),
+      );
+
+      await queryRunner.commitTransaction();
+      await this.cacheInvalidation.invalidateUserAggregates(userId);
+      return { balance: nextBalance, rank: this.getRank(nextBalance) };
+    } catch (err) {
+      await queryRunner.rollbackTransaction();
+      throw err;
+    } finally {
+      await queryRunner.release();
+    }
+  }
+
+  async addCoins(userId: string, amount: number, source: CoinTransactionSource) {
+    if (amount <= 0) throw new BadRequestException('Amount must be positive');
+    return this.applyBySource(userId, source);
+  }
+
+  private getTimezoneOffsetMinutes(timeZone?: string | null) {
+    const fallback = 7 * 60;
+    if (!timeZone) return fallback;
+
+    const normalized = timeZone.replace(/\s+/g, '').toUpperCase();
+    const match = normalized.match(TIMEZONE_REGEX);
+    if (!match) return fallback;
+
+    const sign = match[1] === '+' ? 1 : -1;
+    const hours = Number(match[2]);
+    if (!Number.isFinite(hours) || hours > 14) return fallback;
+
+    return sign * hours * 60;
+  }
+
+  private getDayRangeByTimezone(now: Date, timeZone?: string | null) {
+    const offsetMinutes = this.getTimezoneOffsetMinutes(timeZone ?? DEFAULT_TIMEZONE);
+    const localMs = now.getTime() + offsetMinutes * 60 * 1000;
+    const localDate = new Date(localMs);
+
+    const startLocalMs = Date.UTC(
+      localDate.getUTCFullYear(),
+      localDate.getUTCMonth(),
+      localDate.getUTCDate(),
+      0,
+      0,
+      0,
+      0,
+    );
+    const endLocalMs = startLocalMs + 24 * 60 * 60 * 1000;
+
+    return {
+      startOfDay: new Date(startLocalMs - offsetMinutes * 60 * 1000),
+      endOfDay: new Date(endLocalMs - offsetMinutes * 60 * 1000),
+    };
+  }
+
+  async grantDailyLoginIfEligible(userId: string, timeZone?: string) {
+    const user = await this.userRepo.findOne({
+      where: { id: userId },
+      select: ['id', 'balance', 'timeZone'],
+    });
+    const effectiveTimezone = timeZone ?? user?.timeZone ?? DEFAULT_TIMEZONE;
+
+    const now = new Date();
+    const { startOfDay, endOfDay } = this.getDayRangeByTimezone(now, effectiveTimezone);
+
+    const existing = await this.txRepo
+      .createQueryBuilder('tx')
+      .where('tx.userId = :userId', { userId })
+      .andWhere('tx.source = :source', { source: CoinTransactionSource.DAILY_LOGIN })
+      .andWhere('tx.createdAt >= :startOfDay', { startOfDay })
+      .andWhere('tx.createdAt < :endOfDay', { endOfDay })
+      .getCount();
+
+    if (existing > 0) {
+      const balance = Number(user?.balance ?? 0);
+      return { balance, rank: this.getRank(balance), rewarded: false };
+    }
+
+    const result = await this.applyBySource(
+      userId,
+      CoinTransactionSource.DAILY_LOGIN,
+      DAILY_LOGIN_REWARD,
+    );
+    return { ...result, rewarded: true };
+  }
+
+  async spendCoins(dto: SpendCoinDto) {
+    const t0 = Date.now();
+    const res = await this.applyBySource(dto.userId, dto.source, dto.amount, dto.dedupeWindowMs);
+    const t1 = Date.now();
+    this.logger.log(`[CoinSpend] total_ms=${t1 - t0} source=${dto.source}`);
+    return res;
+  }
+
+  async recordTransaction(payload: {
+    userId: string;
+    amount: number;
+    source: CoinTransactionSource;
+  }) {
+    const tx = this.txRepo.create({
+      userId: payload.userId,
+      amount: payload.amount,
+      source: payload.source,
+      type: payload.amount >= 0 ? CoinTransactionType.CREDIT : CoinTransactionType.DEBIT, // ✅ tự động set theo dấu amount
+    });
+    return this.txRepo.save(tx);
+  }
+}

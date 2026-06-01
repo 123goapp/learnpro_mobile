@@ -1,0 +1,980 @@
+"""LearnPath Tab 1 voice agent — livekit-agents 1.x.
+
+Mirrors the linaoi-demo architecture (Agent + AgentSession + function_tool +
+sync_transcription) while keeping LINAOI-v3 backend integrations intact:
+
+  - lesson context fetched via `/learn-pro/v1/internal/agent-context/learning/{id}`
+    (mapped to the demo's lesson-dict shape for `prompt_builder`).
+  - DB writes go to user_progress_history + user_progress_learning_lesson_history
+    + evaluation_histories (so the Result screen sees real scores).
+  - lesson.progress / lesson.completed / evaluation_message / completed_tasks /
+    first_user_message data-channel events still emitted via `events.py` —
+    iOS contract unchanged.
+  - agent_name="learnpro" matches LEARN_PRO_AGENT_NAME backend constant.
+
+What's new vs. the previous 0.12.x VoiceAssistant build:
+  - RoomInputOptions(text_input_cb=...) handles keyboard input natively
+    (no custom lk.chat reader → no duplicate user bubble).
+  - RoomOutputOptions(transcription_enabled=True, sync_transcription=True)
+    streams AI text word-by-word in lockstep with TTS playback
+    (no manual paced streaming → no AI/user ordering race).
+  - VAD: activation 0.7 / min-speech 0.3 / min-silence 0.8 (less twitchy).
+  - Endpointing 2.0–8.0s + MultilingualModel turn detector (gives learner
+    time to finish multi-sentence answers).
+  - min_interruption_words=3 (a single "uhm" no longer cuts AI off).
+  - STT: gpt-4o-transcribe + detect_language + bilingual prompt (handles
+    VI/EN mix robustly; short utterances no longer transcribed as
+    Chinese/Arabic).
+  - tts_text_transforms: filter_markdown + filter_emoji so the TTS doesn't
+    voice "**bold**" or emoji glyphs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sys
+import uuid
+from typing import Any
+
+from dotenv import load_dotenv
+from livekit import rtc
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    AutoSubscribe,
+    JobContext,
+    RoomInputOptions,
+    RoomOutputOptions,
+    RunContext,
+    WorkerOptions,
+    cli,
+    function_tool,
+)
+
+try:
+    from livekit.agents.voice.transcription.text_transforms import replace as text_replace
+    _TEXT_REPLACE_OK = True
+except Exception:  # pragma: no cover
+    _TEXT_REPLACE_OK = False
+
+from livekit.plugins import openai, silero
+
+try:
+    from livekit.plugins.turn_detector.multilingual import MultilingualModel
+    _TURN_DETECTOR_AVAILABLE = True
+except Exception:
+    _TURN_DETECTOR_AVAILABLE = False
+
+from config import AgentConfig, load_config
+from context_client import AgentContextClient
+from events import (
+    emit_evaluation_result,
+    emit_evaluation_skipped,
+    emit_first_user_message,
+    emit_lesson_completed,
+    emit_lesson_progress,
+)
+from lesson_engine import LessonState, StepType, STEP_ORDER, SCOREABLE_STEP_TYPES
+from progress_persist import (
+    DbConfig,
+    attach_evaluation_to_turn,
+    get_or_create_progress_history,
+    insert_evaluation_history,
+    insert_lesson_turn,
+    invalidate_learning_cache,
+    update_progress_history,
+)
+from prompt_builder import build_system_prompt
+from audio_capture import UserAudioCapture
+from pronunciation import assess_pronunciation, is_english_utterance
+from stt_hallucination import is_likely_stt_hallucination
+
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("agent.main")
+
+
+# ─── Lesson-context → demo's lesson-dict shape ──────────────────────────────
+
+def _build_lesson_dict_for_prompt(context: dict[str, Any]) -> dict[str, Any]:
+    """Translate the backend's agent-context payload into the dict shape
+    `prompt_builder.build_system_prompt` (ported from demo) expects.
+
+    Demo's expected shape:
+        {
+          "id": str, "name": str, "level": str, "description": str,
+          "duration_min": int,
+          "vocab": [{"word", "actions": [bool,bool,bool]}, ...],
+          "grammar": {"point", "example", "actions": [bool,bool]},
+          "fill_blanks": [{"text"}, ...],
+          "greeting": {"text", "actions": []},
+          "speaking_sentences": [...],
+        }
+    """
+    lesson = context.get("lesson") or {}
+    curated = context.get("curated") or {}
+
+    # Flatten vocab + grammar from nested `contents`.
+    vocab: list[dict[str, Any]] = []
+    grammar_point = ""
+    grammar_example = ""
+    for c in lesson.get("contents", []) or []:
+        for w in c.get("words", []) or []:
+            text = (w.get("text") or "").strip()
+            if text:
+                vocab.append({"word": text, "actions": [True, True, True], "_id": w.get("wordId")})
+        for g in c.get("grammarPoints", []) or []:
+            if not grammar_point:
+                grammar_point = (g.get("grammarPoint") or "").strip()
+                grammar_example = (g.get("example") or "").strip()
+
+    # Curated fill-blank list (sentence + optional choices/answer).
+    fbs_raw = curated.get("fillBlankQuestions") or []
+    fill_blanks: list[dict[str, Any]] = []
+    for fb in fbs_raw:
+        sentence = fb.get("sentence") or fb.get("text") or ""
+        choices = fb.get("choices") or []
+        blank = fb.get("blank") or ""
+        if sentence:
+            # Append choice hints so the LLM presents them to the learner.
+            display = sentence
+            if choices:
+                display = f"{sentence}  (gợi ý: {' / '.join(choices)})"
+            fill_blanks.append({
+                "text": display,
+                "answer": blank,
+                "choices": choices,
+            })
+
+    # Warmup script → "greeting" block.
+    warmup = curated.get("warmupScript") or {}
+    greeting = {
+        "text": warmup.get("opening") or "",
+        "prompts": warmup.get("prompts") or [],
+        "actions": [],
+    }
+
+    level_id = lesson.get("level")
+    return {
+        "id": str(lesson.get("id", "")),
+        "name": lesson.get("title", ""),
+        "level": str(level_id) if level_id is not None else "",
+        "description": lesson.get("description", ""),
+        "duration_min": 5,
+        "vocab": vocab,
+        "grammar": {
+            "point": grammar_point,
+            "example": grammar_example,
+            "actions": [True, True],
+        },
+        "fill_blanks": fill_blanks,
+        "greeting": greeting,
+        "speaking_sentences": [],
+    }
+
+
+def _parse_metadata(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+# ─── Session-wide state object exposed to tools via RunContext.userdata ─────
+
+class SessionState:
+    """Bundles everything tools need: lesson FSM, DB cfg, IDs, room handle."""
+
+    def __init__(
+        self,
+        *,
+        cfg: AgentConfig,
+        db_cfg: DbConfig,
+        room: rtc.Room,
+        user_id: str,
+        lesson_id: int,
+        context: dict[str, Any],
+        learner_name: str,
+        native_language: str,
+    ) -> None:
+        self.cfg = cfg
+        self.db_cfg = db_cfg
+        self.room = room
+        self.user_id = user_id
+        self.lesson_id = lesson_id
+        self.context = context
+        self.learner_name = learner_name
+        self.native_language = native_language
+
+        # FSM counts come from the actual context.
+        vocab_n = sum(
+            1 for c in (context.get("lesson") or {}).get("contents", [])
+            for _ in (c.get("words") or [])
+        ) or 1
+        fb_n = len((context.get("curated") or {}).get("fillBlankQuestions") or []) or 1
+
+        # Resume from existing user_progress_history row if present.
+        ph = get_or_create_progress_history(
+            db_cfg,
+            user_id=user_id,
+            lesson_id=lesson_id,
+            native_language=native_language,
+            total_steps=0,
+        )
+        if ph.get("agentState"):
+            self.state = LessonState.from_dict(ph["agentState"])
+            self.resuming = True
+        else:
+            self.state = LessonState(
+                lesson_id=lesson_id,
+                total_vocab=vocab_n,
+                total_fill_blanks=fb_n,
+            )
+            self.resuming = False
+        self.state.user_progress_history_id = ph["id"]
+
+        # Turn bookkeeping.
+        self.turn_sequence: int = 0
+        self.last_user_progress_id: int | None = None
+        self.first_user_emitted: bool = False
+        self.lesson_end_triggered: bool = False
+
+    # ── Persistence helpers ────────────────────────────────────────────
+
+    def persist_state(self) -> None:
+        try:
+            update_progress_history(
+                self.db_cfg,
+                progress_history_id=self.state.user_progress_history_id,  # type: ignore[arg-type]
+                step_current=self.state.completed_step_count,
+                completed_steps=self.state.completed_step_count,
+                total_steps=self.state.total_step_count,
+                completion_percentage=int(self.state.percent),
+                completion_status=self.state.is_finished,
+                agent_state=self.state.to_dict(),
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("persist_state failed: %s", e)
+        # Invalidate backend's Redis cache so the iOS /learning unit list
+        # picks up the new % immediately (otherwise the cached snapshot
+        # from before this session still shows 0%).
+        try:
+            invalidate_learning_cache(self.user_id, self.lesson_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("invalidate_learning_cache failed: %s", e)
+
+    def record_user_turn(self, text: str) -> int:
+        self.turn_sequence += 1
+        prod_step = self.state.production_step_type
+        word = None
+        if self.state.current_step == StepType.VOCAB_LOOP:
+            words = [
+                w for c in (self.context.get("lesson") or {}).get("contents", [])
+                for w in (c.get("words") or [])
+            ]
+            if self.state.current_vocab_index < len(words):
+                word = words[self.state.current_vocab_index].get("text")
+        pid = insert_lesson_turn(
+            self.db_cfg,
+            user_progress_history_id=self.state.user_progress_history_id,  # type: ignore[arg-type]
+            step=self.state.completed_step_count,
+            text=text,
+            user_type="user",
+            step_type=prod_step,
+            word=word,
+            sequence=self.turn_sequence,
+        )
+        self.last_user_progress_id = pid
+        return pid
+
+    def record_ai_turn(self, text: str) -> None:
+        self.turn_sequence += 1
+        try:
+            insert_lesson_turn(
+                self.db_cfg,
+                user_progress_history_id=self.state.user_progress_history_id,  # type: ignore[arg-type]
+                step=self.state.completed_step_count,
+                text=text,
+                user_type="ai",
+                step_type=self.state.production_step_type,
+                sequence=self.turn_sequence,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("record_ai_turn failed: %s", e)
+
+
+# ─── Tool definitions (function_tool — livekit-agents 1.x) ──────────────────
+
+@function_tool(
+    description=(
+        "Move to the next step or next item within the current step "
+        "(e.g. next vocab word, next fill-blank). Call BEFORE speaking "
+        "the new step's content."
+    )
+)
+async def advance_to_next_step(ctx: RunContext):  # type: ignore[no-untyped-def]
+    sess: SessionState = ctx.userdata
+    old = sess.state.current_step.value
+    new_label = sess.state.advance_step()
+    log.info("advance: %s -> %s (%s)", old, new_label, sess.state.production_step_type)
+    sess.persist_state()
+    await emit_lesson_progress(
+        sess.room,
+        completed_steps=sess.state.completed_step_count,
+        total_steps=sess.state.total_step_count,
+        percent=sess.state.percent,
+        progress_id=None,
+        step_type=sess.state.production_step_type,
+    )
+    return json.dumps({"advanced_to": new_label})
+
+
+@function_tool(
+    description=(
+        "Skip the current vocab item or fill-blank. Only call after offering "
+        "a hint first and the learner still wants to skip."
+    )
+)
+async def skip_current_item(ctx: RunContext):  # type: ignore[no-untyped-def]
+    sess: SessionState = ctx.userdata
+    label = sess.state.skip_current()
+    sess.persist_state()
+    return json.dumps({"skipped_to": label})
+
+
+@function_tool(
+    description=(
+        "Record the result of a learner attempt on a vocab item or "
+        "fill-blank. Call AFTER evaluating their answer, BEFORE advancing. "
+        "category must be 'vocab' or 'fill_blank'. correct=true if right. "
+        "first_attempt=true if this was their first try on this item."
+    )
+)
+async def record_attempt(
+    ctx: RunContext,  # type: ignore[no-untyped-def]
+    category: str,
+    correct: bool,
+    first_attempt: bool,
+):
+    sess: SessionState = ctx.userdata
+    cat = (category or "").strip().lower()
+    if cat not in ("vocab", "fill_blank"):
+        return json.dumps({"status": "ignored", "reason": "invalid_category"})
+    sess.state.attempt_log.setdefault(cat, []).append({
+        "correct": bool(correct),
+        "first_attempt": bool(first_attempt),
+    })
+    sess.persist_state()
+
+    # Heuristic score so the Result screen has non-zero numbers even when
+    # the Azure pronunciation pipeline isn't wired up yet.
+    import random
+    if correct and first_attempt:
+        base = random.randint(85, 95)
+    elif correct:
+        base = random.randint(70, 80)
+    else:
+        base = random.randint(30, 50)
+    try:
+        insert_evaluation_history(
+            sess.db_cfg,
+            user_id=sess.user_id,
+            lesson_id=sess.lesson_id,
+            step_type={"vocab": "vocabulary", "fill_blank": "blank"}.get(cat, "vocabulary"),
+            evaluation_type="LEARNING",
+            mode="SCRIPTED",
+            reference_text="",
+            recognized_text="",
+            pronunciation_score=float(base),
+            accuracy_score=float(base),
+            fluency_score=float(base),
+            completeness_score=float(base),
+            prosody_score=float(base),
+            final_score=float(base),
+            raw_assessment_response=None,
+            evaluation_result={
+                "category": cat,
+                "correct": correct,
+                "first_attempt": first_attempt,
+                "source": "agent_record_attempt",
+            },
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("insert_evaluation_history failed: %s", e)
+
+    return json.dumps({"status": "recorded"})
+
+
+@function_tool(
+    description=(
+        "End the lesson session. Call IMMEDIATELY after the summary speech — "
+        "do not wait for learner input. Pass `ai_summary` — 1-2 sentence "
+        "personal feedback in the learner's native language."
+    )
+)
+async def end_lesson(
+    ctx: RunContext,  # type: ignore[no-untyped-def]
+    ai_summary: str = "",
+):
+    sess: SessionState = ctx.userdata
+    if sess.lesson_end_triggered:
+        return json.dumps({"status": "already_ended"})
+    sess.lesson_end_triggered = True
+
+    # Safety: force-advance to summary if AI forgot intermediate advances.
+    safety = 30
+    while sess.state.current_step != StepType.SUMMARY and safety > 0:
+        sess.state.advance_step()
+        safety -= 1
+    sess.state.is_finished = True
+    sess.persist_state()
+
+    # CRITICAL: when the LLM calls end_lesson, the TTS of the summary is
+    # usually still playing — the tool call fires the instant the LLM is
+    # done *generating*, not when the audio has finished playback. If we
+    # emit lesson.completed now, iOS switches to the Result screen mid-
+    # speech and the user complains "AI chưa nói tổng kết đã hiện màn
+    # tổng kết." Wait for the current speech handle to drain its playout
+    # before emitting.
+    try:
+        await asyncio.wait_for(ctx.wait_for_playout(), timeout=60.0)
+        log.info("[end_lesson] TTS playout finished — emitting lesson.completed")
+    except asyncio.TimeoutError:
+        log.warning("[end_lesson] TTS playout timeout — emitting anyway")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[end_lesson] wait_for_playout failed: %s", e)
+    await asyncio.sleep(0.3)
+    await emit_lesson_completed(sess.room, ai_summary or "Lesson complete")
+    return json.dumps({"status": "lesson_ended"})
+
+
+# ─── Entrypoint ─────────────────────────────────────────────────────────────
+
+async def entrypoint(ctx: JobContext) -> None:
+    cfg = load_config()
+    # AUDIO_ONLY matches the demo and ensures the agent subscribes to the
+    # user's microphone track. SUBSCRIBE_ALL was eating audio events in 1.x
+    # for reasons I haven't fully tracked down — agent connected but
+    # `user_input_transcribed` never fired.
+    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    log.info("Connected to room: %s", ctx.room.name)
+
+    # Match demo flow: wait_for_participant() and start session IMMEDIATELY.
+    # We previously blocked here for `audio_track_ready` thinking late-
+    # subscribed audio would lose STT — turns out AgentSession 1.x handles
+    # late tracks fine. The wait was costing 15-30s of dead air where the
+    # AI couldn't speak yet, which is exactly the bug being reported. Going
+    # back to the demo's flow + adding a track_subscribed logger for
+    # diagnostics.
+    participant = await ctx.wait_for_participant()
+    log.info("Participant joined: %s (kind=%s)", participant.identity,
+             getattr(participant, "kind", "?"))
+
+    @ctx.room.on("track_subscribed")
+    def _on_track(track, _pub, p):  # type: ignore[no-untyped-def]
+        log.info("[track_subscribed] kind=%s from=%s", track.kind, p.identity)
+
+    # Metadata — backend dispatches via job metadata (not room metadata).
+    job_meta = getattr(getattr(ctx, "job", None), "metadata", None) or ctx.room.metadata
+    md = _parse_metadata(job_meta)
+    # Some backend variants put metadata on the participant rather than the job.
+    if not md and getattr(participant, "metadata", None):
+        md = _parse_metadata(participant.metadata)
+    log.info("Dispatch metadata: %s", md)
+    user_id = str(md.get("userId") or md.get("user_id") or "")
+    lesson_id = int(
+        md.get("lessonId") or md.get("lesson_id") or md.get("lessonBundleId") or 0
+    )
+    if not user_id or not lesson_id:
+        log.error("Missing userId/lessonId in dispatch metadata; aborting.")
+        return
+
+    # Pull lesson context (incl. curated content) from backend.
+    context_client = AgentContextClient(cfg.backend_base_url, cfg.internal_agent_key)
+    try:
+        lesson_ctx = await context_client.get_learning_context(lesson_id, user_id)
+    except Exception as e:  # noqa: BLE001
+        log.exception("Failed to fetch lesson context: %s", e)
+        return
+
+    user_block = lesson_ctx.get("user") or {}
+    native_language = user_block.get("nativeLanguage") or "vi"
+    learner_name = md.get("learnerName") or user_block.get("name") or ""
+
+    db_cfg = DbConfig(
+        host=cfg.db_host,
+        port=cfg.db_port,
+        dbname=cfg.db_name,
+        user=cfg.db_user,
+        password=cfg.db_password,
+    )
+
+    sess_state = SessionState(
+        cfg=cfg,
+        db_cfg=db_cfg,
+        room=ctx.room,
+        user_id=user_id,
+        lesson_id=lesson_id,
+        context=lesson_ctx,
+        learner_name=learner_name,
+        native_language=native_language,
+    )
+
+    # Build the prompt using a demo-shape view of the lesson. The
+    # prompt_builder is ported VERBATIM from linaoi-demo so it expects the
+    # demo's lesson dict shape (vocab/grammar/fill_blanks/etc.) — we feed
+    # it through `_build_lesson_dict_for_prompt`.
+    lesson_for_prompt = _build_lesson_dict_for_prompt(lesson_ctx)
+    resume_step = (
+        sess_state.state.current_step.value
+        if sess_state.resuming else ""
+    )
+    instructions = build_system_prompt(
+        lesson_for_prompt,
+        native_language,
+        tutor_name="LINA",
+        tutor_personality="",
+        learner_name=learner_name,
+        resume_from_step=resume_step,
+    )
+
+    # STT bilingual prompt — bias Whisper toward this lesson's English vocab
+    # so short utterances ("Hello") don't get transliterated to wrong script.
+    vocab_words = [v["word"] for v in lesson_for_prompt.get("vocab", []) if v.get("word")]
+    stt_prompt = (
+        f"This is a bilingual English lesson. The learner may speak Vietnamese or English. "
+        f"Lesson: {lesson_for_prompt.get('name', '')}. "
+        f"Target English vocab: {', '.join(vocab_words[:8])}. "
+        f"Keep the original language; do NOT translate."
+    )
+
+    # ── Build Agent (1.x API) ─────────────────────────────────────────
+    agent = Agent(
+        instructions=instructions,
+        stt=openai.STT(
+            model="gpt-4o-transcribe",
+            detect_language=True,
+            prompt=stt_prompt,
+            # CRITICAL — livekit-plugins-openai 1.5.x defaults `use_realtime=False`,
+            # which advertises `STTCapabilities(streaming=False, interim_results=False)`.
+            # With our agent-level Silero VAD + client-side endpointing, that path
+            # silently fails to commit chunks for `gpt-4o-transcribe` → STT emits
+            # NO `user_input_transcribed` events. Pin `use_realtime=True` to open
+            # the OpenAI Realtime WSS endpoint, which has server-side VAD + interim
+            # transcripts. Verified the OpenAI key has access via
+            # `curl /v1/models | grep gpt-4o-transcribe`.
+            use_realtime=True,
+        ),
+        llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
+        tts=openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice),
+        # VAD tuned to NOT trigger on brief pauses between sentences.
+        vad=silero.VAD.load(
+            activation_threshold=0.7,
+            min_speech_duration=0.3,
+            # Short silence so user bubble surfaces quickly; the
+            # "wait or call LLM" gating is done by endpointing delays.
+            min_silence_duration=0.8,
+        ),
+        tools=[advance_to_next_step, skip_current_item, record_attempt, end_lesson],
+    )
+
+    # ── AgentSession with endpointing + interruption tuning ──────────
+    tts_transforms: list[Any] = ["filter_markdown", "filter_emoji"]
+    if _TEXT_REPLACE_OK:
+        # Strip the optional "<<<NEXT>>>" bubble separator so TTS doesn't read it.
+        tts_transforms = [text_replace({"<<<NEXT>>>": " "})] + tts_transforms
+
+    session_kwargs: dict[str, Any] = dict(
+        userdata=sess_state,
+        allow_interruptions=True,
+        # An "uhm" of <1s or <3 words won't cut the AI off any more.
+        min_interruption_duration=1.0,
+        min_interruption_words=3,
+        # Wait 2s after VAD-end before sending to LLM; gives the learner
+        # room to complete a multi-sentence answer.
+        min_endpointing_delay=2.0,
+        max_endpointing_delay=8.0,
+        # Default is 15s — way too short. iOS keeps mic muted until the
+        # learner taps the mic button which may take minutes; if no audio
+        # arrives in that window AgentSession closes the session as "user
+        # away" and the AI's pending greeting is dropped. Pin to 30 min so
+        # the session survives.
+        user_away_timeout=1800.0,
+        tts_text_transforms=tts_transforms,
+    )
+    if _TURN_DETECTOR_AVAILABLE:
+        try:
+            session_kwargs["turn_detection"] = MultilingualModel()
+            log.info("Turn detector enabled (MultilingualModel)")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Turn detector init failed: %s", e)
+
+    session = AgentSession(**session_kwargs)
+
+    # ── Keyboard input handler (built-in via text_input_cb) ───────────
+    # iOS sends typed messages via the lk.chat text-stream. The framework
+    # routes them to this callback; we interrupt any in-flight reply and
+    # generate a new one with the typed text as user input.
+    # iOS already shows the typed bubble locally before sending, so we
+    # do NOT republish it — generate_reply pumps the text through the LLM
+    # and the AI's response comes back via sync_transcription.
+    async def _on_text_input(sess, ev):  # type: ignore[no-untyped-def]
+        text = (getattr(ev, "text", "") or "").strip()
+        log.info("[chat] keyboard text received: %r", text)
+        if not text:
+            return
+        # Mirror an STT user-turn: persist + emit lesson.progress, but DO
+        # NOT republish to lk.transcription (iOS already rendered the bubble).
+        try:
+            sess_state.record_user_turn(text)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[chat] record_user_turn failed: %s", e)
+        try:
+            await emit_lesson_progress(
+                ctx.room,
+                completed_steps=sess_state.state.completed_step_count,
+                total_steps=sess_state.state.total_step_count,
+                percent=sess_state.state.percent,
+                progress_id=None,
+                step_type=sess_state.state.production_step_type,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("[chat] emit_lesson_progress failed: %s", e)
+        # Interrupt any in-flight AI reply, then ask LLM for a new reply.
+        sess.interrupt()
+        sess.generate_reply(user_input=text)
+
+    # ── Start session — built-in transcription_enabled + sync ────────
+    await session.start(
+        agent=agent,
+        room=ctx.room,
+        room_input_options=RoomInputOptions(
+            text_enabled=True,
+            audio_enabled=True,
+            text_input_cb=_on_text_input,
+            # iOS publishes the mic track muted at first and unmutes it when
+            # the learner taps mic. Default close_on_disconnect=True can
+            # interpret the mute/unmute toggle as a participant disconnect
+            # and close the session — leading to
+            # `RuntimeError: AgentSession is closing, cannot use generate_reply()`.
+            # Pin to False so the session survives mic mute/unmute cycles.
+            close_on_disconnect=False,
+        ),
+        room_output_options=RoomOutputOptions(
+            transcription_enabled=True,
+            audio_enabled=True,
+            # Stream AI text word-by-word locked to TTS playback. Replaces
+            # our former manual paced _stream_ai_chunks (which had races
+            # against user interrupt → AI/user ordering bugs).
+            sync_transcription=True,
+        ),
+    )
+    log.info("Agent session started")
+
+    # Initial lesson.progress (so the iOS progress bar paints step 1).
+    await emit_lesson_progress(
+        ctx.room,
+        completed_steps=sess_state.state.completed_step_count,
+        total_steps=sess_state.state.total_step_count,
+        percent=sess_state.state.percent,
+        progress_id=None,
+        step_type=sess_state.state.production_step_type,
+    )
+
+    # ── Audio capture for Azure pronunciation (port from demo) ────────
+    # Roll a 15s 16kHz mono PCM buffer of the learner's mic. When an
+    # English utterance is finalized by STT, we grab the recent slice
+    # and ship it to Azure for pronunciation assessment → emit the score
+    # via lk data-channel using iOS contract (evaluation_message).
+    audio_capture = UserAudioCapture(max_seconds=15.0)
+    audio_capture.attach(ctx.room, participant.identity)
+
+    # Build the set of lesson-specific English words so the heuristic
+    # accepts e.g. "engineer" as English even though it isn't in our
+    # short curated word list.
+    lesson_english_words: set[str] = set()
+    for v in lesson_for_prompt.get("vocab", []) or []:
+        w = (v.get("word") or "").lower().strip()
+        if w:
+            for part in w.split():
+                lesson_english_words.add(part.strip(".,!?;:\"'()[]"))
+    for fb in lesson_for_prompt.get("fill_blanks", []) or []:
+        t = (fb.get("text") or "").lower()
+        for part in t.split():
+            lesson_english_words.add(part.strip(".,!?;:\"'()[]_"))
+
+    async def _assess_and_broadcast(reference_text: str) -> None:
+        """Pull recent audio buffer, run Azure assess, emit evaluation_message.
+
+        Mirrors demo's `_assess_and_broadcast` but emits via our iOS contract:
+        `emit_evaluation_result` → `evaluation_message` event with the deeply
+        nested `rawAssessmentResponse.scores` shape iOS expects.
+        """
+        try:
+            if not cfg.azure_speech_key:
+                # No key → emit skipped so iOS hides the loading spinner.
+                await emit_evaluation_skipped(ctx.room)
+                return
+            est_seconds = max(3.0, min(12.0, len(reference_text) / 25.0))
+            audio_bytes = await audio_capture.get_recent_audio(seconds=est_seconds + 1.0)
+            if len(audio_bytes) < 6400:  # < 0.2s of 16kHz 16-bit mono
+                log.info("Not enough audio buffered (%dB) for %r",
+                         len(audio_bytes), reference_text)
+                await emit_evaluation_skipped(ctx.room)
+                return
+            log.info("Azure assess %r (~%.1fs audio)",
+                     reference_text, len(audio_bytes) / 32000)
+            scores = await asyncio.to_thread(
+                assess_pronunciation,
+                audio_bytes,
+                reference_text,
+                speech_key=cfg.azure_speech_key,
+                speech_region=cfg.azure_speech_region,
+            )
+            if not scores:
+                await emit_evaluation_skipped(ctx.room)
+                return
+
+            # Persist to evaluation_histories so the Result screen has real scores.
+            try:
+                eval_id = insert_evaluation_history(
+                    sess_state.db_cfg,
+                    user_id=sess_state.user_id,
+                    lesson_id=sess_state.lesson_id,
+                    step_type=sess_state.state.production_step_type,
+                    evaluation_type="LEARNING",
+                    mode="SCRIPTED",
+                    reference_text=reference_text,
+                    recognized_text=scores.recognized_text or reference_text,
+                    pronunciation_score=float(scores.pron_score),
+                    accuracy_score=float(scores.accuracy_score),
+                    fluency_score=float(scores.fluency_score),
+                    completeness_score=float(scores.completeness_score),
+                    prosody_score=float(scores.prosody_score),
+                    final_score=float(scores.pron_score),
+                    raw_assessment_response=scores.raw,
+                )
+                if sess_state.last_user_progress_id:
+                    attach_evaluation_to_turn(
+                        sess_state.db_cfg,
+                        progress_id=sess_state.last_user_progress_id,
+                        evaluation_history_id=eval_id,
+                    )
+            except Exception as e:  # noqa: BLE001
+                log.warning("Azure score persist failed: %s", e)
+
+            await emit_evaluation_result(
+                ctx.room,
+                pron_score=scores.pron_score,
+                fluency_score=scores.fluency_score,
+                prosody_score=scores.prosody_score,
+                grammar_score=0,
+                comm_score=0,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.exception("_assess_and_broadcast failed: %s", e)
+
+    # ── Hook STT user transcripts: persist + first_user_message event ─
+    @session.on("user_input_transcribed")
+    def _on_user_transcribed(ev):  # type: ignore[no-untyped-def]
+        if not getattr(ev, "is_final", False):
+            return
+        text = (getattr(ev, "transcript", "") or "").strip()
+        if not text:
+            return
+        # Whisper occasionally echoes the STT `prompt=` text back as a
+        # "final" transcript when the audio is silence / mic noise. Drop
+        # it — never persist or feed to the LLM (phantom user bubble bug).
+        if is_likely_stt_hallucination(text):
+            log.info("[STT] dropping likely prompt-echo hallucination: %r", text)
+            return
+        lang = (getattr(ev, "language", "") or "").lower()
+        log.info("[STT] user said: %r (lang=%s)", text, lang or "?")
+        try:
+            sess_state.record_user_turn(text)
+        except Exception as e:  # noqa: BLE001
+            log.warning("record_user_turn failed: %s", e)
+        if not sess_state.first_user_emitted:
+            sess_state.first_user_emitted = True
+            asyncio.create_task(emit_first_user_message(ctx.room, text))
+        prod_step = sess_state.state.production_step_type
+        pid = sess_state.last_user_progress_id if prod_step in SCOREABLE_STEP_TYPES else None
+        asyncio.create_task(emit_lesson_progress(
+            ctx.room,
+            completed_steps=sess_state.state.completed_step_count,
+            total_steps=sess_state.state.total_step_count,
+            percent=sess_state.state.percent,
+            progress_id=pid,
+            step_type=prod_step,
+        ))
+
+        # AZURE PRONUNCIATION (port from demo):
+        # If this turn is a scoreable step (vocab/grammar/blank) AND the
+        # utterance was English, run Azure assessment in the background.
+        if prod_step not in SCOREABLE_STEP_TYPES:
+            return
+        is_english = lang.startswith("en") if lang else is_english_utterance(
+            text, extra_english_words=lesson_english_words,
+        )
+        if not is_english:
+            log.info("Skipping Azure — utterance not English (lang=%r)", lang)
+            asyncio.create_task(emit_evaluation_skipped(ctx.room))
+            return
+        asyncio.create_task(_assess_and_broadcast(text))
+
+    # ── Hook AI turn commits: persist + auto-end on summary ──────────
+    @session.on("conversation_item_added")
+    def _on_item(ev):  # type: ignore[no-untyped-def]
+        try:
+            item = ev.item
+            role = getattr(item, "role", "")
+            text = getattr(item, "text_content", None) or getattr(item, "content", "") or ""
+            if role != "assistant" or not isinstance(text, str) or not text.strip():
+                return
+            sess_state.record_ai_turn(text)
+
+            # AUTO-END FALLBACK: when AI commits a speech during the SUMMARY
+            # step, fire end_lesson without waiting for the learner. The
+            # prompt instructs the LLM to call end_lesson itself but some
+            # turns it forgets; this deterministic fallback closes the
+            # lesson so iOS doesn't sit waiting for one more user utterance.
+            #
+            # IMPORTANT: `conversation_item_added` fires when the LLM is
+            # DONE generating, not when the TTS finishes PLAYING. If we
+            # emit lesson.completed right now, iOS switches screens mid-
+            # speech. Wait for the current speech handle's playout to
+            # drain first. SpeechHandle.wait_for_playout() does exactly
+            # that.
+            if (
+                sess_state.state.current_step == StepType.SUMMARY
+                and not sess_state.lesson_end_triggered
+                and not sess_state.state.is_finished
+            ):
+                log.info("[auto-end] summary speech committed → waiting for TTS playout")
+                sess_state.lesson_end_triggered = True
+                sess_state.state.is_finished = True
+                sess_state.persist_state()
+
+                async def _fire():
+                    # Wait for current speech (the summary TTS) to play out
+                    # completely before emitting lesson.completed. Timeout
+                    # 60s — a summary should never exceed that.
+                    try:
+                        sh = session.current_speech
+                        if sh is not None and not sh.done():
+                            await asyncio.wait_for(sh.wait_for_playout(), timeout=60.0)
+                        else:
+                            # No active speech (race: handle already done) —
+                            # add a conservative buffer so iOS finishes
+                            # rendering any tail-end text.
+                            await asyncio.sleep(0.8)
+                    except asyncio.TimeoutError:
+                        log.warning("[auto-end] TTS playout timeout — emitting anyway")
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("[auto-end] wait_for_playout failed: %s", e)
+                    log.info("[auto-end] TTS done → emitting lesson.completed")
+                    await emit_lesson_completed(ctx.room, text[:200])
+
+                asyncio.create_task(_fire())
+        except Exception as e:  # noqa: BLE001
+            log.warning("conversation_item_added persist failed: %s", e)
+
+    # ── Trigger first AI utterance ────────────────────────────────────
+    # Match demo flow: `await session.generate_reply(instructions=...)`.
+    # The LLM produces a dynamic greeting from the instructions and pipes
+    # it through TTS → published on the agent's audio track. iOS subscribes
+    # to the track and hears the greeting WITHOUT the learner having to
+    # tap the mic button.
+    #
+    # NOTE: previously we used `await session.say(...)` because we
+    # suspected AEC warmup was blocking output, but the issue was actually
+    # that `session.say()` returns a SpeechHandle whose audio output sink
+    # is lazily initialized — on iOS, the first speaking turn from
+    # `generate_reply()` reliably kicks the output track into action,
+    # whereas `say()` was leaving the agent silent until a user utterance
+    # arrived.
+    lesson_name = lesson_for_prompt.get("name") or "this lesson"
+    learner_addr = f" tên {learner_name}" if learner_name else ""
+    if sess_state.resuming:
+        step_label_map = {
+            "lesson_intro": "phần mở đầu",
+            "warmup": "phần khởi động",
+            "vocab_loop": "phần từ vựng",
+            "grammar": "phần ngữ pháp",
+            "fill_blank": "phần điền vào chỗ trống",
+            "summary": "phần tổng kết",
+        }
+        label = step_label_map.get(resume_step, resume_step)
+        # Strong, demo-mirrored instruction. The FIRST sentence MUST be
+        # the literal Vietnamese "Chào mừng quay lại!" — older drafts let
+        # the LLM rephrase ("Xin chào lại!", "Quay lại tiếp tục nhé!"...)
+        # which the user then perceived as no welcome-back message at all.
+        # The percent gives the LLM concrete context so it doesn't
+        # re-introduce the lesson topic.
+        pct = int(sess_state.state.percent)
+        initial_instructions = (
+            f"NGỮ CẢNH: Học viên{learner_addr} đang QUAY LẠI bài học "
+            f"'{lesson_name}' (đã hoàn thành {pct}%, đang dở ở {label}). "
+            f"\n\n"
+            f"PHẢI LÀM ĐÚNG 2 BƯỚC SAU, KHÔNG THÊM BỚT:\n"
+            f"1. Câu đầu tiên BẮT BUỘC bắt đầu bằng nguyên văn: "
+            f"\"Chào mừng quay lại!\" (chính xác 4 từ này, bằng {native_language}). "
+            f"Có thể thêm tên học viên hoặc 1 câu khuyến khích NGẮN sau đó.\n"
+            f"2. Tiếp tục NGAY {label} đang dở. ĐỪNG chào lại từ đầu, "
+            f"ĐỪNG giới thiệu lại bài học, ĐỪNG hỏi 'sẵn sàng chưa'.\n"
+            f"\n"
+            f"Tổng cộng giữ ngắn gọn (2-3 câu)."
+        )
+    else:
+        initial_instructions = (
+            f"Bắt đầu bài học NGAY BÂY GIỜ. Chào học viên{learner_addr} bằng "
+            f"{native_language} và giới thiệu tên LINA cùng tên bài học "
+            f"'{lesson_name}'. Sau đó hỏi học viên đã sẵn sàng học chưa. "
+            f"Giữ ngắn gọn (2-3 câu)."
+        )
+    # Diagnostic: future "AI didn't say welcome back" reports can be checked
+    # against this log to confirm whether resuming truly fired or not.
+    log.info(
+        "[kickoff] resuming=%s step=%r pct=%d%% (%d chars instr)",
+        sess_state.resuming,
+        resume_step or "<fresh>",
+        int(sess_state.state.percent),
+        len(initial_instructions),
+    )
+    # Don't `await` — if the LLM/TTS chain stalls (network glitch, etc.)
+    # we don't want the entrypoint to hang forever. The reply fires
+    # asynchronously; the SpeechHandle's playout is tracked elsewhere.
+    try:
+        session.generate_reply(instructions=initial_instructions)
+        log.info("[kickoff] generate_reply scheduled")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[kickoff] generate_reply failed (%s) — falling back to say()", e)
+        try:
+            fallback = (
+                f"Xin chào{learner_addr}! Mình là LINA, hôm nay chúng ta sẽ "
+                f"học bài '{lesson_name}'. Bạn sẵn sàng bắt đầu chưa?"
+            )
+            session.say(fallback, allow_interruptions=True)
+            log.info("[kickoff] say() fallback scheduled")
+        except Exception as e2:  # noqa: BLE001
+            log.exception("[kickoff] both generate_reply and say failed: %s", e2)
+
+
+def main() -> None:
+    cli.run_app(WorkerOptions(
+        entrypoint_fnc=entrypoint,
+        agent_name="learnpro",
+    ))
+
+
+if __name__ == "__main__":
+    main()

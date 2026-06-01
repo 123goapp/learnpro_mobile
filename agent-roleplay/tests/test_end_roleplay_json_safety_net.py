@@ -1,0 +1,233 @@
+"""Regression locks for the 2026-06-01 bug:
+
+LLM emits `end_roleplay` arguments as a JSON text bubble (sometimes
+inside a ```json fence) instead of invoking the structured tool call.
+Tool never fires → `lesson.completed` never emits → iOS sits on the
+roleplay screen forever showing raw JSON.
+
+Two defense layers, each locked by tests here:
+
+  (A) Prompt — `profiles/scenario_roleplay.py` and
+      `profiles/lesson_roleplay.py` each contain a "CRITICAL — TOOL
+      INVOCATION FORMAT" rule explicitly forbidding the JSON-in-text
+      pattern. Tests assert the wording is intact.
+
+  (B) Backend safety net — `agent_main.py` helpers
+      `_looks_like_end_roleplay_json` / `_extract_end_roleplay_payload`
+      detect JSON-in-text and extract scores. Tests assert detection
+      across the common LLM mis-formats observed in the wild + clean
+      assistant messages don't false-positive.
+
+If a future refactor removes either layer the corresponding tests fail
+fast with a pointer at exactly which guard is missing.
+"""
+
+from __future__ import annotations
+
+from profiles import scenario_roleplay, lesson_roleplay
+from end_roleplay_safety import (
+    looks_like_end_roleplay_json as _looks_like_end_roleplay_json,
+    extract_end_roleplay_payload as _extract_end_roleplay_payload,
+)
+
+
+# ── Sample context for prompt rendering ──────────────────────────────────
+
+
+def _ctx():
+    return {
+        "roleplay": {
+            "id": 99,
+            "name": "Asking for Directions",
+            "scenario": "Tourist asks a local for directions to a station.",
+            "roleAI": "Friendly local",
+            "roleLearner": "Tourist",
+            "openingLine": "Hi! Are you looking for something?",
+            "typeLearning": "ROLEPLAY",
+            "levelId": "A1",
+            "keyVocabularies": ["station", "left", "right"],
+            "subTheme": "Travel",
+            "tasks": [
+                {"id": 1, "taskOrder": 1, "title": "Ask politely",
+                 "content": "Politely ask where the station is.",
+                 "example": "Excuse me, where is the station?"},
+                {"id": 2, "taskOrder": 2, "title": "Confirm",
+                 "content": "Repeat the directions to confirm.",
+                 "example": "So I turn left at the corner?"},
+                {"id": 3, "taskOrder": 3, "title": "Thank",
+                 "content": "Say thank you politely.",
+                 "example": "Thanks so much!"},
+            ],
+        },
+        "curated": {"openingVariants": [], "taskHints": {}, "successCriteria": {}},
+        "user": {"nativeLanguage": "Vietnamese"},
+        "parentLesson": {
+            "lesson": {
+                "title": "Travel basics",
+                "level": "A1",
+                "contents": [{"words": [], "grammarPoints": []}],
+            }
+        },
+    }
+
+
+# ════════════════════════════════════════════════════════════════════════
+# Layer A — prompt strengthening
+# ════════════════════════════════════════════════════════════════════════
+
+
+def test_scenario_prompt_forbids_json_in_text():
+    prompt = scenario_roleplay.build_prompt(_ctx(), learner_name="Mai")
+    assert "CRITICAL — TOOL INVOCATION FORMAT" in prompt
+    assert "structured function-calling" in prompt
+    # The four explicit anti-patterns the rule lists
+    assert "```json" in prompt
+    assert '"highlights"' in prompt
+    assert '"comm_score"' in prompt
+    # And the recover-from-mistake clause
+    assert "STOP" in prompt
+    assert "the structured tool call, not the chat" in prompt
+
+
+def test_lesson_prompt_forbids_json_in_text():
+    prompt = lesson_roleplay.build_prompt(_ctx(), learner_name="Mai")
+    assert "CRITICAL — TOOL INVOCATION FORMAT" in prompt
+    assert "structured function-calling" in prompt
+    assert "NEVER write the JSON arguments as text" in prompt
+    assert '"comm_score"' in prompt
+
+
+def test_agent_main_time_watcher_mentions_no_json_in_text(agent_main_source):
+    """The time-up generate_reply instruction must also remind the model
+    NOT to write JSON as text — that's the moment the bug surfaced."""
+    assert "INVOKE the end_roleplay tool" in agent_main_source
+    assert "do NOT write the JSON" in agent_main_source
+    assert "never type the JSON arguments out" in agent_main_source
+
+
+# ════════════════════════════════════════════════════════════════════════
+# Layer B — backend safety net detection
+# ════════════════════════════════════════════════════════════════════════
+
+
+# ── _looks_like_end_roleplay_json ────────────────────────────────────────
+
+
+def test_detector_matches_fenced_json_code_block():
+    """The exact format from the 2026-06-01 production screenshot."""
+    text = (
+        "It was lovely talking with you. Hope to see you again soon!\n\n"
+        "Now, let's wrap up your session:\n\n"
+        "```json\n"
+        "{\n"
+        '  "highlights": ["Bạn đã hỏi đường rất lịch sự."],\n'
+        '  "errors_json": "[]",\n'
+        '  "suggestions": ["Hãy thử thực hành thêm các từ vựng."],\n'
+        '  "comm_score": 85,\n'
+        '  "grammar_score": 90,\n'
+        '  "vocab_score": 85\n'
+        "}\n"
+        "```"
+    )
+    assert _looks_like_end_roleplay_json(text) is True
+
+
+def test_detector_matches_bare_object_without_fence():
+    text = (
+        "Thanks for chatting! "
+        '{"highlights":["good"], "comm_score": 80, "grammar_score":75, "vocab_score":70}'
+    )
+    assert _looks_like_end_roleplay_json(text) is True
+
+
+def test_detector_matches_truncated_streaming_dump():
+    """When the LLM streams JSON as text and gets cut off before the
+    closing brace, we still want to fire — at least 2 score-key names
+    must appear."""
+    text = '"comm_score": 80, "grammar_score": 75, and that was'
+    assert _looks_like_end_roleplay_json(text) is True
+
+
+def test_detector_ignores_normal_assistant_speech():
+    """No false positive on plain goodbyes."""
+    assert _looks_like_end_roleplay_json(
+        "It was lovely talking with you. Hope to see you again soon!"
+    ) is False
+
+
+def test_detector_ignores_single_score_word_mention():
+    """`comm_score` mentioned only once (e.g. AI explaining grading in chat)
+    is NOT a tool-call dump — needs ≥2 score keys."""
+    assert _looks_like_end_roleplay_json(
+        "Your communication score was good today."
+    ) is False
+
+
+def test_detector_ignores_empty_or_none():
+    assert _looks_like_end_roleplay_json("") is False
+    assert _looks_like_end_roleplay_json("   \n  \t  ") is False
+
+
+# ── _extract_end_roleplay_payload ────────────────────────────────────────
+
+
+def test_extractor_pulls_scores_from_fenced_json():
+    text = (
+        "Goodbye!\n```json\n"
+        '{"highlights":["a","b"],"errors_json":"[]","suggestions":["tip1"],'
+        '"comm_score":88,"grammar_score":92,"vocab_score":85}'
+        "\n```"
+    )
+    p = _extract_end_roleplay_payload(text)
+    assert p["comm_score"] == 88
+    assert p["grammar_score"] == 92
+    assert p["vocab_score"] == 85
+    assert p["highlights"] == ["a", "b"]
+    assert p["suggestions"] == ["tip1"]
+    assert p["errors"] == []  # empty array deserialized from "[]"
+
+
+def test_extractor_falls_back_to_defaults_when_text_unparseable():
+    """The detector might trigger on a partial dump; extractor must
+    still return a complete payload so emit_lesson_completed has the
+    full shape iOS expects."""
+    p = _extract_end_roleplay_payload('"comm_score": 80, "grammar_score": 75')
+    # No parseable object → defaults
+    assert p["comm_score"] == 70
+    assert p["grammar_score"] == 70
+    assert p["vocab_score"] == 70
+    assert p["highlights"] == []
+    assert p["suggestions"] == []
+    assert p["errors"] == []
+
+
+def test_extractor_clamps_score_into_0_100():
+    text = (
+        '```json\n{"comm_score": 9999, "grammar_score": -10, "vocab_score": 70}\n```'
+    )
+    p = _extract_end_roleplay_payload(text)
+    assert p["comm_score"] == 100
+    assert p["grammar_score"] == 0
+    assert p["vocab_score"] == 70
+
+
+def test_extractor_handles_errors_as_inline_list_not_string():
+    """Demo's args spec says errors_json is a STRING, but the LLM
+    sometimes emits it as an inline list. Extractor must accept both."""
+    text = (
+        '```json\n'
+        '{"errors": [{"original":"I go","correction":"I went","explanation":"past"}],'
+        '"comm_score":80,"grammar_score":80,"vocab_score":80}\n```'
+    )
+    p = _extract_end_roleplay_payload(text)
+    assert isinstance(p["errors"], list)
+    assert p["errors"][0]["original"] == "I go"
+
+
+def test_extractor_returns_complete_shape_for_emit_lesson_completed():
+    """The output shape must contain ALL 6 keys iOS expects so emitting
+    `lesson.completed` doesn't break the Result screen's Codable decode."""
+    p = _extract_end_roleplay_payload("")
+    for k in ("comm_score", "grammar_score", "vocab_score",
+              "highlights", "errors", "suggestions"):
+        assert k in p, f"missing {k} in extracted payload"

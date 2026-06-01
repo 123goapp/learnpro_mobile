@@ -1,0 +1,26 @@
+groups:
+  - name: app-alerts
+    rules:
+      - alert: ApiDown
+        expr: up{job="learn-pro-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Learn Pro API is down"
+
+      - alert: HighApiLatencyP95
+        expr: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le, route, method)) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p95 latency above 2s"
+
+      - alert: HighApiErrorRate
+        expr: (sum(rate(http_requests_total{status_class="5xx"}[5m])) / sum(rate(http_requests_total[5m]))) > 0.10
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API error rate above 10%"

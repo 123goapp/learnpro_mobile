@@ -1,0 +1,22 @@
+# livekit-agents 1.x — Agent + AgentSession + function_tool API, same as
+# linaoi-roleplay/agent. Provides sync_transcription / text_input_cb /
+# turn-detector / endpointing knobs we use to fix the AI-text/voice ordering
+# + keyboard duplication + "AI doesn't speak until tap mic" bugs.
+livekit-agents>=1.0
+livekit-plugins-openai
+livekit-plugins-silero
+livekit-plugins-turn-detector
+livekit-api
+livekit
+
+openai>=1.30.0
+azure-cognitiveservices-speech>=1.40.0
+
+psycopg[binary]>=3.1.18
+redis>=5.0.0
+httpx>=0.27.0
+python-dotenv>=1.0.0
+pydantic>=2.6.0
+tenacity>=8.2.0
+
+lingua-language-detector>=2.0.2

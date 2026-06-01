@@ -1,0 +1,629 @@
+"""Freetalk voice agent — livekit-agents 1.x.
+
+Pairs with the iOS Freetalk Talk screen (`bottom-bar` chức năng Freetalk
++ inside-lesson Freetalk). One worker registered as
+`agent_name="freetalk-agent"` handles all sessions; the backend's
+token endpoint dispatches every Freetalk room to this worker.
+
+Memory model (per the PRD §5 requirements + user's task spec):
+
+  - Name + profile + CEFR level: pulled from `Profile` via the backend
+    internal endpoint when the agent starts.
+  - Tutor identity (Character): pulled via `User.selectedCharacterId`.
+    Single prompt template parameterized by Character columns — scales
+    to 20+ tutors without per-tutor prompt files.
+  - Chat history: persisted to `progress_freetalk` per turn (USER + AI
+    rows). The agent prepends the LATEST `lastSummary` from
+    `FreetalkService.summarizeLatest` + a window of recent messages to
+    the system prompt at session start.
+  - Time-since-last-chat: derived from `conversation.exitedAt`
+    (preferred) / `lastMessageAt` / `startedAt`. Surfaced as a natural
+    label ("2 days", "5 minutes") inside the kickoff instructions so
+    the tutor opens with a "welcome back" line.
+
+Production fixes inherited from agent-roleplay / agent-learnpath:
+  - `sync_transcription=True` (text/voice ordering locked)
+  - `close_on_disconnect=False` (survives iOS mic toggles)
+  - `user_away_timeout=1800` (iOS keeps mic muted at start)
+  - `min_interruption_words=3` (filler "uhm" doesn't cut AI off)
+  - `min_endpointing_delay=2.0`, `max_endpointing_delay=8.0`
+  - `use_realtime=True` on the OpenAI STT (fixes the "STT silent"
+    regression we caught in agent-roleplay)
+  - `tts_text_transforms` filter markdown / emoji so the TTS doesn't
+    speak "*asterisk*"
+  - kickoff via `session.generate_reply(instructions=…)` (not
+    `session.say` — that one lazy-inits the output sink on iOS and
+    swallows the first words)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from typing import Any
+
+from dotenv import load_dotenv
+from livekit import rtc
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    AutoSubscribe,
+    JobContext,
+    RoomInputOptions,
+    RoomOutputOptions,
+    WorkerOptions,
+    cli,
+)
+
+try:
+    from livekit.agents.voice.transcription.text_transforms import (
+        replace as text_replace,
+    )
+    _TEXT_REPLACE_OK = True
+except Exception:  # pragma: no cover
+    _TEXT_REPLACE_OK = False
+
+from livekit.plugins import openai, silero
+
+try:
+    from livekit.plugins.turn_detector.multilingual import MultilingualModel
+    _TURN_DETECTOR_AVAILABLE = True
+except Exception:  # pragma: no cover
+    _TURN_DETECTOR_AVAILABLE = False
+
+from config import AgentConfig, load_config
+from context_client import FreetalkBackendClient
+from events import emit_agent_state, emit_first_user_message
+from prompts.freetalk_prompt import (
+    build_freetalk_prompt,
+    build_kickoff_instructions,
+    time_away_label,
+)
+
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("agent.freetalk")
+
+
+# ─── Metadata parsing ────────────────────────────────────────────────────
+
+
+def _parse_metadata(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+# Whisper STT prompt-hallucination filter lives in `stt_hallucination`
+# as a livekit-free module so unit tests can exercise it without the
+# runtime. See that file for the full rationale.
+
+from stt_hallucination import (  # noqa: E402
+    _STT_HALLUCINATION_PATTERNS,
+    is_likely_stt_hallucination,
+)
+
+
+def _pick_first(d: dict[str, Any], keys: list[str], default: Any = None) -> Any:
+    for k in keys:
+        v = d.get(k)
+        if v is not None and v != "":
+            return v
+    return default
+
+
+# ─── Session state ──────────────────────────────────────────────────────
+
+
+class SessionState:
+    """Bundles everything the runtime needs after context fetch.
+
+    Kept dataclass-ish (no @dataclass because mutable fields + DB
+    handles). Exposes `persist_user_turn` / `persist_ai_turn` /
+    `trigger_summary_if_due` / `update_exit_time` so the entrypoint
+    can call them without leaking the client / counter through
+    closures.
+    """
+
+    def __init__(
+        self,
+        *,
+        cfg: AgentConfig,
+        client: FreetalkBackendClient,
+        room: rtc.Room,
+        user_id: str,
+        conversation_id: int,
+        context: dict[str, Any],
+    ) -> None:
+        self.cfg = cfg
+        self.client = client
+        self.room = room
+        self.user_id = user_id
+        self.conversation_id = conversation_id
+        self.context = context
+
+        # Per-session counters
+        self.turn_count_since_summary = 0
+        self.total_user_turns_this_session = 0
+        self.first_user_emitted = False
+        # Backend seeds the conversation `name` with a placeholder
+        # ("Trò chuyện HH:mm DD/MM"). After the user's 3rd turn we
+        # trigger a LLM-generated title that replaces it. Fire once
+        # per session — the backend force-overwrites so a second call
+        # would just burn tokens.
+        self.summary_initial_fired = bool(
+            (context.get("conversation") or {}).get("isFirstSession") is False
+        )
+        # Gate lowered 3 → 2 to win the race against iOS list refresh.
+        # iOS auto-fetches /freetalk/conversations the moment the user
+        # exits the chat screen (~100ms after disconnect). Backend's
+        # summary-initial pipeline (load msgs + OpenAI call + DB save)
+        # takes 500ms-2s. With gate=3 the trigger fires AFTER the 3rd
+        # turn, racing with iOS list-load — losing → iOS shows
+        # "Trò chuyện HH:mm" placeholder.
+        # Gate=2 fires the trigger mid-session: by the time user spends
+        # another ~10-30s on turns 3-5+, title has long been saved.
+        # Disconnect-time safety net (≥1 user turn) catches sessions
+        # that exited at turn 1.
+        self._summary_initial_after_n_user_turns: int = int(
+            os.environ.get("FREETALK_NAME_AFTER_N_USER_TURNS", "2")
+        )
+
+        # Sequence handed to backend; backend will auto-derive if we
+        # send None, but tracking locally avoids a SELECT MAX(seq) per
+        # turn under heavy chatter.
+        recent = context.get("recentMessages") or []
+        self._sequence_cursor: int = (
+            max((m.get("sequence") or 0) for m in recent) if recent else 0
+        )
+
+    # ── Persistence ──────────────────────────────────────────────
+
+    def _next_sequence(self) -> int:
+        self._sequence_cursor += 1
+        return self._sequence_cursor
+
+    async def persist_user_turn(self, text: str) -> None:
+        if not text:
+            return
+        seq = self._next_sequence()
+        try:
+            await self.client.add_message(
+                self.conversation_id,
+                user_type="user",
+                text=text,
+                sequence=seq,
+            )
+            log.info("[persist] user turn seq=%d len=%d", seq, len(text))
+        except Exception as e:  # noqa: BLE001
+            log.warning("[persist] user turn failed: %s", e)
+        self.total_user_turns_this_session += 1
+        self.turn_count_since_summary += 1
+
+    async def persist_ai_turn(self, text: str) -> None:
+        if not text:
+            return
+        seq = self._next_sequence()
+        try:
+            await self.client.add_message(
+                self.conversation_id,
+                user_type="ai",
+                text=text,
+                sequence=seq,
+            )
+            log.info("[persist] ai turn seq=%d len=%d", seq, len(text))
+        except Exception as e:  # noqa: BLE001
+            log.warning("[persist] ai turn failed: %s", e)
+
+    async def trigger_summary_if_due(self) -> None:
+        if self.turn_count_since_summary < self.cfg.summary_every_n_turns:
+            return
+        log.info(
+            "[summary] triggering refresh (%d turns since last)",
+            self.turn_count_since_summary,
+        )
+        self.turn_count_since_summary = 0
+        # Fire-and-forget — the next welcome-back will read the cached
+        # result, no need to block the current turn for it.
+        asyncio.create_task(self.client.trigger_summary(self.conversation_id))
+
+    async def trigger_summary_initial_if_due(self) -> None:
+        """After the Nth user turn (default 3), ask backend to
+        LLM-generate a topic-based conversation title. Replaces the
+        placeholder "Trò chuyện HH:mm" that the token endpoint seeded.
+
+        Only fires for FRESH sessions (isFirstSession=True from the
+        context bundle). Returning users keep their previous name —
+        if they want it regenerated they can manually rename via the
+        iOS rename surface.
+
+        Fire-and-forget. iOS sees the new name on the next list refresh.
+        """
+        if self.summary_initial_fired:
+            return
+        if self.total_user_turns_this_session < self._summary_initial_after_n_user_turns:
+            return
+        self.summary_initial_fired = True
+        log.info(
+            "[summary-initial] triggering LLM-generated title after %d user turns",
+            self.total_user_turns_this_session,
+        )
+        asyncio.create_task(
+            self.client.trigger_summary_initial(self.conversation_id, self.user_id)
+        )
+
+    async def update_exit_time(self) -> None:
+        await self.client.update_exit_time(self.conversation_id, self.user_id)
+
+
+# ─── Entrypoint ─────────────────────────────────────────────────────────
+
+
+async def entrypoint(ctx: JobContext) -> None:
+    cfg = load_config()
+    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    log.info("Connected to room: %s", ctx.room.name)
+
+    participant = await ctx.wait_for_participant()
+    log.info("Participant joined: %s", participant.identity)
+
+    @ctx.room.on("track_subscribed")
+    def _on_track(track, _pub, p):  # type: ignore[no-untyped-def]
+        log.info("[track_subscribed] kind=%s from=%s", track.kind, p.identity)
+
+    # ── Resolve metadata (room or participant or job) ────────────────
+    job_meta = (
+        getattr(getattr(ctx, "job", None), "metadata", None)
+        or ctx.room.metadata
+    )
+    md = _parse_metadata(job_meta)
+    if not md and getattr(participant, "metadata", None):
+        md = _parse_metadata(participant.metadata)
+    log.info("Dispatch metadata: %s", md)
+
+    user_id = str(
+        _pick_first(md, ["userId", "user_id", "identity"], default="")
+    )
+    conversation_id_raw = _pick_first(
+        md,
+        ["conversationId", "conversation_id", "lessonId", "lesson_id"],
+        default=0,
+    )
+    try:
+        conversation_id = int(conversation_id_raw or 0)
+    except (TypeError, ValueError):
+        conversation_id = 0
+
+    if not user_id or not conversation_id:
+        log.error(
+            "Missing required dispatch metadata (userId=%r, conversationId=%r); "
+            "cannot start Freetalk session",
+            user_id, conversation_id,
+        )
+        return
+
+    # ── Fetch agent context bundle (user + tutor + history + summary) ─
+    client = FreetalkBackendClient(cfg.backend_base_url, cfg.internal_agent_key)
+    try:
+        context = await client.get_freetalk_context(conversation_id, user_id)
+    except Exception as e:  # noqa: BLE001
+        log.exception("Failed to fetch freetalk context: %s", e)
+        return
+
+    conv_block = context.get("conversation") or {}
+    user_block = context.get("user") or {}
+    tutor_block = context.get("tutor") or {}
+    recent_messages = context.get("recentMessages") or []
+
+    learner_name = user_block.get("name") or ""
+    native_language = user_block.get("nativeLanguage") or "vi"
+    cefr_raw = user_block.get("cefr") or "A1"
+    time_away_ms = conv_block.get("timeAwayMs")
+    last_summary = conv_block.get("lastSummary") or ""
+    is_first_session = bool(conv_block.get("isFirstSession"))
+
+    # Pre-format recent dialogue for the prompt block (chronological).
+    recent_dialogue_lines: list[str] = []
+    for m in recent_messages[-cfg.max_recent_turns :]:
+        role = "User" if m.get("userType") == "user" else (
+            tutor_block.get("name") or "Tutor"
+        )
+        text = (m.get("text") or "").strip()
+        if text:
+            recent_dialogue_lines.append(f"{role}: {text}")
+
+    # ── Build system prompt from Character row + memory ──────────────
+    time_label = time_away_label(time_away_ms)
+    system_prompt = build_freetalk_prompt(
+        tutor=tutor_block,
+        user={
+            "name": learner_name,
+            "nativeLanguage": native_language,
+            "cefr": cefr_raw,
+        },
+        memory={
+            "lastSummary": last_summary,
+            "timeAwayLabel": time_label,
+            "learnerName": learner_name,
+            "recentDialogue": recent_dialogue_lines,
+        },
+    )
+    log.info(
+        "Built system prompt: tutor=%s cefr=%s timeAway=%r recent=%d summary_len=%d",
+        tutor_block.get("name"),
+        cefr_raw,
+        time_label,
+        len(recent_dialogue_lines),
+        len(last_summary),
+    )
+
+    # ── Session state ─────────────────────────────────────────────────
+    sess_state = SessionState(
+        cfg=cfg,
+        client=client,
+        room=ctx.room,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        context=context,
+    )
+
+    # ── STT prompt — bilingual bias ──────────────────────────────────
+    # CRITICAL — Whisper's `prompt` is NOT an instruction, it's a
+    # CORPUS HINT (sample text in the expected language/style). Long
+    # instructional sentences ("Keep the original language; do NOT
+    # translate") get echoed back as fake user turns when the audio
+    # is silent or just background noise → iOS shows a phantom user
+    # bubble (bug 2026-06-01).
+    #
+    # Use a short bilingual SAMPLE phrase that primes Whisper's
+    # vocabulary for both languages without containing any text that
+    # would look out-of-place if accidentally surfaced.
+    stt_prompt = "Xin chào, bạn khỏe không? Hello, how are you today?"
+
+    # ── Build Agent ───────────────────────────────────────────────────
+    # Same plugin stack as agent-roleplay (avoid drift):
+    #   STT: gpt-4o-transcribe + detect_language + use_realtime=True
+    #   LLM: gpt-4o (per config default)
+    #   TTS: gpt-4o-mini-tts + voice from cfg (default nova)
+    #   VAD: Silero with the tuned thresholds
+    agent = Agent(
+        instructions=system_prompt,
+        stt=openai.STT(
+            model="gpt-4o-transcribe",
+            detect_language=True,
+            prompt=stt_prompt,
+            # CRITICAL — see the matching note in agent-roleplay/agent_main.py.
+            # livekit-plugins-openai 1.5.x defaults `use_realtime=False`
+            # which silently drops audio for gpt-4o-transcribe under our
+            # VAD pipeline. Pin True to use the WSS Realtime endpoint.
+            use_realtime=True,
+        ),
+        llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
+        tts=openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice),
+        vad=silero.VAD.load(
+            activation_threshold=0.7,
+            min_speech_duration=0.3,
+            min_silence_duration=0.8,
+        ),
+    )
+
+    # ── Session knobs ─────────────────────────────────────────────────
+    tts_transforms: list[Any] = ["filter_markdown", "filter_emoji"]
+
+    session_kwargs: dict[str, Any] = dict(
+        userdata=sess_state,
+        allow_interruptions=True,
+        min_interruption_duration=1.0,
+        min_interruption_words=3,
+        min_endpointing_delay=2.0,
+        max_endpointing_delay=8.0,
+        user_away_timeout=1800.0,
+        tts_text_transforms=tts_transforms,
+    )
+    if _TURN_DETECTOR_AVAILABLE:
+        try:
+            session_kwargs["turn_detection"] = MultilingualModel()
+            log.info("Turn detector enabled (MultilingualModel)")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Turn detector init failed: %s", e)
+
+    session = AgentSession(**session_kwargs)
+
+    # ── Keyboard input via built-in `text_input_cb` ──────────────────
+    # iOS Talk screen also publishes the typed bubble locally before
+    # sending; do NOT republish via transcription or we get duplicates.
+    #
+    # Critical: keyboard turns MUST fire the same downstream triggers
+    # as STT turns. Earlier bug — `_on_user_transcribed` called
+    # `trigger_summary_initial_if_due` via `_persist_then_summary`,
+    # but this keyboard path only persisted → counter incremented
+    # without ever consulting the gate → keyboard-heavy sessions
+    # (very common when user is in a quiet place or has mic issues)
+    # NEVER got an LLM-generated title, only the placeholder.
+    async def _on_text_input(sess, ev):  # type: ignore[no-untyped-def]
+        text = (getattr(ev, "text", "") or "").strip()
+        if not text:
+            return
+        log.info("[chat] keyboard text: %r", text)
+        try:
+            await sess_state.persist_user_turn(text)
+            # Same gate-check + rolling-summary triggers as STT path,
+            # in the same task ordering so a refactor can't drift.
+            await sess_state.trigger_summary_initial_if_due()
+            await sess_state.trigger_summary_if_due()
+        except Exception as e:  # noqa: BLE001
+            log.warning("persist keyboard turn failed: %s", e)
+        sess.interrupt()
+        sess.generate_reply(user_input=text)
+
+    # ── Start session ─────────────────────────────────────────────────
+    await session.start(
+        agent=agent,
+        room=ctx.room,
+        room_input_options=RoomInputOptions(
+            text_enabled=True,
+            audio_enabled=True,
+            text_input_cb=_on_text_input,
+            close_on_disconnect=False,
+        ),
+        room_output_options=RoomOutputOptions(
+            transcription_enabled=True,
+            audio_enabled=True,
+            sync_transcription=True,
+        ),
+    )
+    log.info("Agent session started (conv=%s user=%s)", conversation_id, user_id)
+
+    # ── Hook STT user transcripts → persist + first-user emit ─────────
+    @session.on("user_input_transcribed")
+    def _on_user_transcribed(ev):  # type: ignore[no-untyped-def]
+        if not getattr(ev, "is_final", False):
+            return
+        text = (getattr(ev, "transcript", "") or "").strip()
+        if not text:
+            return
+        lang = (getattr(ev, "language", "") or "").lower()
+
+        # Whisper occasionally echoes the STT prompt back when the audio
+        # buffer is silent / unintelligible. Drop those phantom turns
+        # before they hit DB + iOS chat (bug 2026-06-01).
+        if is_likely_stt_hallucination(text):
+            log.warning(
+                "[STT] dropping likely prompt-echo hallucination: %r",
+                text[:80],
+            )
+            return
+
+        log.info("[STT] user said: %r (lang=%s)", text, lang or "?")
+
+        async def _persist_then_summary():
+            await sess_state.persist_user_turn(text)
+            # Two independent triggers, both fire-and-forget:
+            #   - rolling summary every 5 turns (long-term memory)
+            #   - one-shot LLM-generated title after 3rd user turn
+            await sess_state.trigger_summary_initial_if_due()
+            await sess_state.trigger_summary_if_due()
+
+        asyncio.create_task(_persist_then_summary())
+
+        if not sess_state.first_user_emitted:
+            sess_state.first_user_emitted = True
+            asyncio.create_task(emit_first_user_message(ctx.room, text))
+
+    # ── Hook AI turn commits → persist ───────────────────────────────
+    @session.on("conversation_item_added")
+    def _on_item(ev):  # type: ignore[no-untyped-def]
+        try:
+            item = ev.item
+            role = getattr(item, "role", "")
+            text = (
+                getattr(item, "text_content", None)
+                or getattr(item, "content", "")
+                or ""
+            )
+            if (
+                role != "assistant"
+                or not isinstance(text, str)
+                or not text.strip()
+            ):
+                return
+            asyncio.create_task(sess_state.persist_ai_turn(text))
+        except Exception as e:  # noqa: BLE001
+            log.warning("conversation_item_added persist failed: %s", e)
+
+    # ── Disconnect hook → stamp exit_time / discard / flush title ──
+    @ctx.room.on("participant_disconnected")
+    def _on_participant_disconnected(p: rtc.RemoteParticipant):  # type: ignore[no-untyped-def]
+        if p.identity != participant.identity:
+            return
+
+        # UX rule (user-confirmed 2026-06-01): a conversation that
+        # never reached 2 user turns isn't worth keeping in history —
+        # the LLM has nothing meaningful to title from, and iOS would
+        # show either the placeholder forever or hide the row via the
+        # null-name compactMap filter. Discard the row outright so
+        # "Gần đây" stays clean.
+        DISCARD_THRESHOLD = 2
+        if sess_state.total_user_turns_this_session < DISCARD_THRESHOLD:
+            log.info(
+                "[lifecycle] discarding short session (%d user turns < %d) — "
+                "deleting conversation %s",
+                sess_state.total_user_turns_this_session,
+                DISCARD_THRESHOLD,
+                sess_state.conversation_id,
+            )
+            asyncio.create_task(
+                client.delete_conversation(sess_state.conversation_id)
+            )
+            return  # skip exit-time + summary-initial — row is gone
+
+        log.info("[lifecycle] participant disconnected — stamping exit_time")
+        asyncio.create_task(sess_state.update_exit_time())
+
+        # Safety net for the rare case the mid-session trigger never
+        # fired despite reaching the gate (e.g. backend hiccup during
+        # the user-turn 2 trigger HTTP call). With both STT + keyboard
+        # paths now firing trigger_summary_initial_if_due, this is
+        # mostly defensive — but harmless if already fired since the
+        # backend `force=true` regenerates the title cheaply.
+        if not sess_state.summary_initial_fired:
+            log.info(
+                "[lifecycle] firing summary-initial on disconnect "
+                "(safety net — %d user turns, gate %d)",
+                sess_state.total_user_turns_this_session,
+                sess_state._summary_initial_after_n_user_turns,
+            )
+            sess_state.summary_initial_fired = True
+            asyncio.create_task(
+                client.trigger_summary_initial(
+                    sess_state.conversation_id, sess_state.user_id
+                )
+            )
+
+    # ── Kickoff: tutor speaks the very first message ──────────────────
+    kickoff_instructions = build_kickoff_instructions(
+        tutor_name=tutor_block.get("name") or "Lina",
+        cefr=cefr_raw,
+        native_language=native_language if native_language != "vi" else "Vietnamese",
+        time_away_label_str=time_label,
+        is_first_session=is_first_session,
+    )
+    log.info(
+        "[kickoff] firing generate_reply (first_session=%s, time_away=%r)",
+        is_first_session, time_label,
+    )
+    try:
+        session.generate_reply(instructions=kickoff_instructions)
+    except Exception as e:  # noqa: BLE001
+        log.warning(
+            "[kickoff] generate_reply failed (%s) — falling back to say", e
+        )
+        try:
+            opening = tutor_block.get("introMessage") or "Hi! How are you today?"
+            session.say(opening, allow_interruptions=True)
+        except Exception as e2:  # noqa: BLE001
+            log.exception("[kickoff] say fallback also failed: %s", e2)
+
+
+def main() -> None:
+    cli.run_app(
+        WorkerOptions(
+            entrypoint_fnc=entrypoint,
+            # Phải khớp với FREETALK_AGENT_NAME trong backend
+            # (`src/share/utils/aes-function.ts`).
+            agent_name="freetalk-agent",
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
