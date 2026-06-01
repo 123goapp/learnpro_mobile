@@ -99,7 +99,7 @@ from profiles import scenario_roleplay, lesson_roleplay, custom_roleplay
 
 from audio_capture import UserAudioCapture
 from pronunciation import assess_pronunciation, is_english_utterance
-from stt_hallucination import is_likely_stt_hallucination
+from stt_hallucination import is_likely_stt_hallucination, is_prompt_echo
 
 
 load_dotenv()
@@ -129,12 +129,20 @@ class _FilteredAgent(Agent):
             stt.SpeechEventType.INTERIM_TRANSCRIPT,
             stt.SpeechEventType.PREFLIGHT_TRANSCRIPT,
         )
+        _prompt = getattr(self, "_stt_prompt", None)
         async for ev in gen:
             try:
                 if getattr(ev, "type", None) in _drop_types:
                     alts = getattr(ev, "alternatives", None) or []
                     txt = (alts[0].text if alts else "") or ""
-                    if txt and is_likely_stt_hallucination(txt):
+                    # Two echo classes: (1) fixed instructional phrases, and
+                    # (2) long verbatim chunks of the (dynamic) prompt — e.g.
+                    # the scenario / vocab text — which Whisper emits on far /
+                    # noisy audio. Both surface as phantom user bubbles.
+                    if txt and (
+                        is_likely_stt_hallucination(txt)
+                        or is_prompt_echo(txt, _prompt)
+                    ):
                         log.info("[STT] dropping prompt-echo at stt_node: %r", txt)
                         continue
             except Exception as e:  # noqa: BLE001
@@ -573,6 +581,10 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
         tools=[check_tasks, end_roleplay],
     )
+    # Hand the STT prompt to _FilteredAgent.stt_node so it can drop verbatim
+    # prompt echoes (incl. the dynamic scenario / vocab text) before they
+    # reach iOS/LLM.
+    agent._stt_prompt = stt_prompt
 
     # ── AgentSession with the production fixes baked in ──────────────
     tts_transforms: list[Any] = ["filter_markdown", "filter_emoji"]
@@ -711,7 +723,7 @@ async def entrypoint(ctx: JobContext) -> None:
         # Whisper occasionally echoes the STT `prompt=` text back as a
         # "final" transcript when the audio is silence / mic noise. Drop
         # it — never persist or feed to the LLM (phantom user bubble bug).
-        if is_likely_stt_hallucination(text):
+        if is_likely_stt_hallucination(text) or is_prompt_echo(text, stt_prompt):
             log.info("[STT] dropping likely prompt-echo hallucination: %r", text)
             return
         lang = (getattr(ev, "language", "") or "").lower()

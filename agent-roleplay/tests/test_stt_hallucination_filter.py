@@ -19,11 +19,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from stt_hallucination import is_likely_stt_hallucination
+from stt_hallucination import is_likely_stt_hallucination, is_prompt_echo
 
 
 AGENT_MAIN = (Path(__file__).resolve().parent.parent / "agent_main.py").read_text(
     encoding="utf-8"
+)
+
+# A realistic RolePlay STT bias prompt (mirrors agent_main's stt_prompt).
+_STT_PROMPT = (
+    "English conversation roleplay. The learner practices English. "
+    "Scenario: Checking in at the airport counter. "
+    "Keep the original language; do NOT translate."
 )
 
 
@@ -63,11 +70,54 @@ def test_filter_keeps_real_learner_speech():
         assert is_likely_stt_hallucination(ok) is False, ok
 
 
+# ── Dynamic prompt-echo (scenario text) — far-voice variant 2026-06-01 ─
+#
+# A person speaking far from the mic made Whisper echo long verbatim
+# chunks of the prompt as a final transcript. The static pattern list
+# can't catch the per-scenario text, so is_prompt_echo matches against
+# the actual prompt.
+
+
+def test_prompt_echo_drops_long_instructional_chunk():
+    assert is_prompt_echo(
+        "Checking in at the airport counter", _STT_PROMPT
+    ) is True
+    assert is_prompt_echo(
+        "The learner practices English. Scenario: Checking in at the airport counter",
+        _STT_PROMPT,
+    ) is True
+
+
+def test_prompt_echo_keeps_short_legit_speech():
+    for ok in ("at the airport", "Checking in", "Hello"):
+        assert is_prompt_echo(ok, _STT_PROMPT) is False, ok
+
+
+def test_prompt_echo_keeps_unrelated_long_speech():
+    assert is_prompt_echo(
+        "I would like to book a window seat to Tokyo please", _STT_PROMPT
+    ) is False
+
+
+def test_prompt_echo_safe_without_prompt():
+    assert is_prompt_echo("anything at all here", None) is False
+    assert is_prompt_echo("", _STT_PROMPT) is False
+
+
 # ── Wiring lock (source-level) ───────────────────────────────────────
 
 
 def test_agent_main_imports_filter():
-    assert "from stt_hallucination import is_likely_stt_hallucination" in AGENT_MAIN
+    assert "is_likely_stt_hallucination" in AGENT_MAIN
+    assert "is_prompt_echo" in AGENT_MAIN
+
+
+def test_agent_main_wires_prompt_echo_into_pipeline():
+    """stt_node + observer must call is_prompt_echo, and the prompt must be
+    handed to the agent so stt_node can see it."""
+    assert "is_prompt_echo(txt, _prompt)" in AGENT_MAIN  # stt_node chokepoint
+    assert "is_prompt_echo(text, stt_prompt)" in AGENT_MAIN  # observer
+    assert "agent._stt_prompt = stt_prompt" in AGENT_MAIN
 
 
 def test_agent_main_calls_filter_in_transcript_handler():
