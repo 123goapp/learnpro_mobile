@@ -83,6 +83,18 @@ def test_stt_uses_gpt4o_transcribe_with_detect_language(agent_main_source):
     assert "stt_prompt" not in agent_main_source
 
 
+def test_scenario_words_defined_before_use(agent_main_source):
+    """Regression (2026-06-01): removing the STT prompt accidentally deleted
+    the `scenario_words` block too, but `record_user_turn(extra_english_words=
+    scenario_words)` still uses it → NameError on every user turn. Lock that
+    scenario_words is defined and the assignment precedes the usage."""
+    assert "scenario_words: set[str] = set()" in agent_main_source
+    assert "extra_english_words=scenario_words" in agent_main_source
+    def_idx = agent_main_source.index("scenario_words: set[str] = set()")
+    use_idx = agent_main_source.index("extra_english_words=scenario_words")
+    assert def_idx < use_idx, "scenario_words must be defined before it is used"
+
+
 def test_stt_pins_use_realtime_true(agent_main_source):
     """livekit-plugins-openai 1.5.x defaults `use_realtime=False`, which yields
     STTCapabilities(streaming=False, interim_results=False) for `gpt-4o-transcribe`.

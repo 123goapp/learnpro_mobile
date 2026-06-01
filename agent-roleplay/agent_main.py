@@ -522,6 +522,13 @@ async def entrypoint(ctx: JobContext) -> None:
 
     log.info("Profile=%s, %d tasks", profile.value, len(sess_state.state.tasks))
 
+    # Scenario vocabulary — used to bias pronunciation scoring toward the
+    # roleplay's English words (record_user_turn extra_english_words below).
+    scenario_words: set[str] = set()
+    for t in sess_state.state.tasks:
+        for piece in (t.content or "").split():
+            scenario_words.add(piece.strip(".,!?;:\"'()[]_").lower())
+
     # NOTE (2026-06-01): no STT `prompt=` is sent to Whisper. A corpus-bias
     # prompt gets echoed back verbatim as a phantom learner turn on silent /
     # far / noisy audio (phantom user bubble + AI self-reply). Dropping it at
