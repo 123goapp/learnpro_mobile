@@ -44,6 +44,18 @@ class AgentConfig:
     # spend tokens.
     summary_every_n_turns: int = 5
 
+    # Far-field / background-voice rejection (2026-06-01 hardening, ported
+    # from agent-learnpath / agent-roleplay). Under use_realtime=True the
+    # OpenAI Realtime server VAD — not agent-side Silero — decides what gets
+    # committed, so these knobs gate distant/quiet human speech.
+    #   near_field tells the model the mic is held close to the mouth so it
+    #   suppresses far-away speakers (the self-hosted stand-in for Cloud BVC).
+    #   vad_threshold raises the server VAD gate (0.5 default) so quiet/far
+    #   speech isn't committed; vad_silence_ms is the end-of-turn pause.
+    stt_noise_reduction: str = "near_field"
+    stt_vad_threshold: float = 0.8
+    stt_vad_silence_ms: int = 600
+
 
 def load_config() -> AgentConfig:
     def req(k: str) -> str:
@@ -67,4 +79,7 @@ def load_config() -> AgentConfig:
         summary_every_n_turns=int(
             os.environ.get("FREETALK_SUMMARY_EVERY_N_TURNS", "5")
         ),
+        stt_noise_reduction=os.environ.get("STT_NOISE_REDUCTION", "near_field"),
+        stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.8")),
+        stt_vad_silence_ms=int(os.environ.get("STT_VAD_SILENCE_MS", "600")),
     )

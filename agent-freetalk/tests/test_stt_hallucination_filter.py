@@ -27,7 +27,11 @@ from pathlib import Path
 
 import pytest
 
-from stt_hallucination import is_likely_stt_hallucination, _STT_HALLUCINATION_PATTERNS
+from stt_hallucination import (
+    is_likely_stt_hallucination,
+    is_prompt_echo,
+    _STT_HALLUCINATION_PATTERNS,
+)
 
 
 AGENT_MAIN = (Path(__file__).resolve().parent.parent / "agent_main.py").read_text(
@@ -169,3 +173,75 @@ def test_on_user_transcribed_calls_filter_before_persist():
     assert 0 < filter_idx < persist_idx, (
         "is_likely_stt_hallucination must be called BEFORE persist_user_turn"
     )
+
+
+# ── Dynamic prompt-echo (is_prompt_echo) — 2026-06-01 far-voice parity ─
+#
+# Ported from agent-learnpath / agent-roleplay. The static pattern list
+# can't catch verbatim echoes of dynamic/sample prompt text, so
+# is_prompt_echo matches a 6+ word contiguous chunk against the actual
+# prompt. (Freetalk's live prompt is short, but the function + wiring are
+# locked for parity and to cover any future longer prompt.)
+
+_ECHO_PROMPT = (
+    "This is a bilingual English conversation. The learner may speak "
+    "Vietnamese or English. Keep the original language; do NOT translate."
+)
+
+
+def test_prompt_echo_drops_long_instructional_chunk():
+    assert is_prompt_echo(
+        "The learner may speak Vietnamese or English", _ECHO_PROMPT
+    ) is True
+
+
+def test_prompt_echo_keeps_short_legit_speech():
+    for ok in ("Hello", "how are you", "I am from here"):
+        assert is_prompt_echo(ok, _ECHO_PROMPT) is False, ok
+
+
+def test_prompt_echo_keeps_unrelated_long_speech():
+    assert is_prompt_echo(
+        "I really enjoyed walking in the park this morning", _ECHO_PROMPT
+    ) is False
+
+
+def test_prompt_echo_safe_without_prompt():
+    assert is_prompt_echo("anything at all here today", None) is False
+    assert is_prompt_echo("", _ECHO_PROMPT) is False
+
+
+# ── stt_node chokepoint lock (the REAL fix: stops bubble + LLM reply) ─
+#
+# The observer handler only blocks persistence. The phantom bubble + the
+# LLM auto-reply both come from the AgentSession pipeline, upstream of
+# that handler. The fix filters inside `stt_node`, the single point every
+# transcript passes through before reaching the frontend or the LLM.
+
+
+def test_agent_main_imports_prompt_echo():
+    assert "is_prompt_echo" in AGENT_MAIN
+
+
+def test_agent_subclasses_agent_with_stt_node_override():
+    assert "class _FilteredAgent(Agent):" in AGENT_MAIN
+    cls = AGENT_MAIN[AGENT_MAIN.index("class _FilteredAgent(Agent):") :]
+    assert "async def stt_node(self" in cls
+    node = cls[cls.index("async def stt_node(self") :]
+    assert "is_likely_stt_hallucination(" in node
+    assert "is_prompt_echo(txt, _prompt)" in node
+    assert "Agent.default.stt_node(self" in node, "must delegate to default node"
+
+
+def test_agent_instance_uses_filtered_subclass():
+    """The entrypoint must instantiate _FilteredAgent, not bare Agent."""
+    assert "agent = _FilteredAgent(" in AGENT_MAIN
+    assert "    agent = Agent(" not in AGENT_MAIN, "must not use bare Agent()"
+
+
+def test_stt_prompt_handed_to_filtered_agent():
+    assert "agent._stt_prompt = stt_prompt" in AGENT_MAIN
+
+
+def test_observer_also_consults_prompt_echo():
+    assert "is_prompt_echo(text, stt_prompt)" in AGENT_MAIN

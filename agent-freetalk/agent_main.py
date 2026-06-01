@@ -55,6 +55,7 @@ from livekit.agents import (
     RoomOutputOptions,
     WorkerOptions,
     cli,
+    stt,
 )
 
 try:
@@ -72,6 +73,15 @@ try:
     _TURN_DETECTOR_AVAILABLE = True
 except Exception:  # pragma: no cover
     _TURN_DETECTOR_AVAILABLE = False
+
+# DTLN in-process noise suppression (self-hosted alternative to LiveKit Cloud
+# BVC). Guard the import so the module still loads where the plugin isn't
+# installed (e.g. local test runs without the agent deps).
+try:
+    from livekit.plugins import dtln
+    _DTLN_AVAILABLE = True
+except Exception:  # pragma: no cover
+    _DTLN_AVAILABLE = False
 
 from config import AgentConfig, load_config
 from context_client import FreetalkBackendClient
@@ -110,7 +120,47 @@ def _parse_metadata(raw: str | None) -> dict[str, Any]:
 from stt_hallucination import (  # noqa: E402
     _STT_HALLUCINATION_PATTERNS,
     is_likely_stt_hallucination,
+    is_prompt_echo,
 )
+
+
+class _FilteredAgent(Agent):
+    """Agent that drops Whisper STT prompt-echo hallucinations at the
+    `stt_node` — the single pipeline chokepoint.
+
+    Why here and not the `user_input_transcribed` event handler:
+    the event handler is only an OBSERVER that fires *after* the
+    AgentSession pipeline has already (1) forwarded the transcript to the
+    room → iOS renders a phantom USER bubble, and (2) committed the turn →
+    the LLM generates a reply to its own STT prompt. Filtering inside
+    `stt_node` removes the echoed SpeechEvent *before* it reaches either
+    path, so no bubble, no LLM reply, no persisted turn.
+    """
+
+    async def stt_node(self, audio, model_settings):  # type: ignore[override]
+        gen = Agent.default.stt_node(self, audio, model_settings)
+        if gen is None:
+            return
+        _drop_types = (
+            stt.SpeechEventType.FINAL_TRANSCRIPT,
+            stt.SpeechEventType.INTERIM_TRANSCRIPT,
+            stt.SpeechEventType.PREFLIGHT_TRANSCRIPT,
+        )
+        _prompt = getattr(self, "_stt_prompt", None)
+        async for ev in gen:
+            try:
+                if getattr(ev, "type", None) in _drop_types:
+                    alts = getattr(ev, "alternatives", None) or []
+                    txt = (alts[0].text if alts else "") or ""
+                    if txt and (
+                        is_likely_stt_hallucination(txt)
+                        or is_prompt_echo(txt, _prompt)
+                    ):
+                        log.info("[STT] dropping prompt-echo at stt_node: %r", txt)
+                        continue
+            except Exception as e:  # noqa: BLE001
+                log.warning("[STT] stt_node filter error: %s", e)
+            yield ev
 
 
 def _pick_first(d: dict[str, Any], keys: list[str], default: Any = None) -> Any:
@@ -395,7 +445,7 @@ async def entrypoint(ctx: JobContext) -> None:
     #   LLM: gpt-4o (per config default)
     #   TTS: gpt-4o-mini-tts + voice from cfg (default nova)
     #   VAD: Silero with the tuned thresholds
-    agent = Agent(
+    agent = _FilteredAgent(
         instructions=system_prompt,
         stt=openai.STT(
             model="gpt-4o-transcribe",
@@ -406,15 +456,33 @@ async def entrypoint(ctx: JobContext) -> None:
             # which silently drops audio for gpt-4o-transcribe under our
             # VAD pipeline. Pin True to use the WSS Realtime endpoint.
             use_realtime=True,
+            # Far-field / background-voice rejection (self-hosted stand-in for
+            # LiveKit Cloud BVC, which we can't use on a self-hosted server).
+            # near_field => OpenAI assumes the mic is close to the mouth and
+            # suppresses far-away speakers. The server VAD threshold is raised
+            # from the 0.5 default + a longer end-of-turn silence so quiet /
+            # distant speech isn't committed as a learner turn. ENV-overridable
+            # (STT_NOISE_REDUCTION / STT_VAD_THRESHOLD / STT_VAD_SILENCE_MS) so
+            # we can tune without a rebuild.
+            noise_reduction_type=cfg.stt_noise_reduction,
+            turn_detection={
+                "type": "server_vad",
+                "threshold": cfg.stt_vad_threshold,
+                "prefix_padding_ms": 300,
+                "silence_duration_ms": cfg.stt_vad_silence_ms,
+            },
         ),
         llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
         tts=openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice),
         vad=silero.VAD.load(
-            activation_threshold=0.7,
+            activation_threshold=0.75,
             min_speech_duration=0.3,
             min_silence_duration=0.8,
         ),
     )
+    # Hand the live STT bias prompt to the filtered agent so its stt_node
+    # override can detect verbatim prompt echoes (is_prompt_echo).
+    agent._stt_prompt = stt_prompt
 
     # ── Session knobs ─────────────────────────────────────────────────
     tts_transforms: list[Any] = ["filter_markdown", "filter_emoji"]
@@ -474,6 +542,11 @@ async def entrypoint(ctx: JobContext) -> None:
             audio_enabled=True,
             text_input_cb=_on_text_input,
             close_on_disconnect=False,
+            # DTLN in-process noise suppression (self-hosted stand-in for
+            # LiveKit Cloud BVC). Removes non-speech background noise before
+            # STT; far HUMAN speech is still gated by the near_field +
+            # server-VAD knobs on openai.STT above.
+            noise_cancellation=dtln.noise_suppression() if _DTLN_AVAILABLE else None,
         ),
         room_output_options=RoomOutputOptions(
             transcription_enabled=True,
@@ -495,8 +568,10 @@ async def entrypoint(ctx: JobContext) -> None:
 
         # Whisper occasionally echoes the STT prompt back when the audio
         # buffer is silent / unintelligible. Drop those phantom turns
-        # before they hit DB + iOS chat (bug 2026-06-01).
-        if is_likely_stt_hallucination(text):
+        # before they hit DB + iOS chat (bug 2026-06-01). Defense-in-depth:
+        # _FilteredAgent.stt_node already drops these upstream, but keep the
+        # observer check too (covers any path that bypasses stt_node).
+        if is_likely_stt_hallucination(text) or is_prompt_echo(text, stt_prompt):
             log.warning(
                 "[STT] dropping likely prompt-echo hallucination: %r",
                 text[:80],

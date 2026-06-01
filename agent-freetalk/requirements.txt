@@ -3,6 +3,10 @@ livekit-agents>=1.0
 livekit-plugins-openai
 livekit-plugins-silero
 livekit-plugins-turn-detector
+# Self-hosted in-process noise suppression (DTLN / ONNX, ~4MB model bundled).
+# Cloud BVC needs LiveKit Cloud; we run self-hosted LiveKit on Server A, so
+# DTLN runs locally in the agent process for far-field/background rejection.
+livekit-plugins-dtln
 livekit-api
 livekit
 

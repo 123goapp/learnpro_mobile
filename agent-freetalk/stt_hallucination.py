@@ -39,6 +39,39 @@ def is_likely_stt_hallucination(text: str) -> bool:
     return any(p in lower for p in _STT_HALLUCINATION_PATTERNS)
 
 
+def _normalize_for_echo(s: str) -> str:
+    """Lowercase, strip punctuation, collapse whitespace — so a transcript
+    and the prompt compare on words only ('Hello, how are you.' == 'hello how
+    are you')."""
+    s = s.lower()
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"\s+", " ", s)
+    return s.strip()
+
+
+def is_prompt_echo(text: str, prompt: str | None, min_words: int = 6) -> bool:
+    """True when `text` is a long contiguous echo of the STT bias `prompt`.
+
+    The static patterns above only catch fixed instructional phrases. But
+    a prompt can also contain sample/vocab text that Whisper echoes
+    verbatim as a 'final' transcript on far / silent / noisy audio —
+    producing a phantom user bubble that the pattern list can't catch when
+    the sample text is dynamic.
+
+    We match the transcript against the actual prompt instead. To avoid
+    dropping real short utterances that legitimately appear in the prompt
+    ("Hello", "how are you"), require at least `min_words` words: a learner
+    echoing 6+ consecutive words of the bias prompt in a single breath is
+    implausible, but it is the exact signature of a prompt echo.
+    """
+    if not text or not prompt:
+        return False
+    nt = _normalize_for_echo(text)
+    if len(nt.split()) < min_words:
+        return False
+    return nt in _normalize_for_echo(prompt)
+
+
 # ── Non-English-script detector (for English-only STT profiles) ──────────
 #
 # LINAOI serves global learners — Japanese, Korean, Chinese, Vietnamese,
