@@ -45,7 +45,7 @@ class AgentConfig:
     # vad_threshold raises the server VAD gate (0.5 default) so quiet/far
     # speech isn't committed; vad_silence_ms is the end-of-turn pause.
     stt_noise_reduction: str = "near_field"
-    stt_vad_threshold: float = 0.7
+    stt_vad_threshold: float = 0.8
     stt_vad_silence_ms: int = 600
 
 
@@ -77,6 +77,6 @@ def load_config() -> AgentConfig:
         lang_detect_fail_open=os.environ.get("LANG_DETECT_FAIL_OPEN", "false").lower() == "true",
         max_attempts_per_item=int(os.environ.get("MAX_ATTEMPTS_PER_ITEM", "3")),
         stt_noise_reduction=os.environ.get("STT_NOISE_REDUCTION", "near_field"),
-        stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.7")),
+        stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.8")),
         stt_vad_silence_ms=int(os.environ.get("STT_VAD_SILENCE_MS", "600")),
     )

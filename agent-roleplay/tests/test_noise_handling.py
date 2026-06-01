@@ -72,8 +72,10 @@ def test_stt_server_vad_threshold_raised():
     assert 'turn_detection={' in AGENT_MAIN
     assert '"type": "server_vad"' in AGENT_MAIN
     assert '"threshold": cfg.stt_vad_threshold' in AGENT_MAIN
-    # default gate must be above the plugin's lax 0.5
-    assert "stt_vad_threshold: float = 0.7" in CONFIG
+    # default gate must be above the plugin's lax 0.5; baked to 0.8 after
+    # 2026-06-01 far-field on-device tuning confirmed 0.8 blocks far voice
+    # while keeping the near learner's own speech.
+    assert "stt_vad_threshold: float = 0.8" in CONFIG
 
 
 def test_stt_vad_knobs_env_overridable():
