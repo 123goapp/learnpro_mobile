@@ -6,6 +6,10 @@ livekit-agents>=1.0
 livekit-plugins-openai
 livekit-plugins-silero
 livekit-plugins-turn-detector
+# Self-hosted in-process noise suppression (DTLN / ONNX, ~4MB model bundled).
+# LiveKit's own BVC noise_cancellation requires LiveKit Cloud — we self-host
+# LiveKit on Server A, so we use DTLN which runs locally in the agent process.
+livekit-plugins-dtln
 livekit-api
 livekit
 

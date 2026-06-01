@@ -66,6 +66,15 @@ try:
 except Exception:
     _TURN_DETECTOR_AVAILABLE = False
 
+# DTLN in-process noise suppression (self-hosted alternative to LiveKit Cloud
+# BVC). Guard the import so the module still loads in environments where the
+# plugin isn't installed (e.g. local test runs without the agent deps).
+try:
+    from livekit.plugins import dtln
+    _DTLN_AVAILABLE = True
+except Exception:
+    _DTLN_AVAILABLE = False
+
 from openai import OpenAI as OpenAIClient
 
 from config import AgentConfig, load_config
@@ -537,9 +546,14 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
         llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
         tts=openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice),
+        # VAD tuned to ignore short / low-energy environmental noise being
+        # mistaken for learner speech (layer C, on top of DTLN suppression).
         vad=silero.VAD.load(
-            activation_threshold=0.7,
-            min_speech_duration=0.3,
+            # 0.7 → 0.75: higher speech-probability gate so steady background
+            # noise doesn't activate VAD.
+            activation_threshold=0.75,
+            # 0.3 → 0.4: a noise blip must last ≥0.4s to count as speech.
+            min_speech_duration=0.4,
             min_silence_duration=0.8,
         ),
         tools=[check_tasks, end_roleplay],
@@ -600,6 +614,11 @@ async def entrypoint(ctx: JobContext) -> None:
             audio_enabled=True,
             text_input_cb=_on_text_input,
             close_on_disconnect=False,
+            # DTLN in-process noise suppression (layer A): cleans the mic
+            # stream BEFORE VAD/STT see it, so background noise / other voices
+            # are less likely to be mis-detected as the learner speaking.
+            # None when the plugin isn't installed (local dev) → no NC, no crash.
+            noise_cancellation=dtln.noise_suppression() if _DTLN_AVAILABLE else None,
         ),
         room_output_options=RoomOutputOptions(
             transcription_enabled=True,
