@@ -272,13 +272,44 @@ export class ConversationService {
   async getMessages(conversationId: number, query: QueryFreetalkMessageDto) {
     const histories = await this.getHistoriesFreetalk(query.userId, conversationId, query.limit);
 
-    return histories.map((item, index) => ({
-      historyId: conversationId,
-      userType: this.mapRedisRoleToFreetalkUserType(item.role),
-      text: item.content,
-      sequence: index + 1,
-      createdAt: item.timestamp ? new Date(item.timestamp) : null,
-    }));
+    if (histories.length > 0) {
+      return histories.map((item, index) => ({
+        historyId: conversationId,
+        userType: this.mapRedisRoleToFreetalkUserType(item.role),
+        text: item.content,
+        sequence: index + 1,
+        createdAt: item.timestamp ? new Date(item.timestamp) : null,
+      }));
+    }
+
+    // FALLBACK — agent-driven Freetalk conversations are persisted DIRECTLY
+    // to the Postgres `progress_freetalk` table by the Python LiveKit worker
+    // (`addMessage`), which bypasses Redis entirely. So `chat_history:*` is
+    // empty for them and the Redis read above returns []. Without this
+    // fallback, re-entering an agent conversation shows an EMPTY message list
+    // on iOS even though the AI still "welcomes back" (agent-context reads
+    // Postgres directly). Read the turns straight from Postgres so the FE
+    // history matches what the agent remembers. Mirrors summarizeInitial()'s
+    // source-OR. We fetch the LAST `limit` rows (sequence DESC) then re-sort
+    // ASC to match the Redis "most-recent N" semantics + chronological order.
+    const dbRowsDesc = await this.conversationRepository
+      .createQueryBuilder('p')
+      .where('p.historyId = :id', { id: conversationId })
+      .andWhere(`coalesce(trim(p.text), '') <> ''`)
+      .orderBy('p.sequence', 'DESC')
+      .limit(query.limit ?? 200)
+      .getMany();
+
+    return dbRowsDesc
+      .slice()
+      .sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0))
+      .map((r) => ({
+        historyId: conversationId,
+        userType: r.userType,
+        text: r.text,
+        sequence: r.sequence,
+        createdAt: r.createdAt ?? null,
+      }));
   }
 
   private mapRedisRoleToFreetalkUserType(role: string): FreetalkUserType {
