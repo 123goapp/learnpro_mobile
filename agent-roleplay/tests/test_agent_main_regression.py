@@ -77,7 +77,10 @@ def test_close_on_disconnect_false(agent_main_source):
 def test_stt_uses_gpt4o_transcribe_with_detect_language(agent_main_source):
     assert "gpt-4o-transcribe" in agent_main_source
     assert "detect_language=True" in agent_main_source
-    assert "stt_prompt" in agent_main_source  # bilingual STT prompt
+    # NOTE (2026-06-01, Option B): the bilingual STT `prompt=` was REMOVED
+    # because Whisper echoed it back as a phantom user turn. detect_language
+    # keeps language sane; the prompt must NOT come back.
+    assert "stt_prompt" not in agent_main_source
 
 
 def test_stt_pins_use_realtime_true(agent_main_source):

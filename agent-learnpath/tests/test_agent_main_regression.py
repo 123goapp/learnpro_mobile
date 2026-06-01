@@ -128,12 +128,18 @@ def test_keyboard_handler_does_not_republish_to_transcription(agent_main_source)
 
 
 def test_stt_language_pinned_for_consistency(agent_main_source):
-    """STT must use gpt-4o-transcribe (full, not mini) + detect_language
-    + bilingual prompt — combo that prevents 'Hello' → 'Čia, točiau'."""
+    """STT must use gpt-4o-transcribe (full, not mini) + detect_language —
+    the combo that keeps short utterances from transliterating to a wrong
+    script ('Hello' → 'Čia, točiau').
+
+    NOTE (2026-06-01, Option B): the bilingual `prompt=` bias was REMOVED
+    because Whisper echoed it back as a phantom user turn. detect_language +
+    the full gpt-4o-transcribe model are what now keep language sane; the
+    prompt must NOT come back (it re-introduces the phantom-bubble bug)."""
     assert "gpt-4o-transcribe" in agent_main_source
     assert "detect_language=True" in agent_main_source
-    # And we pass the lesson-specific bilingual prompt to bias Whisper.
-    assert "bilingual English lesson" in agent_main_source
+    # The bilingual prompt bias was intentionally removed (Option B).
+    assert "bilingual English lesson" not in agent_main_source
 
 
 def test_stt_pins_use_realtime_true(agent_main_source):
