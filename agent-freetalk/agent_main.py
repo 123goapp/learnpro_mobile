@@ -120,6 +120,7 @@ def _parse_metadata(raw: str | None) -> dict[str, Any]:
 from stt_hallucination import (  # noqa: E402
     _STT_HALLUCINATION_PATTERNS,
     is_likely_stt_hallucination,
+    is_prompt_echo,
 )
 
 
@@ -135,18 +136,21 @@ class _FilteredAgent(Agent):
     `stt_node` removes the echoed SpeechEvent *before* it reaches either
     path, so no bubble, no LLM reply, no persisted turn.
 
-    NOTE (2026-06-01): the STT `prompt=` arg was removed entirely (no
-    corpus-bias text is sent to Whisper), so there is no prompt string to
-    echo and `is_prompt_echo` is no longer wired here — the old Freetalk
-    sample ("Xin chào, bạn khỏe không? Hello, how are you today?") is a
-    NATURAL greeting, so matching against it would false-drop a real learner
-    who actually says it. Only the static instructional-phrase filter remains.
+    NOTE (2026-06-01, Option 2): a Whisper `prompt=` is sent again — but it
+    is now a NON-CONVERSATIONAL English VOCABULARY LIST (see entrypoint),
+    NOT the old greeting. It anchors language detection toward English so
+    short utterances stop transliterating into random scripts. Because a
+    learner never utters a comma-separated word list verbatim, `is_prompt_echo`
+    (min_words=6) safely drops Whisper's echo of that prompt without
+    false-dropping real speech. Both that and the static instructional-phrase
+    filter run here.
     """
 
     async def stt_node(self, audio, model_settings):  # type: ignore[override]
         gen = Agent.default.stt_node(self, audio, model_settings)
         if gen is None:
             return
+        _prompt = getattr(self, "_stt_prompt", None)
         _drop_types = (
             stt.SpeechEventType.FINAL_TRANSCRIPT,
             stt.SpeechEventType.INTERIM_TRANSCRIPT,
@@ -157,9 +161,12 @@ class _FilteredAgent(Agent):
                 if getattr(ev, "type", None) in _drop_types:
                     alts = getattr(ev, "alternatives", None) or []
                     txt = (alts[0].text if alts else "") or ""
-                    # Static instructional-phrase echoes only (the dynamic
-                    # prompt was removed, so there's nothing else to echo).
-                    if txt and is_likely_stt_hallucination(txt):
+                    # Drop static instructional-phrase echoes AND verbatim
+                    # echoes of the English-anchor vocab prompt (>=6 words).
+                    if txt and (
+                        is_likely_stt_hallucination(txt)
+                        or is_prompt_echo(txt, _prompt)
+                    ):
                         log.info("[STT] dropping prompt-echo at stt_node: %r", txt)
                         continue
             except Exception as e:  # noqa: BLE001
@@ -430,14 +437,33 @@ async def entrypoint(ctx: JobContext) -> None:
         context=context,
     )
 
-    # ── STT prompt — bilingual bias ──────────────────────────────────
-    # NOTE (2026-06-01): no STT `prompt=` is sent to Whisper. Even a short
-    # bilingual sample ("Xin chào, bạn khỏe không? Hello, how are you today?")
-    # got echoed back verbatim as a phantom learner turn on silent / far /
-    # noisy audio — and because it is a natural greeting it was impossible to
-    # filter without risking dropping a real learner. Removing the prompt at
-    # the source kills the echo entirely; far-field rejection is now handled
-    # by near_field noise reduction + server VAD + DTLN instead.
+    # ── STT prompt — English language anchor ─────────────────────────
+    # NOTE (2026-06-01, Option 2): a Whisper `prompt=` is sent again, but it
+    # is now a NON-CONVERSATIONAL English VOCABULARY LIST, not a greeting.
+    #
+    # Why it came back: with NO prompt at all, gpt-4o-transcribe lost its
+    # language anchor and transliterated SHORT utterances into random
+    # scripts/languages ("I love music" → "Alaibub muzik"; Welsh/Japanese
+    # gibberish) for BOTH English and the learner's native speech. LINAOI
+    # serves GLOBAL learners so we cannot pin a single native language — but
+    # English is the universal TARGET language everyone is practising, so we
+    # anchor detection toward English. `detect_language=True` still lets a
+    # clear, long native-language sentence be detected correctly.
+    #
+    # Why a vocab list and not the old greeting: the old phantom-bubble bug
+    # came from the prompt being a natural phrase ("Hello, how are you
+    # today?") a real learner actually says — so is_prompt_echo could not
+    # tell a real turn from Whisper's echo. A comma-separated vocabulary
+    # list is something NO learner utters verbatim, so is_prompt_echo
+    # (min_words=6, wired in _FilteredAgent.stt_node + the observer below)
+    # drops the echo without false-dropping real speech.
+    stt_prompt = (
+        "English conversation practice vocabulary: hello, thanks, please, "
+        "yes, no, okay, today, tomorrow, morning, evening, music, travel, "
+        "weather, family, friend, food, coffee, water, work, school, "
+        "weekend, movie, book, study, practice, question, answer, happy, "
+        "tired, busy, money, time, city, country, language, English."
+    )
 
     # ── Build Agent ───────────────────────────────────────────────────
     # Same plugin stack as agent-roleplay (avoid drift):
@@ -450,6 +476,9 @@ async def entrypoint(ctx: JobContext) -> None:
         stt=openai.STT(
             model="gpt-4o-transcribe",
             detect_language=True,
+            # English language anchor (see the stt_prompt note above) — a
+            # vocab list, NOT a greeting, so is_prompt_echo can drop its echo.
+            prompt=stt_prompt,
             # CRITICAL — see the matching note in agent-roleplay/agent_main.py.
             # livekit-plugins-openai 1.5.x defaults `use_realtime=False`
             # which silently drops audio for gpt-4o-transcribe under our
@@ -479,6 +508,10 @@ async def entrypoint(ctx: JobContext) -> None:
             min_silence_duration=0.8,
         ),
     )
+    # Expose the English-anchor prompt to _FilteredAgent.stt_node so it can
+    # drop Whisper's verbatim echo of it (is_prompt_echo) before it reaches
+    # the room / LLM.
+    agent._stt_prompt = stt_prompt  # type: ignore[attr-defined]
 
     # ── Session knobs ─────────────────────────────────────────────────
     tts_transforms: list[Any] = ["filter_markdown", "filter_emoji"]
@@ -562,9 +595,10 @@ async def entrypoint(ctx: JobContext) -> None:
             return
         lang = (getattr(ev, "language", "") or "").lower()
 
-        # Defense-in-depth observer (stt_node already drops upstream). With
-        # no STT prompt sent, only static instructional-phrase echoes remain.
-        if is_likely_stt_hallucination(text):
+        # Defense-in-depth observer (stt_node already drops upstream): static
+        # instructional-phrase echoes + verbatim echoes of the English-anchor
+        # vocab prompt (is_prompt_echo, >=6 words — real speech never matches).
+        if is_likely_stt_hallucination(text) or is_prompt_echo(text, stt_prompt):
             log.warning(
                 "[STT] dropping likely prompt-echo hallucination: %r",
                 text[:80],

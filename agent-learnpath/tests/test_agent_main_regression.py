@@ -132,14 +132,21 @@ def test_stt_language_pinned_for_consistency(agent_main_source):
     the combo that keeps short utterances from transliterating to a wrong
     script ('Hello' → 'Čia, točiau').
 
-    NOTE (2026-06-01, Option B): the bilingual `prompt=` bias was REMOVED
-    because Whisper echoed it back as a phantom user turn. detect_language +
-    the full gpt-4o-transcribe model are what now keep language sane; the
-    prompt must NOT come back (it re-introduces the phantom-bubble bug)."""
+    NOTE (2026-06-01, Option 2): Option B (no prompt) made detect_language
+    flail on SHORT audio → wrong-script transliteration for both English and
+    native speech. We now anchor language toward English with a vocab-list
+    `prompt=` (global learners' universal target language) + is_prompt_echo
+    to drop its echo. The OLD bilingual GREETING/instruction prompt must stay
+    out (it echoed as a phantom turn AND matched real speech)."""
     assert "gpt-4o-transcribe" in agent_main_source
     assert "detect_language=True" in agent_main_source
-    # The bilingual prompt bias was intentionally removed (Option B).
+    # English-anchor vocab prompt IS sent + its echo is filtered.
+    assert "prompt=stt_prompt" in agent_main_source
+    assert "English conversation practice vocabulary" in agent_main_source
+    assert "is_prompt_echo" in agent_main_source
+    # The OLD echo-prone instructional/greeting prompt must NOT come back.
     assert "bilingual English lesson" not in agent_main_source
+    assert "Keep the original language; do NOT translate" not in agent_main_source
 
 
 def test_stt_pins_use_realtime_true(agent_main_source):
