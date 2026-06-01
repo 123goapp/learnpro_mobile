@@ -82,3 +82,28 @@ def test_agent_main_calls_filter_in_transcript_handler():
     drop_idx = handler.index("is_likely_stt_hallucination(text)")
     persist_idx = handler.index("record_user_turn(text)")
     assert drop_idx < persist_idx, "filter must run before record_user_turn"
+
+
+# ── stt_node chokepoint lock (the REAL fix: stops bubble + LLM reply) ─
+#
+# The observer handler above only blocks persistence. The phantom bubble
+# + the LLM auto-reply both come from the AgentSession pipeline, upstream
+# of that handler. The actual fix filters inside `stt_node`, the single
+# point every transcript passes through before reaching the frontend or
+# the LLM. These locks make sure that override stays wired.
+
+
+def test_agent_subclasses_agent_with_stt_node_override():
+    assert "class _FilteredAgent(Agent):" in AGENT_MAIN
+    cls = AGENT_MAIN[AGENT_MAIN.index("class _FilteredAgent(Agent):") :]
+    assert "async def stt_node(self" in cls
+    # The override must consult the filter on transcript events.
+    node = cls[cls.index("async def stt_node(self") :]
+    assert "is_likely_stt_hallucination(" in node
+    assert "Agent.default.stt_node(self" in node, "must delegate to default node"
+
+
+def test_agent_instance_uses_filtered_subclass():
+    """The entrypoint must instantiate _FilteredAgent, not bare Agent."""
+    assert "agent = _FilteredAgent(" in AGENT_MAIN
+    assert "    agent = Agent(" not in AGENT_MAIN, "must not use bare Agent()"

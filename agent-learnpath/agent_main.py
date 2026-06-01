@@ -52,6 +52,7 @@ from livekit.agents import (
     WorkerOptions,
     cli,
     function_tool,
+    stt,
 )
 
 try:
@@ -96,6 +97,41 @@ from stt_hallucination import is_likely_stt_hallucination
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("agent.main")
+
+
+class _FilteredAgent(Agent):
+    """Agent that drops Whisper STT prompt-echo hallucinations at the
+    `stt_node` — the single pipeline chokepoint.
+
+    Why here and not the `user_input_transcribed` event handler:
+    the event handler is only an OBSERVER that fires *after* the
+    AgentSession pipeline has already (1) forwarded the transcript to the
+    room → iOS renders a phantom USER bubble, and (2) committed the turn →
+    the LLM generates a reply to its own STT prompt. Filtering inside
+    `stt_node` removes the echoed SpeechEvent *before* it reaches either
+    path, so no bubble, no LLM reply, no persisted turn.
+    """
+
+    async def stt_node(self, audio, model_settings):  # type: ignore[override]
+        gen = Agent.default.stt_node(self, audio, model_settings)
+        if gen is None:
+            return
+        _drop_types = (
+            stt.SpeechEventType.FINAL_TRANSCRIPT,
+            stt.SpeechEventType.INTERIM_TRANSCRIPT,
+            stt.SpeechEventType.PREFLIGHT_TRANSCRIPT,
+        )
+        async for ev in gen:
+            try:
+                if getattr(ev, "type", None) in _drop_types:
+                    alts = getattr(ev, "alternatives", None) or []
+                    txt = (alts[0].text if alts else "") or ""
+                    if txt and is_likely_stt_hallucination(txt):
+                        log.info("[STT] dropping prompt-echo at stt_node: %r", txt)
+                        continue
+            except Exception as e:  # noqa: BLE001
+                log.warning("[STT] stt_node filter error: %s", e)
+            yield ev
 
 
 # ─── Lesson-context → demo's lesson-dict shape ──────────────────────────────
@@ -558,7 +594,9 @@ async def entrypoint(ctx: JobContext) -> None:
     )
 
     # ── Build Agent (1.x API) ─────────────────────────────────────────
-    agent = Agent(
+    # _FilteredAgent overrides stt_node to drop Whisper prompt-echo
+    # hallucinations before they reach the frontend / LLM (phantom bubble).
+    agent = _FilteredAgent(
         instructions=instructions,
         stt=openai.STT(
             model="gpt-4o-transcribe",
