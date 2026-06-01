@@ -620,6 +620,21 @@ async def entrypoint(ctx: JobContext) -> None:
             # transcripts. Verified the OpenAI key has access via
             # `curl /v1/models | grep gpt-4o-transcribe`.
             use_realtime=True,
+            # Far-field / background-voice rejection (self-hosted stand-in for
+            # LiveKit Cloud BVC, which we can't use on a self-hosted server).
+            # near_field => OpenAI assumes the mic is close to the mouth and
+            # suppresses far-away speakers. The server VAD threshold is raised
+            # from the 0.5 default + a longer end-of-turn silence so quiet /
+            # distant speech isn't committed as a learner turn. ENV-overridable
+            # (STT_NOISE_REDUCTION / STT_VAD_THRESHOLD / STT_VAD_SILENCE_MS) so
+            # we can tune without a rebuild.
+            noise_reduction_type=cfg.stt_noise_reduction,
+            turn_detection={
+                "type": "server_vad",
+                "threshold": cfg.stt_vad_threshold,
+                "prefix_padding_ms": 300,
+                "silence_duration_ms": cfg.stt_vad_silence_ms,
+            },
         ),
         llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
         tts=openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice),

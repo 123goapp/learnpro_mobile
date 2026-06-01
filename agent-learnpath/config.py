@@ -36,6 +36,15 @@ class AgentConfig:
     lang_detect_fail_open: bool = False
     max_attempts_per_item: int = 3
 
+    # STT far-field / background-voice rejection (OpenAI Realtime server-side).
+    # near_field tells the model the mic is held close to the mouth so it
+    # suppresses far-away speakers (the self-hosted stand-in for Cloud BVC).
+    # vad_threshold raises the server VAD gate (0.5 default) so quiet/far
+    # speech isn't committed; vad_silence_ms is the end-of-turn pause.
+    stt_noise_reduction: str = "near_field"
+    stt_vad_threshold: float = 0.7
+    stt_vad_silence_ms: int = 600
+
 
 def load_config() -> AgentConfig:
     """Load config from env. Required vars throw if missing."""
@@ -64,4 +73,7 @@ def load_config() -> AgentConfig:
         en_prob_threshold=float(os.environ.get("EN_PROB_THRESHOLD", "0.65")),
         lang_detect_fail_open=os.environ.get("LANG_DETECT_FAIL_OPEN", "false").lower() == "true",
         max_attempts_per_item=int(os.environ.get("MAX_ATTEMPTS_PER_ITEM", "3")),
+        stt_noise_reduction=os.environ.get("STT_NOISE_REDUCTION", "near_field"),
+        stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.7")),
+        stt_vad_silence_ms=int(os.environ.get("STT_VAD_SILENCE_MS", "600")),
     )

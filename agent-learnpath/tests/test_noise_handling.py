@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 AGENT_MAIN = (ROOT / "agent_main.py").read_text(encoding="utf-8")
 REQUIREMENTS = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+CONFIG = (ROOT / "config.py").read_text(encoding="utf-8")
 
 
 # ── Layer A: DTLN noise suppression ──────────────────────────────────
@@ -52,3 +53,31 @@ def test_vad_activation_threshold_raised():
 def test_vad_min_speech_duration_raised():
     assert "min_speech_duration=0.4" in AGENT_MAIN
     assert "min_speech_duration=0.3" not in AGENT_MAIN, "old 0.3 must be gone"
+
+
+# ── Layer D: far-field / background-voice rejection at the STT itself ─
+# DTLN (layer A) only removes non-speech noise; a person talking far away
+# is still speech, so it slips through. The real lever is the OpenAI
+# Realtime server-side VAD + near_field noise reduction. These lock that
+# wiring so a refactor can't silently drop it.
+
+
+def test_stt_uses_near_field_noise_reduction():
+    assert "noise_reduction_type=cfg.stt_noise_reduction" in AGENT_MAIN
+    # default must be the aggressive far-speaker-suppressing mode
+    assert 'stt_noise_reduction: str = "near_field"' in CONFIG
+
+
+def test_stt_server_vad_threshold_raised():
+    assert 'turn_detection={' in AGENT_MAIN
+    assert '"type": "server_vad"' in AGENT_MAIN
+    assert '"threshold": cfg.stt_vad_threshold' in AGENT_MAIN
+    # default gate must be above the plugin's lax 0.5
+    assert "stt_vad_threshold: float = 0.7" in CONFIG
+
+
+def test_stt_vad_knobs_env_overridable():
+    """Must be tunable via .env (no rebuild) for on-device tuning."""
+    assert 'os.environ.get("STT_NOISE_REDUCTION"' in CONFIG
+    assert 'os.environ.get("STT_VAD_THRESHOLD"' in CONFIG
+    assert 'os.environ.get("STT_VAD_SILENCE_MS"' in CONFIG
