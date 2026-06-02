@@ -128,5 +128,51 @@ services:
       LIVEKIT_URL: ws://69.164.245.138:7880
       BACKEND_BASE_URL: http://backend:3000
 
+  # LiveTranslate agent (registered with agent_name=translate-agent).
+  # Must register on the SAME LiveKit server the backend dispatches the
+  # translate room to. The backend's `generateTokenTranslate` uses the
+  # LIVEKIT_TRANSLATE_* creds, so the worker is pointed at the same key/secret
+  # here — otherwise the dispatch never reaches it and the mic echoes silence.
+  # URL is Server A self-hosted (same host as the other agents). No DB env —
+  # turns persist via the backend internal HTTP API.
+  agent-livetranslate:
+    build:
+      context: ../../agent-livetranslate
+      dockerfile: Dockerfile
+    container_name: linaoi-agent-livetranslate
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_started
+    env_file:
+      - ../../.env
+    environment:
+      LIVEKIT_URL: ws://69.164.245.138:7880
+      LIVEKIT_API_KEY: ${LIVEKIT_TRANSLATE_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_TRANSLATE_API_SECRET}
+      BACKEND_BASE_URL: http://backend:3000
+
+  # Text-translate microservice — drop-in replacement for the legacy
+  # translate-service.proxglobal.co the iOS app calls to render English UI /
+  # subtitles in the learner's native language. Same HTTP contract
+  # (POST /now/v1/translate/free), but translation via OpenAI gpt-4o-mini and
+  # the route is protected by the app's EXISTING RS256 JWT — verified with the
+  # PUBLIC key only (JWT_PUBLIC_KEY from .env), so no secret is held here and we
+  # can rate-limit / log per userId (the token's `sub`). Stateless, no DB.
+  translate-service:
+    build:
+      context: ../../translate-service
+      dockerfile: Dockerfile
+    container_name: linaoi-translate-service
+    restart: unless-stopped
+    env_file:
+      - ../../.env
+    environment:
+      # OPENAI_API_KEY + JWT_PUBLIC_KEY come from .env (already present for the
+      # backend/agents). PORT defaults to 5055 inside the image.
+      PORT: "5055"
+    ports:
+      - "5055:5055"
+
 volumes:
   pgdata:
