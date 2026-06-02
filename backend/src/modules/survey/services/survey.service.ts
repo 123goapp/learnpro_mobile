@@ -256,6 +256,9 @@ export class SurveyService {
   private pickProfileFields(payload: UpdateSurveyProfileDto) {
     return {
       ...(payload.nativeLanguage !== undefined ? { nativeLanguage: payload.nativeLanguage } : {}),
+      ...(payload.nativeLanguageCode !== undefined
+        ? { nativeLanguageCode: payload.nativeLanguageCode }
+        : {}),
       ...(payload.age !== undefined ? { age: payload.age } : {}),
       ...(payload.gender !== undefined ? { gender: payload.gender } : {}),
       ...(payload.name !== undefined ? { name: payload.name } : {}),

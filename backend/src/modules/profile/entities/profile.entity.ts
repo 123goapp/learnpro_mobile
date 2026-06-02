@@ -12,6 +12,12 @@ export class Profile extends AppBaseEntity {
   @Column({ name: 'native_language', type: 'varchar', length: 50 })
   nativeLanguage: string;
 
+  // ISO code (e.g. "vi", "es", "zh-Hans") the FE uses as translate targetLang.
+  // Additive: nullable so existing rows are unaffected; absence falls back to
+  // the FE default ("en"). Persisted so a profile reload does not wipe it.
+  @Column({ name: 'native_language_code', type: 'varchar', length: 20, nullable: true })
+  nativeLanguageCode?: string | null;
+
   @Column({ name: 'country_code', type: 'varchar', length: 10, nullable: true })
   countryCode: string;
 

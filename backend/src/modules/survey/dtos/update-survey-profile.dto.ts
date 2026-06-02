@@ -46,6 +46,12 @@ export class UpdateSurveyProfileDto {
   @MaxLength(50)
   nativeLanguage?: string;
 
+  @ApiPropertyOptional({ example: 'en' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  nativeLanguageCode?: string;
+
   @ApiPropertyOptional({ example: 'EN' })
   @IsOptional()
   @IsString()

@@ -130,7 +130,8 @@
     "moduleNameMapper": {
       "^@modules/(.*)$": "<rootDir>/modules/$1",
       "^@share/(.*)$": "<rootDir>/share/$1",
-      "^@configs/(.*)$": "<rootDir>/configs/$1"
+      "^@configs/(.*)$": "<rootDir>/configs/$1",
+      "^src/(.*)$": "<rootDir>/$1"
     }
   },
   "lint-staged": {
