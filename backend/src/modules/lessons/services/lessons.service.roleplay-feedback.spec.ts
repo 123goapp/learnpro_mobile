@@ -8,9 +8,15 @@
  * path remains ONLY as a fallback for legacy sessions whose feedback column is
  * empty.
  *
+ * Change (2026-06-03): the Result-screen GRAMMAR score now comes from the
+ * persisted summaryFeedback.grammar_score (the agent never writes a gpt_eval
+ * block, so the old evaluation_histories path always yielded 0). Fluency /
+ * pronunciation / prosody / communication still come from evaluation_histories.
+ *
  * What must NOT regress:
- *   - The score path is untouched (averageSkillScores still from
- *     evaluation_histories — the Bug-2026-05-31 grammar=0 fix stays intact).
+ *   - Grammar prefers summaryFeedback.grammar_score, falling back to the
+ *     gpt_eval average for legacy sessions (getFeedbackScore returns null, not 0).
+ *   - Fluency/pronunciation/prosody/communication still from evaluation_histories.
  *   - When persisted feedback exists, NO LLM call is made (return early).
  *   - When it is missing, the OpenAI fallback still runs so old data still
  *     gets a comment.
@@ -71,12 +77,28 @@ describe('LessonsService — getRoleplayResult feedback source (regression)', ()
     expect(region).toMatch(/buildRoleplaySummaryPrompt\(/);
   });
 
-  it('does NOT change the score source (skill scores still from evaluation_histories)', () => {
+  it('sources grammar from persisted summaryFeedback, falling back to gpt_eval (Bug 2026-06-03)', () => {
     const region = sliceFn('async getRoleplayResult(');
-    // The Bug-2026-05-31 fix: grammar from getGptNumber, others from evalRepo.
+    // Bug 2026-06-03: the LiveKit RolePlay agent writes its holistic scores into
+    // history_roleplay_livekit.summaryFeedback but NO gpt_eval block on the
+    // evaluation_histories rows, so getGptNumber('grammar_score') was always 0 →
+    // Result screen showed grammar=0. Grammar must now PREFER feedback's
+    // grammar_score and fall back to the gpt_eval average only for legacy rows.
+    expect(region).toContain("getFeedbackScore(feedback, 'grammar_score')");
+    // The preference uses ?? so a null (missing) feedback score falls through.
+    expect(region).toMatch(/feedbackGrammar\s*\?\?[\s\S]*getGptNumber\(h, 'grammar_score'\)/);
+    // Fluency/pronunciation/prosody still come from evaluation_histories.
     expect(region).toContain('this.evalRepo.find');
     expect(region).toMatch(/skill:\s*'grammar'/);
-    expect(region).toMatch(/getGptNumber\(h, 'grammar_score'\)/);
+  });
+
+  it('getFeedbackScore returns a clamped number or null (never 0-by-default)', () => {
+    const region = sliceFn('private getFeedbackScore(');
+    // Missing/invalid → null (so caller can fall back), NOT 0.
+    expect(region).toMatch(/if \(!feedback\) return null/);
+    expect(region).toMatch(/typeof raw !== 'number'[\s\S]*return null/);
+    // Valid → clamped into 0-100.
+    expect(region).toContain('Math.max(0, Math.min(100, Math.round(raw)))');
   });
 
   it('composeRoleplayComment joins highlights + suggestions and returns "" when empty', () => {

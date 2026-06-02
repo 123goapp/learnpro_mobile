@@ -220,6 +220,24 @@ export class LessonsService {
     return gpt?.[key] ?? 0;
   }
 
+  /**
+   * Read a holistic 0-100 score from the LiveKit RolePlay agent's persisted
+   * summaryFeedback blob (history_roleplay_livekit.summaryFeedback). The agent
+   * stores comm_score/grammar_score/vocab_score there but does NOT write a
+   * gpt_eval block on the per-utterance evaluation_histories rows, so the
+   * Result-screen grammar score must come from here. Returns null (not 0) when
+   * the key is missing/invalid so the caller can fall back to the legacy path.
+   */
+  private getFeedbackScore(
+    feedback: Record<string, unknown> | null,
+    key: 'grammar_score' | 'vocab_score' | 'comm_score',
+  ): number | null {
+    if (!feedback) return null;
+    const raw = feedback[key];
+    if (typeof raw !== 'number' || Number.isNaN(raw)) return null;
+    return Math.max(0, Math.min(100, Math.round(raw)));
+  }
+
   private extractWordScores(raw?: PronunciationAssessmentResult | null) {
     const words = raw?.NBest?.[0]?.Words ?? [];
     return words
@@ -703,15 +721,28 @@ Yêu cầu:
       });
 
       const previousHistories = histories.slice(1);
+
+      // The LiveKit RolePlay agent persists its holistic per-session scores into
+      // history_roleplay_livekit.summaryFeedback (comm/grammar/vocab 0-100). The
+      // per-utterance evaluation_histories rows it writes carry Azure
+      // pronunciation metrics but NO gpt_eval block, so the old
+      // getGptNumber('grammar_score') path always yields 0. Fetch the persisted
+      // summary up-front and prefer its grammar_score, falling back to the
+      // gpt_eval average only for legacy sessions.
+      const latestHistory = await this.roleplayHistoryRepo.findOne({
+        where: { userId, roleplayId: bundle.id },
+        order: { updatedAt: 'DESC' },
+      });
+      const feedback = (latestHistory?.summaryFeedback ?? null) as Record<string, unknown> | null;
+
       const averageScore = this.avgBy(histories, (h) => h.finalScore);
       const averageFluency = this.avgBy(histories, (h) => h.fluencyScore);
       const averageAccuracy = this.avgBy(histories, (h) => h.pronunciationScore);
       const averageProsody = this.avgBy(histories, (h) => h.prosodyScore);
-      const averageGrammar = this.avgBy(
-        histories,
-        (h) => this.getGptNumber(h, 'grammar_score'),
-        true,
-      );
+      const feedbackGrammar = this.getFeedbackScore(feedback, 'grammar_score');
+      const averageGrammar =
+        feedbackGrammar ??
+        this.avgBy(histories, (h) => this.getGptNumber(h, 'grammar_score'), true);
       const averageCom = this.avgBy(histories, (h) => h.completenessScore);
 
       const previousAverageScore = this.avgBy(previousHistories, (h) => h.finalScore);
@@ -738,15 +769,10 @@ Yêu cầu:
       };
 
       // Prefer the feedback the RolePlay agent already generated during the
-      // live session (persisted in history_roleplay_livekit.summaryFeedback).
-      // It has full-conversation context and costs NO extra LLM call. The old
-      // OpenAI-generated comment is only a fallback for legacy sessions that
-      // were completed before feedback persistence existed.
-      const latestHistory = await this.roleplayHistoryRepo.findOne({
-        where: { userId, roleplayId: bundle.id },
-        order: { updatedAt: 'DESC' },
-      });
-      const feedback = (latestHistory?.summaryFeedback ?? null) as Record<string, unknown> | null;
+      // live session (persisted in history_roleplay_livekit.summaryFeedback,
+      // fetched above). It has full-conversation context and costs NO extra LLM
+      // call. The old OpenAI-generated comment is only a fallback for legacy
+      // sessions completed before feedback persistence existed.
       const persistedComment = this.composeRoleplayComment(feedback);
       if (persistedComment) {
         return { ...result, comment: persistedComment, feedback };
