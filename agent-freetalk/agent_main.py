@@ -224,6 +224,13 @@ class SessionState:
         self.summary_initial_fired = bool(
             (context.get("conversation") or {}).get("isFirstSession") is False
         )
+        # Whether this conversation had NO prior persisted history when the
+        # session started (backend: isFirstSession == recentMessages.length 0).
+        # Used to gate the short-session DISCARD so we NEVER delete a topic
+        # the user has resumed — only ever a brand-new one that never took off.
+        self.is_first_session = bool(
+            (context.get("conversation") or {}).get("isFirstSession")
+        )
         # Gate lowered 3 → 2 to win the race against iOS list refresh.
         # iOS auto-fetches /freetalk/conversations the moment the user
         # exits the chat screen (~100ms after disconnect). Backend's
@@ -654,11 +661,22 @@ async def entrypoint(ctx: JobContext) -> None:
         # show either the placeholder forever or hide the row via the
         # null-name compactMap filter. Discard the row outright so
         # "Gần đây" stays clean.
+        #
+        # CRITICAL (2026-06-01 bug fix): `total_user_turns_this_session`
+        # counts ONLY the current session's turns — NOT prior history.
+        # Re-entering an EXISTING topic (with many past turns), saying
+        # just 1 turn, then exiting must NOT delete the whole topic. Only
+        # discard a BRAND-NEW conversation (isFirstSession — i.e. it had
+        # zero persisted history when this session began). A resumed topic
+        # is always kept regardless of how few turns this session added.
         DISCARD_THRESHOLD = 2
-        if sess_state.total_user_turns_this_session < DISCARD_THRESHOLD:
+        if (
+            sess_state.is_first_session
+            and sess_state.total_user_turns_this_session < DISCARD_THRESHOLD
+        ):
             log.info(
-                "[lifecycle] discarding short session (%d user turns < %d) — "
-                "deleting conversation %s",
+                "[lifecycle] discarding short FIRST session (%d user turns < %d) — "
+                "deleting brand-new conversation %s",
                 sess_state.total_user_turns_this_session,
                 DISCARD_THRESHOLD,
                 sess_state.conversation_id,
