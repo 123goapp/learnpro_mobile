@@ -737,6 +737,21 @@ Yêu cầu:
         })),
       };
 
+      // Prefer the feedback the RolePlay agent already generated during the
+      // live session (persisted in history_roleplay_livekit.summaryFeedback).
+      // It has full-conversation context and costs NO extra LLM call. The old
+      // OpenAI-generated comment is only a fallback for legacy sessions that
+      // were completed before feedback persistence existed.
+      const latestHistory = await this.roleplayHistoryRepo.findOne({
+        where: { userId, roleplayId: bundle.id },
+        order: { updatedAt: 'DESC' },
+      });
+      const feedback = (latestHistory?.summaryFeedback ?? null) as Record<string, unknown> | null;
+      const persistedComment = this.composeRoleplayComment(feedback);
+      if (persistedComment) {
+        return { ...result, comment: persistedComment, feedback };
+      }
+
       const prompt = this.buildRoleplaySummaryPrompt({
         averageScore: result.averageScore,
         averageSkillScores: result.averageSkillScores,
@@ -748,15 +763,31 @@ Yêu cầu:
           temperature: 0.2,
           max_completion_tokens: 200,
         });
-        return { ...result, comment };
+        return { ...result, comment, feedback };
       } catch (err) {
         this.logger.error(
           `[RoleplayResult] OpenAI summary failed: ${err instanceof Error ? err.message : String(err)}`,
           err instanceof Error ? (err.stack ?? err.message) : String(err),
         );
-        return { ...result, comment: '' };
+        return { ...result, comment: '', feedback };
       }
     });
+  }
+
+  /**
+   * Build the Result-screen feedback paragraph from the agent's persisted
+   * summary (highlights + suggestions, already in the learner's native
+   * language). Returns '' when there is nothing usable so the caller can fall
+   * back to the OpenAI-generated comment.
+   */
+  private composeRoleplayComment(feedback: Record<string, unknown> | null): string {
+    if (!feedback) return '';
+    const toLines = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? value.map((v) => String(v ?? '').trim()).filter((v) => v.length > 0)
+        : [];
+    const parts = [...toLines(feedback.highlights), ...toLines(feedback.suggestions)];
+    return parts.join(' ').trim();
   }
 
   async getOverallResult(lessonBundleId: number, userId: string) {

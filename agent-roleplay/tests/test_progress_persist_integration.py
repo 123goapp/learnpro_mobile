@@ -54,6 +54,7 @@ CREATE TEMP TABLE temp_history_roleplay (
   "completionStatus"     BOOLEAN,
   "completionPercentage" INT DEFAULT 0,
   "agentState"  JSONB,
+  "summaryFeedback" JSONB,
   "createdAt"   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   "updatedAt"   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 ) ON COMMIT PRESERVE ROWS;
@@ -201,6 +202,20 @@ def _update_history_temp(conn, *, history_id, tasks, completion_status,
         )
 
 
+def _update_roleplay_feedback_temp(conn, *, history_id, feedback):
+    """Mirror progress_persist.update_roleplay_feedback against the temp table."""
+    from psycopg.types.json import Jsonb
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE temp_history_roleplay SET
+              "summaryFeedback" = %s, "updatedAt" = NOW()
+            WHERE id = %s
+            """,
+            (Jsonb(feedback), history_id),
+        )
+
+
 def _insert_progress_temp(conn, *, history_id, task, user_type, text, sequence):
     with conn.cursor() as cur:
         cur.execute(
@@ -296,6 +311,63 @@ def test_agent_state_round_trip_preserves_completed_tasks(pg_conn, user_id, role
     assert fetched["agentState"] == snapshot
     assert fetched["tasks"] == [1]
     assert fetched["completionPercentage"] == 50
+
+
+def test_summary_feedback_round_trip_preserves_highlights_and_suggestions(
+    pg_conn, user_id, roleplay_id,
+):
+    """end_roleplay persists its summary into summaryFeedback. The JSONB must
+    round-trip lossless so getRoleplayResult can serve the Result-screen
+    feedback WITHOUT a second LLM call. Locks the column name + shape that the
+    backend's composeRoleplayComment reads (highlights/suggestions/errors)."""
+    row = _get_or_create_history_temp(pg_conn, user_id=user_id, roleplay_id=roleplay_id)
+    feedback: dict[str, Any] = {
+        "comm_score": 92,
+        "grammar_score": 79,
+        "vocab_score": 84,
+        "highlights": ["Bạn phát âm rất tự nhiên.", "Dùng từ vựng đa dạng."],
+        "errors": [
+            {"original": "I go yesterday", "correction": "I went yesterday",
+             "explanation": "Quá khứ của 'go' là 'went'."},
+        ],
+        "suggestions": ["Luyện thêm thì quá khứ."],
+        "completed_tasks": 2,
+        "total_tasks": 3,
+    }
+    _update_roleplay_feedback_temp(pg_conn, history_id=row["id"], feedback=feedback)
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            'SELECT "summaryFeedback" FROM temp_history_roleplay WHERE id = %s',
+            (row["id"],),
+        )
+        fetched = cur.fetchone()
+    assert fetched["summaryFeedback"] == feedback
+    # The two fields the backend joins into `comment` survive intact.
+    assert fetched["summaryFeedback"]["highlights"] == feedback["highlights"]
+    assert fetched["summaryFeedback"]["suggestions"] == feedback["suggestions"]
+
+
+def test_summary_feedback_does_not_disturb_agent_state(pg_conn, user_id, roleplay_id):
+    """Persisting feedback must NOT clobber agentState (resume) or progress —
+    they are independent columns written at different lifecycle points."""
+    row = _get_or_create_history_temp(pg_conn, user_id=user_id, roleplay_id=roleplay_id)
+    _update_history_temp(
+        pg_conn, history_id=row["id"], tasks=[1, 2], completion_status=True,
+        completion_percentage=100, agent_state={"is_finished": True, "scenario_name": "X"},
+    )
+    _update_roleplay_feedback_temp(
+        pg_conn, history_id=row["id"], feedback={"highlights": ["ok"], "suggestions": []},
+    )
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            'SELECT "agentState", tasks, "summaryFeedback" '
+            "FROM temp_history_roleplay WHERE id = %s",
+            (row["id"],),
+        )
+        f = cur.fetchone()
+    assert f["agentState"] == {"is_finished": True, "scenario_name": "X"}
+    assert f["tasks"] == [1, 2]
+    assert f["summaryFeedback"]["highlights"] == ["ok"]
 
 
 def test_reset_detected_when_children_deleted_but_parent_keeps_state(

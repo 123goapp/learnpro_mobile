@@ -112,6 +112,30 @@ def get_or_create_history(
         return cur.fetchone()
 
 
+def update_roleplay_feedback(
+    cfg: DbConfig,
+    *,
+    history_id: int,
+    feedback: dict[str, Any],
+) -> None:
+    """Persist the end_roleplay summary (highlights/errors/suggestions/scores).
+
+    Stored in the additive `summaryFeedback` JSONB column so the backend's
+    getRoleplayResult can serve the Result-screen feedback WITHOUT a second LLM
+    call. Best-effort: a failure here must never block emitting lesson.completed.
+    """
+    with _cursor(cfg) as cur:
+        cur.execute(
+            """
+            UPDATE history_roleplay_livekit SET
+              "summaryFeedback" = %s,
+              "updatedAt" = NOW()
+            WHERE id = %s
+            """,
+            (Jsonb(feedback), history_id),
+        )
+
+
 def update_history(
     cfg: DbConfig,
     *,

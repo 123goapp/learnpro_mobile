@@ -54,6 +54,13 @@ export class HistoryRoleplayLivekit {
   @Column({ type: 'int', default: 0 })
   completionPercentage?: number;
 
+  // End-of-session feedback persisted by the RolePlay agent (end_roleplay):
+  // { comm_score, grammar_score, vocab_score, highlights[], errors[],
+  //   suggestions[], completed_tasks, total_tasks }. Nullable — legacy rows
+  // have none, and getRoleplayResult falls back to an OpenAI-generated comment.
+  @Column({ type: 'jsonb', nullable: true })
+  summaryFeedback?: Record<string, unknown> | null;
+
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 
