@@ -94,6 +94,7 @@ from progress_persist import (
     insert_evaluation_history,
     insert_progress,
     update_history,
+    update_roleplay_feedback,
 )
 from profiles import scenario_roleplay, lesson_roleplay, custom_roleplay
 
@@ -215,6 +216,70 @@ async def _force_end_from_text(sess: Any, room: Any, text: str) -> None:
         log.warning("[safety-net] emit_lesson_completed failed: %s", e)
 
 
+async def _emit_completion_summary(sess: Any) -> None:
+    """Task-completion ending (bug 2026-06-02).
+
+    When the learner finishes all tasks, the model almost always calls
+    `end_roleplay` WITHOUT first speaking a closing line — so `wait_for_playout`
+    drains nothing and `lesson.completed` emits instantly, popping the Result
+    screen in silence. `end_roleplay` defers that case to THIS background task,
+    which mirrors the proven `_time_watcher` pattern: FORCE a spoken summary via
+    `session.generate_reply(...)`, await its playout, THEN persist feedback and
+    emit `lesson.completed`. So the learner always HEARS the wrap-up before the
+    Result screen appears. Idempotent via `roleplay_end_triggered`."""
+    s = sess.state
+    live = getattr(sess, "session", None)
+    if live is not None:
+        try:
+            handle = live.generate_reply(
+                instructions=(
+                    "The learner has COMPLETED ALL TASKS in this scenario. Stay "
+                    "IN CHARACTER and speak a warm closing summary (2-3 "
+                    "sentences): congratulate them on completing the situation, "
+                    "note they handled it well, and give a friendly goodbye. "
+                    "Speak ONLY this closing aloud — do NOT call any tool and do "
+                    "NOT output JSON or anything else."
+                )
+            )
+            # Block until the spoken summary has fully played out, so the
+            # Result screen does not pop mid-speech.
+            await handle.wait_for_playout()
+            log.info("[wrapup] spoken completion summary finished playing")
+        except Exception as e:  # noqa: BLE001
+            log.warning("[wrapup] forced summary generate_reply failed: %s", e)
+    sess.closing_spoken = True
+
+    if sess.roleplay_end_triggered:
+        return
+    sess.roleplay_end_triggered = True
+
+    summary = sess.pending_summary or {
+        "comm_score": 70, "grammar_score": 70, "vocab_score": 70,
+        "highlights": [], "errors": [], "suggestions": [],
+    }
+    summary["completed_tasks"] = s.completed_task_count
+    summary["total_tasks"] = len(s.tasks)
+    try:
+        update_roleplay_feedback(
+            sess.db_cfg,
+            history_id=s.history_roleplay_id,
+            feedback=summary,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("[wrapup] persist feedback failed: %s", e)
+    # iOS gates its own navigation on the agent audio track finishing playout
+    # (isTutorSpeaking active-speaker signal — see LessonDetailViewModel
+    # .awaitTutorFinishThenCompleteRoleplay), so emit promptly here.
+    await asyncio.sleep(0.3)
+    try:
+        await emit_lesson_completed(
+            sess.room, json.dumps(summary, ensure_ascii=False)
+        )
+        log.info("[wrapup] emitted lesson.completed after spoken summary")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[wrapup] emit_lesson_completed failed: %s", e)
+
+
 # ─── Session state — bundles everything the function_tool callbacks need ────
 
 class SessionState:
@@ -283,6 +348,17 @@ class SessionState:
         self.first_user_emitted = False
         self.last_user_progress_id: int | None = None
         self.roleplay_end_triggered: bool = False
+        # Guard so the forced completion-summary generation fires at most once.
+        self.completion_wrapup_started: bool = False
+        # Set once a closing line has been spoken (time-watcher goodbye, or the
+        # forced task-completion wrap-up) — routes end_roleplay correctly.
+        self.closing_spoken: bool = False
+        # Scores captured from a deferred end_roleplay call, for the background
+        # wrap-up (_emit_completion_summary) to persist + emit.
+        self.pending_summary: dict[str, Any] | None = None
+        # Live AgentSession, wired in entrypoint after construction. The tools
+        # use it to force a spoken wrap-up when all tasks complete.
+        self.session: Any = None
 
     # ── DB writes ─────────────────────────────────────────────────────
 
@@ -362,12 +438,17 @@ async def check_tasks(
         "time_remaining_seconds": round(s.time_remaining_seconds),
     }
     if s.all_tasks_completed:
+        # All tasks done → the model should call end_roleplay (with scores) so
+        # we capture the evaluation. The SPOKEN closing summary is handled by
+        # end_roleplay itself (it forces a spoken wrap-up before emitting
+        # lesson.completed — see end_roleplay / _emit_completion_summary,
+        # bug 2026-06-02). So we only need the structured tool call here.
         payload["instruction"] = (
-            "All tasks completed! In your NEXT spoken response, stay in "
-            "character and give a warm, polite closing (1-2 sentences) that "
-            "thanks the learner and wishes to see them again. Speak the "
-            "goodbye FIRST, THEN call end_roleplay in the SAME response. "
-            "Never call end_roleplay without the goodbye line first."
+            "All tasks completed! Call the end_roleplay tool NOW with your "
+            "evaluation scores (comm/grammar/vocab 0-100, highlights, "
+            "errors_json, suggestions) via the structured function-call "
+            "interface — do NOT type JSON as text. A warm spoken closing "
+            "summary will be delivered automatically."
         )
     elif s.time_remaining_seconds < 60:
         payload["instruction"] = (
@@ -399,26 +480,11 @@ async def end_roleplay(
     sess: SessionState = ctx.userdata
     if sess.roleplay_end_triggered:
         return json.dumps({"status": "already_ended"})
-    sess.roleplay_end_triggered = True
 
     s = sess.state
-    s.is_finished = True
-    sess.persist()
 
-    # CRITICAL — same bug class as Tab 1: the LLM finishes generating the
-    # tool call BEFORE the TTS has finished playing the goodbye line. If we
-    # emit `lesson.completed` now, iOS pops the Result screen mid-speech.
-    # Wait for the SpeechHandle playout to drain.
-    try:
-        await asyncio.wait_for(ctx.wait_for_playout(), timeout=60.0)
-        log.info("[end_roleplay] TTS playout finished — emitting lesson.completed")
-    except asyncio.TimeoutError:
-        log.warning("[end_roleplay] TTS playout timeout — emitting anyway")
-    except Exception as e:  # noqa: BLE001
-        log.warning("[end_roleplay] wait_for_playout failed: %s", e)
-
-    # Compose the iOS-shape lesson.completed message string with the
-    # evaluation payload so the Result screen has scores.
+    # Compose the iOS-shape evaluation payload from the tool args so the Result
+    # screen (and persisted summaryFeedback) has scores.
     parsed_errors: list[Any] = []
     if errors_json:
         try:
@@ -435,6 +501,56 @@ async def end_roleplay(
         "completed_tasks": s.completed_task_count,
         "total_tasks": len(s.tasks),
     }
+
+    # TASK-COMPLETION PATH (bug 2026-06-02): when all tasks are done the model
+    # almost always calls end_roleplay WITHOUT first speaking a closing line, so
+    # `wait_for_playout` below would drain nothing and lesson.completed would
+    # emit instantly → Result screen pops in silence. Instead, hand the scores
+    # to a background wrap-up that SPEAKS a summary (forced generate_reply),
+    # waits for its playout, then persists + emits. `closing_spoken` is set by
+    # the time-watcher (goodbye already spoken) so THAT path falls through to
+    # the original wait-then-emit behavior below.
+    live = getattr(sess, "session", None)
+    if live is not None and s.all_tasks_completed and not sess.closing_spoken:
+        sess.pending_summary = summary
+        s.is_finished = True
+        sess.persist()
+        if not sess.completion_wrapup_started:
+            sess.completion_wrapup_started = True
+            asyncio.create_task(_emit_completion_summary(sess))
+            log.info(
+                "[end_roleplay] all tasks done — deferring to spoken wrap-up "
+                "before emitting lesson.completed"
+            )
+        return json.dumps({"status": "wrapup_pending", **summary})
+
+    # NORMAL PATH (time-based ending / a closing has already been spoken).
+    # Same bug class as Tab 1: the LLM finishes the tool call BEFORE the TTS has
+    # finished the goodbye line. Wait for the SpeechHandle playout to drain
+    # before emitting so iOS does not pop Result mid-speech.
+    sess.roleplay_end_triggered = True
+    s.is_finished = True
+    sess.persist()
+    try:
+        await asyncio.wait_for(ctx.wait_for_playout(), timeout=60.0)
+        log.info("[end_roleplay] TTS playout finished — emitting lesson.completed")
+    except asyncio.TimeoutError:
+        log.warning("[end_roleplay] TTS playout timeout — emitting anyway")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[end_roleplay] wait_for_playout failed: %s", e)
+
+    # Persist the feedback durably BEFORE emitting, so the Result screen can
+    # serve it from the backend (getRoleplayResult) without a second LLM call —
+    # and so it survives a missed event / a later revisit. Best-effort: never
+    # let a DB hiccup block lesson.completed.
+    try:
+        update_roleplay_feedback(
+            sess.db_cfg,
+            history_id=s.history_roleplay_id,  # type: ignore[arg-type]
+            feedback=summary,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("[end_roleplay] persist feedback failed: %s", e)
     await asyncio.sleep(0.3)
     await emit_lesson_completed(sess.room, json.dumps(summary, ensure_ascii=False))
     return json.dumps({"status": "roleplay_ended", **summary})
@@ -636,6 +752,10 @@ async def entrypoint(ctx: JobContext) -> None:
             log.warning("Turn detector init failed: %s", e)
 
     session = AgentSession(**session_kwargs)
+    # Expose the live session to the function_tools (module-level fns reach it
+    # via ctx.userdata). check_tasks uses it to FORCE a dedicated spoken
+    # completion-summary generation when all tasks are done — see check_tasks.
+    sess_state.session = session
 
     # ── Keyboard input via built-in `text_input_cb` ──────────────────
     # iOS LessonDetailViewModel for RolePlay also appends the typed
@@ -816,6 +936,10 @@ async def entrypoint(ctx: JobContext) -> None:
             remaining = sess_state.state.time_remaining_seconds
             if remaining <= 0:
                 log.info("[time] up — instructing agent to wrap up")
+                # The model is told to SPEAK the goodbye first here, so the
+                # subsequent end_roleplay should take the normal wait-then-emit
+                # path (not the forced task-completion wrap-up).
+                sess_state.closing_spoken = True
                 try:
                     session.generate_reply(
                         instructions=(

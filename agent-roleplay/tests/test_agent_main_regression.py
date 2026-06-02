@@ -63,6 +63,105 @@ def test_end_roleplay_has_dedupe_guard(agent_main_source):
     )
 
 
+# ── Persist end-of-session feedback (Result screen, no extra LLM) ──────────
+
+
+def test_end_roleplay_persists_feedback_before_emit(agent_main_source):
+    """end_roleplay must persist the summary (highlights/errors/suggestions)
+    to the DB BEFORE emitting lesson.completed, so the backend Result endpoint
+    can serve the feedback durably WITHOUT a second LLM call. Locks the
+    persist call + ordering (persist → emit)."""
+    tree = _load(agent_main_source)
+    src = _func_source(tree, "end_roleplay")
+    assert "update_roleplay_feedback" in src, (
+        "end_roleplay must call update_roleplay_feedback(...) to persist the "
+        "summary so getRoleplayResult can drop the redundant OpenAI call"
+    )
+    persist_idx = src.find("update_roleplay_feedback")
+    emit_idx = src.find("emit_lesson_completed")
+    assert 0 <= persist_idx < emit_idx, (
+        "must persist feedback BEFORE emitting lesson.completed"
+    )
+    # It persists the very same `summary` dict that the event carries.
+    assert "feedback=summary" in src.replace(" ", "")
+
+
+def test_update_roleplay_feedback_imported(agent_main_source):
+    assert "update_roleplay_feedback" in agent_main_source.split("def end_roleplay")[0], (
+        "update_roleplay_feedback must be imported from progress_persist"
+    )
+
+
+# ── Completion-summary timing (bug 2026-06-02) ─────────────────────────────
+
+
+def test_end_roleplay_defers_task_completion_to_spoken_wrapup(agent_main_source):
+    """When all tasks complete, the learner must HEAR a spoken completion
+    summary before the Result screen appears. The model almost always calls
+    end_roleplay WITHOUT speaking a closing → wait_for_playout drained nothing
+    → lesson.completed emitted instantly → Result popped silent (bug
+    2026-06-02). Lock that end_roleplay DEFERS the task-completion case to a
+    background wrap-up instead of emitting straight away: the defer branch is
+    gated on `all_tasks_completed` + `closing_spoken`, schedules
+    `_emit_completion_summary`, and RETURNS before the emit path."""
+    tree = _load(agent_main_source)
+    src = _func_source(tree, "end_roleplay")
+    assert "all_tasks_completed" in src
+    assert "closing_spoken" in src
+    assert "_emit_completion_summary" in src
+    assert "asyncio.create_task" in src
+    # The defer branch must return BEFORE the wait_for_playout / emit path so
+    # the premature (speechless) call does NOT emit lesson.completed itself.
+    defer_idx = src.find("_emit_completion_summary")
+    emit_idx = src.find("emit_lesson_completed")
+    assert 0 <= defer_idx < emit_idx, (
+        "the task-completion defer (create_task + return) must come BEFORE the "
+        "emit path, so end_roleplay hands off instead of emitting silent"
+    )
+    assert "wrapup_pending" in src
+
+
+def test_emit_completion_summary_speaks_then_emits(agent_main_source):
+    """The background wrap-up mirrors the proven `_time_watcher` pattern: FORCE
+    a spoken summary via generate_reply, AWAIT its playout, THEN emit. Lock the
+    ordering generate_reply → wait_for_playout → emit_lesson_completed, plus the
+    idempotency guard, so a future refactor can't drop the speak-before-emit."""
+    tree = _load(agent_main_source)
+    src = _func_source(tree, "_emit_completion_summary")
+    # Strip the docstring/comments so prose mentioning these tokens doesn't
+    # skew the ordering check (only the executable code should count).
+    src = re.sub(r'"""[\s\S]*?"""', "", src)
+    src = re.sub(r"(?m)#.*$", "", src)
+    gen_idx = src.find("generate_reply")
+    wait_idx = src.find("wait_for_playout")
+    emit_idx = src.find("emit_lesson_completed")
+    assert 0 <= gen_idx < wait_idx < emit_idx, (
+        "_emit_completion_summary must generate_reply (speak) → wait_for_playout "
+        "→ THEN emit_lesson_completed"
+    )
+    assert "roleplay_end_triggered" in src
+    assert "update_roleplay_feedback" in src
+
+
+def test_time_watcher_marks_closing_spoken(agent_main_source):
+    """The time-based ending forces a spoken goodbye via generate_reply, so it
+    must set `closing_spoken = True` → the subsequent end_roleplay takes the
+    normal wait-then-emit path, NOT the forced task-completion wrap-up (which
+    would speak a second, redundant summary)."""
+    tree = _load(agent_main_source)
+    src = _func_source(tree, "entrypoint")
+    assert "sess_state.closing_spoken = True" in src
+
+
+def test_session_is_exposed_to_tools(agent_main_source):
+    """end_roleplay / the wrap-up reach the live session via ctx.userdata.
+    Lock that entrypoint wires `sess_state.session = session` AND that
+    SessionState initializes the attribute — otherwise the forced wrap-up
+    silently no-ops (getattr -> None) and we regress to the silent emit."""
+    assert "sess_state.session = session" in agent_main_source
+    assert "self.session" in agent_main_source
+
+
 # ── Bug 3 — voice + text logic ─────────────────────────────────────────────
 
 
