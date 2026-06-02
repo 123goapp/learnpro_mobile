@@ -101,6 +101,7 @@ from prompt_builder import build_system_prompt
 from audio_capture import UserAudioCapture
 from pronunciation import assess_pronunciation, is_english_utterance
 from stt_hallucination import is_likely_stt_hallucination, is_prompt_echo
+from tool_call_sanitizer import sanitize_text_stream
 
 
 load_dotenv()
@@ -156,6 +157,30 @@ class _FilteredAgent(Agent):
             except Exception as e:  # noqa: BLE001
                 log.warning("[STT] stt_node filter error: %s", e)
             yield ev
+
+    # ── OUTBOUND text chokepoints ─────────────────────────────────────────
+    # The LLM (gpt-4o) sometimes verbalises a tool invocation into its
+    # assistant CONTENT instead of emitting a structured tool call, e.g. it
+    # writes `functions.end_lesson(ai_summary="...")` into the message body.
+    # AgentSession forks that content to BOTH the TTS node (spoken) and the
+    # transcription node (the iOS bubble, sync_transcription=True), so the
+    # learner sees/hears the raw call appended after the real summary
+    # (2026-06-02 bug: "AI phản hồi cả prompt trong tin nhắn"). We scrub the
+    # leaked syntax at BOTH forks — they are independent text streams — while
+    # keeping incremental delivery so TTS latency is unchanged. The real tool
+    # call still fires (or the SUMMARY auto-end fallback closes the lesson).
+
+    async def tts_node(self, text, model_settings):  # type: ignore[override]
+        async for frame in Agent.default.tts_node(
+            self, sanitize_text_stream(text), model_settings
+        ):
+            yield frame
+
+    async def transcription_node(self, text, model_settings):  # type: ignore[override]
+        async for chunk in Agent.default.transcription_node(
+            self, sanitize_text_stream(text), model_settings
+        ):
+            yield chunk
 
 
 # ─── Lesson-context → demo's lesson-dict shape ──────────────────────────────
