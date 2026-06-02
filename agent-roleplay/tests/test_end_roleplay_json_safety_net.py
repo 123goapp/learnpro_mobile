@@ -93,8 +93,13 @@ def test_lesson_prompt_forbids_json_in_text():
     prompt = lesson_roleplay.build_prompt(_ctx(), learner_name="Mai")
     assert "CRITICAL — TOOL INVOCATION FORMAT" in prompt
     assert "structured function-calling" in prompt
-    assert "NEVER write the JSON arguments as text" in prompt
+    assert "NEVER write the call out as text" in prompt
     assert '"comm_score"' in prompt
+    # 2026-06-03: the prompt no longer hands the model a copyable
+    # "INVOKE `end_roleplay`" template, and now explicitly bans the narrated
+    # leak form (the iOS bubble showed "INVOKE `end_roleplay` with:" + bullets).
+    assert "INVOKE `end_roleplay`" not in prompt
+    assert 'INVOKE' in prompt  # …only as part of the prohibition
 
 
 def test_agent_main_time_watcher_mentions_no_json_in_text(agent_main_source):

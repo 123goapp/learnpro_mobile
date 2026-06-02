@@ -50,11 +50,45 @@ _NAMESPACE_REF = re.compile(
     r"functions\.(?:%s)\b" % "|".join(re.escape(n) for n in TOOL_NAMES)
 )
 
+# A NARRATED / markdown directive leak — a SECOND leak shape (2026-06-03). Instead
+# of the call SYNTAX `end_roleplay(...)`, gpt-4o sometimes parrots the prompt's
+# own "INVOKE `end_roleplay` with:" wording and dumps the arguments as a markdown
+# bullet list, e.g.:
+#       INVOKE `end_roleplay` with:
+#       - `comm_score`: 90
+#       - `grammar_score`: 95
+#       - `vocab_score`: 95
+# The snake_case tool name never appears in learner-facing prose, so a line that
+# carries it at LINE START (optionally after an INVOKE/CALL verb) PLUS any
+# immediately-following markdown bullet "argument" lines is a leak. This form is
+# always terminal (the closing evaluation), so removing the header line + its
+# contiguous bullet block is safe and never touches surrounding prose.
+_DIRECTIVE_LEAK = re.compile(
+    r"(?im)^[ \t]*"
+    r"(?:(?:please[ \t]+)?(?:invoke|call|use|execute|run)[ \t]+)?"
+    r"`?(?:functions\.)?(?:%s)`?[^\n]*"               # header line w/ tool name
+    r"(?:\n[ \t]*[-*•][ \t]*[^\n]*)*"            # trailing bullet arg lines
+    % "|".join(re.escape(n) for n in TOOL_NAMES)
+)
+
+# A still-forming directive header at a chunk boundary, e.g. "INVOKE `end_"
+# (the verb has arrived but the tool name is only partial). Used by the
+# streaming filter to hold back the whole line until it can confirm/deny.
+_DIRECTIVE_PREFIX = re.compile(
+    r"(?i)(?:please[ \t]+)?(?:invoke|call|use|execute|run)[ \t]+"
+    r"`?(?:functions\.)?[a-z_]*"
+)
+
 # Guard tokens used to decide how much trailing text a streaming filter must
 # hold back in case a tool-call token straddles a chunk boundary.
-_GUARD_TOKENS: tuple[str, ...] = tuple(
-    "functions." + n + "(" for n in TOOL_NAMES
-) + tuple(n + "(" for n in TOOL_NAMES)
+_GUARD_TOKENS: tuple[str, ...] = (
+    tuple("functions." + n + "(" for n in TOOL_NAMES)
+    + tuple(n + "(" for n in TOOL_NAMES)
+    + tuple("functions." + n for n in TOOL_NAMES)
+    # Bare snake_case names too — so a forming "end_rol…" tail is held back even
+    # in the NARRATED leak form (where no "(" follows the name).
+    + tuple(TOOL_NAMES)
+)
 _MAX_GUARD = max(len(t) for t in _GUARD_TOKENS)
 
 
@@ -105,6 +139,43 @@ def _remove_complete_calls(text: str) -> str:
     return "".join(out)
 
 
+def _remove_directive_leaks(text: str, *, only_terminated: bool = False) -> str:
+    """Remove narrated/bulleted tool-directive leaks (see `_DIRECTIVE_LEAK`).
+    When `only_terminated` is True (streaming), a match that runs to the very
+    END of `text` is LEFT in place — more bullet lines may still arrive — so the
+    caller can hold it back and re-evaluate on the next chunk."""
+    n = len(text)
+
+    def _sub(m: "re.Match[str]") -> str:
+        if only_terminated and m.end() == n:
+            return m.group(0)
+        return ""
+
+    return _DIRECTIVE_LEAK.sub(_sub, text)
+
+
+def _directive_leak_at_eos(text: str) -> int:
+    """Start index of a directive leak whose match touches end-of-text (so it
+    could still be growing), or -1. The streaming filter holds back from here."""
+    start = -1
+    for m in _DIRECTIVE_LEAK.finditer(text):
+        if m.end() == len(text):
+            start = m.start()
+    return start
+
+
+def _directive_prefix_hold(buf: str) -> int:
+    """Index of a still-forming directive header on the final (un-terminated)
+    line, e.g. a trailing "INVOKE `end_". -1 when the last line is not a
+    directive-in-progress."""
+    nl = buf.rfind("\n")
+    line = buf[nl + 1:]
+    stripped = line.lstrip(" \t")
+    if stripped and _DIRECTIVE_PREFIX.fullmatch(stripped):
+        return nl + 1 + (len(line) - len(stripped))
+    return -1
+
+
 def _incomplete_call_start(text: str) -> int:
     """Index of an unbalanced tool-call start (a `tool(` whose ')' hasn't
     arrived yet), or -1 when every start is balanced."""
@@ -124,6 +195,7 @@ def strip_tool_call_leak(text: str) -> str:
     if not text:
         return text
     cleaned = _remove_complete_calls(text)
+    cleaned = _remove_directive_leaks(cleaned)
     inc = _incomplete_call_start(cleaned)
     if inc >= 0:
         cleaned = cleaned[:inc]
@@ -139,10 +211,21 @@ def _safe_emit_len(buf: str) -> int:
     """How many leading chars of `buf` are safe to emit now. Holds back:
     (1) everything from an unbalanced tool-call start onward, and
     (2) a trailing partial that could still grow into a guard token across the
-        next chunk boundary."""
+        next chunk boundary, and
+    (3) a narrated directive leak — either a complete-but-still-growing
+        "INVOKE `tool` …" block, or a half-typed header on the final line."""
+    holds: list[int] = []
     inc = _incomplete_call_start(buf)
     if inc >= 0:
-        return inc
+        holds.append(inc)
+    d = _directive_leak_at_eos(buf)
+    if d >= 0:
+        holds.append(d)
+    p = _directive_prefix_hold(buf)
+    if p >= 0:
+        holds.append(p)
+    if holds:
+        return min(holds)
     # Hold the longest suffix that is a prefix of some guard token.
     max_k = min(len(buf), _MAX_GUARD)
     for k in range(max_k, 0, -1):
@@ -162,6 +245,9 @@ async def sanitize_text_stream(src: AsyncIterable[str]) -> AsyncIterator[str]:
             continue
         buf += chunk
         buf = _remove_complete_calls(buf)
+        # Drop any directive leak already terminated by a following prose line;
+        # a still-growing tail is left for the next iteration / final flush.
+        buf = _remove_directive_leaks(buf, only_terminated=True)
         cut = _safe_emit_len(buf)
         if cut > 0:
             head, buf = buf[:cut], buf[cut:]

@@ -94,11 +94,12 @@ Evaluation args:
 - `comm_score`, `grammar_score`, `vocab_score`: 0-100
 
 CRITICAL — TOOL INVOCATION FORMAT:
-INVOKE `end_roleplay` through the structured function-calling interface.
-NEVER write the JSON arguments as text in your chat message. The learner
-must NOT see ` ``` json … ``` ` blocks, `{{`, `"comm_score"`, or any
-parameter names. Your visible message contains ONLY the goodbye sentence.
-Scores/highlights/suggestions go in the TOOL CALL.
+Run the evaluation tool through the structured function-calling interface.
+NEVER write the call out as text. Your chat message must NOT contain the tool
+name, the word "INVOKE"/"CALL ... with:", a bullet/JSON list of scores,
+` ``` json … ``` ` blocks, `{{`, `"comm_score"`, or any parameter names.
+Your visible message contains ONLY the goodbye sentence; all
+scores/highlights/suggestions go in the TOOL CALL, never in the chat bubble.
 
 === OPENING LINE ===
 "{rp.get('openingLine') or 'Hello! How can I help you today?'}"
