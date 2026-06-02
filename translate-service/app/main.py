@@ -28,6 +28,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from .auth import AuthError, verify_user_id
+from .cache import TranslationCache
 from .config import Settings, load_settings
 from .ratelimit import RateLimiter
 from .translator import translate_batch
@@ -71,6 +72,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.limiter = RateLimiter(cfg.rate_limit_requests, cfg.rate_limit_window_seconds)
     app.state.openai = AsyncOpenAI(api_key=cfg.openai_api_key)
+
+    # Shared translation cache (Redis). Disabled when no host is configured
+    # (unit tests) — the route then always hits the model, as before.
+    app.state.cache = None
+    if cfg.cache_enabled and cfg.redis_host:
+        import redis.asyncio as aioredis
+
+        rclient = aioredis.Redis(
+            host=cfg.redis_host,
+            port=cfg.redis_port,
+            password=cfg.redis_password or None,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        app.state.cache = TranslationCache(rclient, cfg.model, cfg.cache_ttl_seconds)
+        log.info("[translate] translation cache enabled (redis %s:%s, ttl=%ss)",
+                 cfg.redis_host, cfg.redis_port, cfg.cache_ttl_seconds)
 
     @app.exception_handler(AuthError)
     async def _auth_handler(_req: Request, exc: AuthError) -> JSONResponse:
@@ -132,6 +151,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             body.sourceLang,
             body.targetLang,
             timeout=cfg.openai_timeout,
+            cache=request.app.state.cache,
         )
 
         translated_list = [

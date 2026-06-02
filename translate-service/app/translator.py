@@ -95,12 +95,23 @@ def parse_translations(raw: str, expected_count: int) -> list[str]:
 
 
 async def translate_batch(
-    client: Any, model: str, texts: list[str], src: str, tgt: str, timeout: float = 30.0
+    client: Any,
+    model: str,
+    texts: list[str],
+    src: str,
+    tgt: str,
+    timeout: float = 30.0,
+    cache: Any | None = None,
 ) -> list[str]:
     """Translate `texts`, returning a list of the SAME length and order.
 
     Empty/whitespace inputs map to "". On any error the non-empty inputs fall
     back to their ORIGINAL text (English) so the UI never breaks.
+
+    When a `cache` is supplied, texts already translated are served from it and
+    the model is called ONLY for the cache misses (deduped). Successful new
+    translations are written back; failures/fallbacks are NOT cached so a bad
+    response never poisons future lookups.
     """
     # Map non-empty inputs to their original positions.
     idx_map: list[int] = [i for i, t in enumerate(texts) if (t or "").strip()]
@@ -110,25 +121,51 @@ async def translate_batch(
     if not nonempty:
         return result
 
-    try:
-        resp = await client.chat.completions.create(
-            model=model,
-            temperature=0.1,
-            messages=build_messages(nonempty, src, tgt),
-            response_format={"type": "json_object"},
-            timeout=timeout,
-        )
-        content = resp.choices[0].message.content or ""
-        translated = parse_translations(content, len(nonempty))
-        # A blank translation for a non-empty input ⇒ keep the original.
-        for pos, orig in enumerate(nonempty):
-            if not (translated[pos] or "").strip():
-                translated[pos] = orig
-    except Exception as e:  # noqa: BLE001
-        log.warning("[translate] batch failed (%d items) — falling back to source: %s",
-                    len(nonempty), e)
-        translated = nonempty  # graceful degradation to English
+    # 1. Serve whatever the shared cache already knows.
+    cached: dict[str, str] = {}
+    if cache is not None:
+        cached = await cache.get_many(nonempty, src, tgt)
 
-    for pos, orig_idx in enumerate(idx_map):
-        result[orig_idx] = translated[pos]
+    # 2. Only the misses (deduped, order-preserving) cost a model call.
+    misses: list[str] = []
+    seen: set[str] = set()
+    for t in nonempty:
+        if t not in cached and t not in seen:
+            seen.add(t)
+            misses.append(t)
+
+    fresh: dict[str, str] = {}      # text -> value used in the response
+    cacheable: dict[str, str] = {}  # text -> value safe to persist
+    if misses:
+        try:
+            resp = await client.chat.completions.create(
+                model=model,
+                temperature=0.1,
+                messages=build_messages(misses, src, tgt),
+                response_format={"type": "json_object"},
+                timeout=timeout,
+            )
+            content = resp.choices[0].message.content or ""
+            translated = parse_translations(content, len(misses))
+            for pos, orig in enumerate(misses):
+                val = translated[pos]
+                if (val or "").strip():
+                    fresh[orig] = val
+                    cacheable[orig] = val  # only real translations are cached
+                else:
+                    fresh[orig] = orig  # blank item ⇒ keep original, don't cache
+        except Exception as e:  # noqa: BLE001
+            log.warning("[translate] batch failed (%d items) — falling back to source: %s",
+                        len(misses), e)
+            for orig in misses:
+                fresh[orig] = orig  # graceful degradation to English, not cached
+
+    # 3. Persist the freshly translated (good) entries for the next caller.
+    if cache is not None and cacheable:
+        await cache.set_many(cacheable, src, tgt)
+
+    # 4. Reassemble in original order: cache hit → fresh → original text.
+    for orig_idx in idx_map:
+        t = texts[orig_idx]
+        result[orig_idx] = cached.get(t) or fresh.get(t) or t
     return result

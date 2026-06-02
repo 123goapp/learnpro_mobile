@@ -62,6 +62,17 @@ class Settings:
     openai_timeout: float = 30.0
     port: int = 5055
 
+    # Translation cache (Redis, shared across ALL users). The cache key is
+    # model+src+tgt+text — NO userId — because a translation is identical no
+    # matter who asks, so user B reuses user A's result without a model call.
+    # When redis_host is empty (e.g. unit tests) the cache is simply disabled
+    # and every request hits the model, preserving the original behaviour.
+    redis_host: str = ""
+    redis_port: int = 6379
+    redis_password: str = ""
+    cache_enabled: bool = True
+    cache_ttl_seconds: int = 2592000  # 30 days — UI strings are stable.
+
 
 def load_settings() -> Settings:
     def req(k: str) -> str:
@@ -87,4 +98,9 @@ def load_settings() -> Settings:
         require_auth=require_auth,
         openai_timeout=float(os.environ.get("TRANSLATE_OPENAI_TIMEOUT", "30")),
         port=int(os.environ.get("PORT", "5055")),
+        redis_host=os.environ.get("REDIS_HOST", ""),
+        redis_port=int(os.environ.get("REDIS_PORT", "6379")),
+        redis_password=os.environ.get("REDIS_PASSWORD", ""),
+        cache_enabled=os.environ.get("TRANSLATE_CACHE_ENABLED", "true").lower() != "false",
+        cache_ttl_seconds=int(os.environ.get("TRANSLATE_CACHE_TTL", "2592000")),
     )

@@ -165,12 +165,23 @@ services:
       dockerfile: Dockerfile
     container_name: linaoi-translate-service
     restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
     env_file:
       - ../../.env
     environment:
       # OPENAI_API_KEY + JWT_PUBLIC_KEY come from .env (already present for the
       # backend/agents). PORT defaults to 5055 inside the image.
       PORT: "5055"
+      # gpt-4.1-nano: faster + cheaper than gpt-4o-mini for short UI strings.
+      TRANSLATE_MODEL: gpt-4.1-nano
+      # Shared translation cache → repeated UI strings skip the model entirely.
+      # Reuses the local redis service (same internal network). Key is
+      # model+src+tgt+text (no userId) so every user benefits from a single
+      # translation. REDIS_PASSWORD comes from .env.
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
     ports:
       - "5055:5055"
 
