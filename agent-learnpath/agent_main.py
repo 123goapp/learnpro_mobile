@@ -900,6 +900,16 @@ async def entrypoint(ctx: JobContext) -> None:
                     )
             except Exception as e:  # noqa: BLE001
                 log.warning("Azure score persist failed: %s", e)
+            # Trigger backend recompute of user_evaluation_summaries.dimensions
+            # so the Home-screen skill scores reflect this new utterance. Direct
+            # SQL above bypasses the REST `assessLearning` path that normally
+            # fires `afterEvaluationHistorySaved` → without this call home
+            # dimensions stay frozen at the last REST-driven snapshot (bug
+            # 2026-06-03: "Home skill scores đều 0"). Best-effort.
+            try:
+                await context_client.refresh_user_summary(sess_state.user_id)
+            except Exception as e:  # noqa: BLE001
+                log.warning("refresh_user_summary failed: %s", e)
 
             await emit_evaluation_result(
                 ctx.room,

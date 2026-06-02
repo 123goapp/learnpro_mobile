@@ -233,6 +233,22 @@ async def _force_end_from_text(sess: Any, room: Any, text: str) -> None:
     payload["completed_tasks"] = s.completed_task_count
     payload["total_tasks"] = len(s.tasks)
 
+    # Persist the extracted feedback to summaryFeedback, exactly like the
+    # normal `end_roleplay` and time-up paths do (bug 2026-06-03). Without
+    # this, a session that ends via the JSON-in-text safety net leaves
+    # summaryFeedback NULL → getRoleplayResult serves an EMPTY comment and
+    # grammar falls back to 0. The extractor already produced the full iOS
+    # shape (scores + highlights/suggestions/errors), so the Result screen
+    # gets the agent's real feedback. Best-effort: never block lesson.completed.
+    try:
+        update_roleplay_feedback(
+            sess.db_cfg,
+            history_id=s.history_roleplay_id,  # type: ignore[arg-type]
+            feedback=payload,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("[safety-net] persist feedback failed: %s", e)
+
     # Give the in-flight TTS a moment to finish whatever it's reading
     # (the LLM might still be mid-stream when this fires).
     await asyncio.sleep(1.5)
@@ -873,6 +889,17 @@ async def entrypoint(ctx: JobContext) -> None:
                 )
             except Exception as e:  # noqa: BLE001
                 log.warning("insert_evaluation_history failed: %s", e)
+            # Trigger backend recompute of user_evaluation_summaries.dimensions
+            # so the Home-screen skill scores reflect this new utterance.
+            # Direct SQL above bypasses the REST `assessRoleplay` path that
+            # normally fires `afterEvaluationHistorySaved` → without this call
+            # home dimensions stay frozen at the last REST-driven snapshot
+            # (bug 2026-06-03: "Home skill scores đều 0"). Best-effort: never
+            # block the assessment broadcast on a refresh failure.
+            try:
+                await context_client.refresh_user_summary(sess_state.user_id)
+            except Exception as e:  # noqa: BLE001
+                log.warning("refresh_user_summary failed: %s", e)
             await emit_evaluation_result(
                 ctx.room,
                 pron_score=scores.pron_score,

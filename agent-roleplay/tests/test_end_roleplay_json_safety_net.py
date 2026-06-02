@@ -142,6 +142,30 @@ def test_agent_main_time_watcher_mentions_no_json_in_text(agent_main_source):
     assert "never type the JSON arguments out" in agent_main_source
 
 
+def test_force_end_from_text_persists_feedback_to_summary(agent_main_source):
+    """2026-06-03 bug: the JSON-in-text safety net (`_force_end_from_text`)
+    emitted `lesson.completed` but NEVER persisted the extracted feedback to
+    `summaryFeedback`. So any roleplay that ended via this path left the column
+    NULL → getRoleplayResult served an EMPTY `comment` (no AI feedback on the
+    Result screen) and grammar fell back to 0. The normal `end_roleplay` and
+    time-up paths both call `update_roleplay_feedback`; this one must too.
+
+    Lock: the `_force_end_from_text` body must call `update_roleplay_feedback`
+    with the extracted `payload` BEFORE it emits `lesson.completed`."""
+    start = agent_main_source.index("async def _force_end_from_text(")
+    assert start > 0
+    end = agent_main_source.index("\nasync def _emit_completion_summary(", start)
+    body = agent_main_source[start:end]
+    # Persists the extracted feedback…
+    assert "update_roleplay_feedback(" in body
+    assert "feedback=payload" in body
+    # …and does so BEFORE emitting lesson.completed (so the Result screen,
+    # served from the DB, has the agent's real feedback).
+    assert body.index("update_roleplay_feedback(") < body.index(
+        "emit_lesson_completed("
+    )
+
+
 # ════════════════════════════════════════════════════════════════════════
 # Layer B — backend safety net detection
 # ════════════════════════════════════════════════════════════════════════

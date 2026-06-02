@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AzurePronunciationModule } from '@modules/azure-pronunciation/azure-pronunciation.module';
 import { EvaluationController } from './controllers/evaluation.controller';
+import { InternalEvaluationController } from './controllers/internal-evaluation.controller';
 import { LessonEvaluationSummary } from './entities/lesson-evaluation-summary.entity';
 import { UserEvaluationSummary } from './entities/user-evaluation-summary.entity';
 import { EvaluationService } from './services/evaluation.service';
@@ -36,7 +37,7 @@ import { CoinModule } from '@modules/coin/coin.module';
     HistoryModule,
     CoinModule,
   ],
-  controllers: [EvaluationController, ProgressController],
+  controllers: [EvaluationController, ProgressController, InternalEvaluationController],
   providers: [
     EvaluationService,
     EvaluationHistoryService,

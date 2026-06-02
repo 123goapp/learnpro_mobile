@@ -43,3 +43,19 @@ class AgentContextClient:
             )
             resp.raise_for_status()
             return resp.json()
+
+    async def refresh_user_summary(self, user_id: str) -> None:
+        """Trigger backend to recompute `user_evaluation_summaries.dimensions`
+        for this user. Called after `insert_evaluation_history` so the Home
+        skill scores reflect the new session — the agent persists eval rows
+        via direct SQL, bypassing the REST path that normally fires
+        `afterEvaluationHistorySaved`. Best-effort: never block the agent on
+        failure (logged + swallowed in the caller). 2026-06-03."""
+        url = f"{self.base_url}/learn-pro/v1/internal/evaluation/refresh-user-summary"
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            resp = await client.post(
+                url,
+                json={"userId": user_id},
+                headers={"X-Internal-Key": self.internal_key},
+            )
+            resp.raise_for_status()

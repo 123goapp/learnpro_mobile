@@ -1499,6 +1499,39 @@ Requirements:
     return this.clampPercent(scorePercent * 0.5 + params.learningCompletionPercent * 0.5);
   }
 
+  /**
+   * Read a 0-100 score from a roleplay agent's persisted `summaryFeedback`
+   * blob (`history_roleplay_livekit.summaryFeedback`). Returns `null` when the
+   * field is missing/invalid so callers can fall back to the legacy
+   * `evaluation_histories.gpt_eval` path (without defaulting silently to 0,
+   * which previously gave home grammar/vocab/communication a hard zero).
+   */
+  private getFeedbackScore(
+    feedback: Record<string, unknown> | null | undefined,
+    key: 'grammar_score' | 'vocab_score' | 'comm_score',
+  ): number | null {
+    if (!feedback) return null;
+    const raw = feedback[key];
+    if (typeof raw !== 'number' || Number.isNaN(raw)) return null;
+    return Math.max(0, Math.min(100, Math.round(raw)));
+  }
+
+  /**
+   * Trigger a refresh of `user_evaluation_summaries` for a user — the
+   * source-of-truth for the Home-screen skill scores. The LiveKit
+   * roleplay/learnpath agents write `evaluation_histories` via direct SQL
+   * (bypassing the REST `assessRoleplay` path that normally fires
+   * `afterEvaluationHistorySaved`), so without this call the home dimensions
+   * stay frozen at the last REST-driven snapshot. Best-effort callers (the
+   * agents) catch / log failures.
+   *
+   * 2026-06-03: added together with `/internal/evaluation/refresh-user-summary`
+   * to fix "Home skill scores stuck at 0" after LiveKit-only roleplay sessions.
+   */
+  async refreshUserSummary(userId: string): Promise<void> {
+    await this.updateOverallUserSummary(userId);
+  }
+
   private async updateLessonSummary(userId: string, lessonId: number) {
     const t0 = Date.now();
     const [learning, others] = await Promise.all([
@@ -1540,22 +1573,40 @@ Requirements:
       Standalone_RolePlay: { pa_avg: { fluency_score: roleplayPa.fluency } },
     });
 
-    const vocabulary = calculateVocabularyScore({
+    // 2026-06-03 fix (Home score=0): prefer the LiveKit roleplay agent's
+    // persisted summaryFeedback for grammar/vocab/comm (the agent NEVER writes
+    // evaluation_histories.gpt_eval, so the legacy path always yielded 0). For
+    // the per-lesson summary we scope to the matching roleplay session.
+    const rpHistoryForLesson = await this.dataSource
+      .getRepository(HistoryRoleplayLivekit)
+      .findOne({ where: { userId, roleplayId: lessonId }, order: { updatedAt: 'DESC' } });
+    const rpFeedbackLesson = (rpHistoryForLesson?.summaryFeedback ?? null) as Record<
+      string,
+      unknown
+    > | null;
+    const summaryGrammarLesson = this.getFeedbackScore(rpFeedbackLesson, 'grammar_score');
+    const summaryVocabLesson = this.getFeedbackScore(rpFeedbackLesson, 'vocab_score');
+    const summaryCommLesson = this.getFeedbackScore(rpFeedbackLesson, 'comm_score');
+
+    const vocabFromTab1 = calculateVocabularyScore({
       LP_Tab1: { vocab_accuracy: vocabAccuracy },
     });
+    const vocabulary = vocabFromTab1 > 0 ? vocabFromTab1 : (summaryVocabLesson ?? 0);
 
-    const roleplayGrammarScore =
+    const gptGrammarFromEval =
       (
         (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
           grammar_score?: number;
         }
       )?.grammar_score ?? 0;
-    const roleplayCommScore =
+    const gptCommFromEval =
       (
         (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
           comm_score?: number;
         }
       )?.comm_score ?? 0;
+    const roleplayGrammarScore = summaryGrammarLesson ?? gptGrammarFromEval;
+    const roleplayCommScore = summaryCommLesson ?? gptCommFromEval;
 
     const grammarDimension = calculateGrammarScore({
       LP_Tab1: { grammar_tab1_score: grammarScore },
@@ -1772,22 +1823,41 @@ Requirements:
       Standalone_RolePlay: { pa_avg: { fluency_score: roleplayPa.fluency } },
     });
 
-    const vocabulary = calculateVocabularyScore({
+    // 2026-06-03 fix (Home score=0): prefer the LiveKit roleplay agent's
+    // persisted summaryFeedback for grammar/vocab/comm (the agent NEVER writes
+    // evaluation_histories.gpt_eval, so the legacy path always yielded 0). For
+    // the per-user summary we use the latest summaryFeedback across ALL of
+    // this user's roleplay sessions.
+    const latestRpHistoryUser = await this.dataSource
+      .getRepository(HistoryRoleplayLivekit)
+      .findOne({ where: { userId }, order: { updatedAt: 'DESC' } });
+    const rpFeedbackUser = (latestRpHistoryUser?.summaryFeedback ?? null) as Record<
+      string,
+      unknown
+    > | null;
+    const summaryGrammarUser = this.getFeedbackScore(rpFeedbackUser, 'grammar_score');
+    const summaryVocabUser = this.getFeedbackScore(rpFeedbackUser, 'vocab_score');
+    const summaryCommUser = this.getFeedbackScore(rpFeedbackUser, 'comm_score');
+
+    const vocabFromTab1User = calculateVocabularyScore({
       LP_Tab1: { vocab_accuracy: vocabAccuracy },
     });
+    const vocabulary = vocabFromTab1User > 0 ? vocabFromTab1User : (summaryVocabUser ?? 0);
 
-    const roleplayGrammarScore =
+    const gptGrammarFromEvalUser =
       (
         (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
           grammar_score?: number;
         }
       )?.grammar_score ?? 0;
-    const roleplayCommScore =
+    const gptCommFromEvalUser =
       (
         (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
           comm_score?: number;
         }
       )?.comm_score ?? 0;
+    const roleplayGrammarScore = summaryGrammarUser ?? gptGrammarFromEvalUser;
+    const roleplayCommScore = summaryCommUser ?? gptCommFromEvalUser;
 
     const grammarDimension = calculateGrammarScore({
       LP_Tab1: { grammar_tab1_score: grammarScore },
