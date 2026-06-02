@@ -30,6 +30,21 @@ function buildDefaultFreetalkName(now: Date = new Date()): string {
   return `Trò chuyện ${hh}:${mm} ${dd}/${mo}`;
 }
 
+/**
+ * Default label for an auto-created TRANSLATE conversation. Same null-name
+ * concern as Freetalk (iOS hides nameless history rows), so we always seed
+ * one. Kept distinct ("Phiên dịch …") so a translate session is recognisable
+ * if it surfaces in any shared history list.
+ */
+function buildDefaultTranslateName(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const hh = pad(now.getHours());
+  const mm = pad(now.getMinutes());
+  const dd = pad(now.getDate());
+  const mo = pad(now.getMonth() + 1);
+  return `Phiên dịch ${hh}:${mm} ${dd}/${mo}`;
+}
+
 @Controller('token-livekit')
 @ApiBearerAuth()
 @UseGuards(AuthGuard)
@@ -261,14 +276,34 @@ export class TokenLiveKitController {
       throw new BadRequestException('User not found');
     }
 
+    // Bootstrap a TRANSLATE FreetalkHistory so the Python `agent-livetranslate`
+    // worker has a real `conversationId` to persist each turn against. Mirrors
+    // the Freetalk fresh-entry flow: re-entry (resume) reuses the existing id
+    // when iOS passes it as `lessonId`; otherwise we create one. iOS Codable
+    // only decodes `token`, so the extra `conversationId` field is additive
+    // (FE-impact 0).
+    let conversationId = data.lessonId;
+    if (!conversationId || conversationId <= 0) {
+      const created = await this.freetalkService.createConversation({
+        userId: data.userId,
+        type: FreetalkHistoryType.TRANSLATE,
+        name: buildDefaultTranslateName(),
+      });
+      conversationId = created?.data?.id;
+      if (!conversationId) {
+        throw new BadRequestException('Failed to bootstrap Translate conversation');
+      }
+    }
+
     const token = await generateTokenTranslate({
       identity: user.id.toString(),
       sourceLanguage: data.sourceLanguage,
       targetLanguage: data.targetLanguage,
       room: `translate_room_${user.id}_${randomUUID()}`,
       conversationType: FreetalkHistoryType.TRANSLATE,
+      conversationId,
     });
 
-    return { token };
+    return { token, conversationId };
   }
 }

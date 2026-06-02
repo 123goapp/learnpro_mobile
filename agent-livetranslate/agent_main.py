@@ -1,0 +1,475 @@
+"""
+LiveTranslate Agent — production worker (ported from LiveTranslate_Livekit demo)
+================================================================================
+One-directional live interpreter. Pipeline (all streaming):
+
+  Mic → Silero VAD → whisper-1 (STT, source pinned)
+      → gpt-4o-mini (LLM, token streaming, custom worker)
+      → gpt-4o-mini-tts (TTS, natural voice) → Speaker
+
+Differences vs the standalone demo (kept behaviourally identical otherwise):
+  1. Registers with `agent_name="translate-agent"` via WorkerOptions, so the
+     backend's explicit dispatch (createDispatchOnce) routes translate rooms
+     here — same mechanism as freetalk/roleplay/learnpath.
+  2. Source/target languages + the TRANSLATE conversation id come from the
+     dispatch/participant metadata the backend embeds, not hard-coded.
+  3. Each turn (source utterance + translation) is persisted to
+     progress_freetalk under the TRANSLATE FreetalkHistory via the existing
+     internal backend endpoint (best-effort).
+
+The LiveKit data-message protocol is IDENTICAL to the demo and to what the
+iOS app already parses:
+    {"type": <t>, "seq": <int>, "text": <str?>}
+  t ∈ {transcript, translation_partial, translation, translation_failed, tts_skipped}
+DO NOT rename these — iOS `LiveTranslateMessage` decodes them verbatim.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterable
+
+from dotenv import load_dotenv
+from livekit import rtc
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    AutoSubscribe,
+    JobContext,
+    JobProcess,
+    ModelSettings,
+    WorkerOptions,
+    cli,
+    llm as lk_llm,
+)
+from livekit.plugins import openai as lk_openai, silero
+from openai import AsyncOpenAI
+
+from config import TranslateConfig, load_config
+from context_client import TranslateBackendClient
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("agent.livetranslate")
+
+
+LANGS = {
+    "en": "English", "vi": "Vietnamese", "ja": "Japanese",
+    "ko": "Korean", "zh": "Chinese", "fr": "French",
+    "de": "German", "es": "Spanish", "th": "Thai",
+}
+
+# Whisper silence/background hallucinations — verbatim from the demo so the
+# same junk transcripts are dropped (subscribe-bait, filler, etc.).
+BLACKLIST = [
+    "thank you", "thanks for watching", "please subscribe",
+    "like and subscribe", "bye", "you", "okay", "um", "hmm",
+    "thank you for watching", "subscribe", "thanks for listening",
+]
+
+
+# ─── Metadata parsing (mirrors agent-freetalk) ───────────────────────────
+
+
+def _parse_metadata(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _pick_first(md: dict[str, Any], keys: list[str], default: Any = None) -> Any:
+    for k in keys:
+        v = md.get(k)
+        if v not in (None, ""):
+            return v
+    return default
+
+
+# ─── Dedup / cleaning (verbatim from demo) ───────────────────────────────
+
+
+@dataclass
+class Dedupe:
+    accum: str = ""
+    recent: deque = field(default_factory=lambda: deque(maxlen=5))
+    seq: int = 0
+    filtered: int = 0
+
+
+def _check(text: str, state: Dedupe):
+    t = text.strip()
+    lo = t.lower()
+    if len(lo) < 3 or any(lo == b or lo.startswith(b + ".") for b in BLACKLIST):
+        return False, ""
+    sents = [s.lower().strip() for s in re.split(r"(?<=[.!?。！？])\s+", t) if s.strip()]
+    counts: dict[str, int] = {}
+    for s in sents:
+        counts[s] = counts.get(s, 0) + 1
+        if counts[s] >= 3:
+            return False, ""
+    seen, unique = set(), []
+    for s in re.split(r"(?<=[.!?。！？])\s+", t):
+        k = s.lower().strip()
+        if k and k not in seen:
+            seen.add(k)
+            unique.append(s)
+    cleaned = " ".join(unique)
+    tail = state.accum[-300:].lower()
+    if tail and cleaned.lower() in tail:
+        return False, ""
+    cl = cleaned.lower()
+    for rc in state.recent:
+        rl = rc.lower()
+        if rl in cl or cl in rl:
+            return False, ""
+        wa, wb = set(cl.split()), set(rl.split())
+        if wa and wb and len(wa & wb) / max(len(wa), len(wb)) >= 0.75:
+            return False, ""
+    return True, cleaned
+
+
+# ─── Streaming translation ───────────────────────────────────────────────
+
+
+async def translate_streaming(oai: AsyncOpenAI, model: str, text, src, tgt, context=""):
+    """STREAMING translate: yields text chunks as GPT generates them."""
+    src_name = LANGS.get(src, src)
+    tgt_name = LANGS.get(tgt, tgt)
+    system = (
+        f"You are a simultaneous interpreter translating from {src_name} to {tgt_name}. "
+        f"Output ONLY the {tgt_name} translation. "
+        f"No explanations, no quotes, no greeting. "
+        f"Preserve technical terms, proper nouns and numbers. "
+        f"Keep concise and natural."
+    )
+    messages = [{"role": "system", "content": system}]
+    if context:
+        messages.append({
+            "role": "system",
+            "content": f"Recent context (style only): {context[-200:]}",
+        })
+    messages.append({"role": "user", "content": text})
+
+    stream = await oai.chat.completions.create(
+        model=model,
+        temperature=0.1,
+        messages=messages,
+        max_tokens=200,
+        stream=True,
+    )
+    async for chunk in stream:
+        delta = chunk.choices[0].delta.content
+        if delta:
+            yield delta
+
+
+class TranslateAgent(Agent):
+    """Silent interpreter — the LLM node yields nothing so the framework's
+    default STT→LLM→TTS path never speaks a chatbot reply. Translation +
+    speech are driven by our custom translator/speaker workers instead."""
+
+    def __init__(self):
+        super().__init__(instructions="Silent interpreter.")
+
+    async def on_enter(self):
+        pass
+
+    async def on_user_turn_completed(self, turn_ctx, new_message):
+        new_message.content = []
+
+    async def llm_node(
+        self,
+        chat_ctx: lk_llm.ChatContext,
+        tools: list,
+        model_settings: ModelSettings,
+    ) -> AsyncIterable[lk_llm.ChatChunk]:
+        # Produce NOTHING — bypass the default LLM so no greeting is spoken.
+        if False:
+            yield  # type: ignore[unreachable]
+        return
+
+
+def prewarm(proc: JobProcess):
+    proc.userdata["vad"] = silero.VAD.load(
+        min_speech_duration=0.05,
+        min_silence_duration=0.4,
+    )
+
+
+async def publish_data(room, payload: dict):
+    try:
+        data = json.dumps(payload).encode("utf-8")
+        await room.local_participant.publish_data(data, reliable=True)
+    except Exception as e:  # noqa: BLE001
+        log.error("Failed to publish data: %s", e)
+
+
+# ─── Entrypoint ──────────────────────────────────────────────────────────
+
+
+async def entrypoint(ctx: JobContext) -> None:
+    cfg = load_config()
+    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    log.info("Connected to room: %s", ctx.room.name)
+
+    # ── Resolve metadata (job → room → participant) ──────────────────
+    job_meta = (
+        getattr(getattr(ctx, "job", None), "metadata", None)
+        or ctx.room.metadata
+    )
+    md = _parse_metadata(job_meta)
+    log.info("Dispatch metadata: %s", md)
+
+    src = str(_pick_first(
+        md, ["src_lang", "source_language", "sourceLanguage"],
+        default=cfg.default_src_lang,
+    ))
+    tgt = str(_pick_first(
+        md, ["tgt_lang", "target_language", "targetLanguage"],
+        default=cfg.default_tgt_lang,
+    ))
+    user_id = str(_pick_first(md, ["userId", "user_id", "identity"], default=""))
+    conversation_id_raw = _pick_first(
+        md, ["conversationId", "conversation_id", "lessonId", "lesson_id"], default=0
+    )
+    try:
+        conversation_id = int(conversation_id_raw or 0)
+    except (TypeError, ValueError):
+        conversation_id = 0
+
+    log.info(
+        "=== LiveTranslate === room=%s  %s → %s  conv=%s user=%s",
+        ctx.room.name, src, tgt, conversation_id, user_id,
+    )
+
+    client = TranslateBackendClient(cfg.backend_base_url, cfg.internal_agent_key)
+    oai = AsyncOpenAI(api_key=cfg.openai_api_key, max_retries=2, timeout=20.0)
+
+    # ── Streaming pipeline ───────────────────────────────────────────
+    session = AgentSession(
+        vad=ctx.proc.userdata["vad"],
+        stt=lk_openai.STT(model=cfg.stt_model, language=src),
+        llm=lk_openai.LLM(model=cfg.llm_model, temperature=0),
+        tts=lk_openai.TTS(
+            model=cfg.tts_model,
+            voice=cfg.tts_voice,
+            instructions=cfg.tts_instructions,
+        ),
+        allow_interruptions=False,
+        discard_audio_if_uninterruptible=False,
+        min_endpointing_delay=0.3,
+        max_endpointing_delay=1.5,
+        preemptive_generation=False,
+    )
+
+    dd = Dedupe()
+    accum_translation = ""
+
+    stt_queue: asyncio.Queue = asyncio.Queue()
+    tts_queue: asyncio.Queue = asyncio.Queue()
+    session_closed = asyncio.Event()
+
+    def _persist(seq: int, user_type: str, text: str) -> None:
+        """Fire-and-forget persistence — never blocks the pipeline.
+
+        Source utterance → userType=user (odd sequence 2*seq-1)
+        Translation      → userType=ai   (even sequence 2*seq)
+        so rows stay chronological per turn in progress_freetalk.
+        """
+        if not conversation_id or not text:
+            return
+        sequence = (2 * seq - 1) if user_type == "user" else (2 * seq)
+        asyncio.create_task(
+            client.add_message(
+                conversation_id, user_type=user_type, text=text, sequence=sequence
+            )
+        )
+
+    async def translator_worker():
+        nonlocal accum_translation
+        while True:
+            try:
+                if session_closed.is_set():
+                    return
+                seq, cleaned = await stt_queue.get()
+                if session_closed.is_set():
+                    return
+                log.info("[T-START #%d] %s", seq, cleaned[:60])
+
+                full_translation = ""
+                buffer = ""
+                try:
+                    async for delta in translate_streaming(
+                        oai, cfg.llm_model, cleaned, src, tgt, accum_translation
+                    ):
+                        full_translation += delta
+                        buffer += delta
+                        if len(buffer) >= 5:
+                            await publish_data(ctx.room, {
+                                "type": "translation_partial",
+                                "seq": seq,
+                                "text": full_translation,
+                            })
+                            buffer = ""
+                except Exception as e:  # noqa: BLE001
+                    log.error("[T-FAIL #%d] %s", seq, e)
+                    await publish_data(ctx.room, {
+                        "type": "translation_failed",
+                        "seq": seq,
+                    })
+                    stt_queue.task_done()
+                    continue
+
+                full_translation = full_translation.strip()
+                if not full_translation:
+                    stt_queue.task_done()
+                    continue
+
+                accum_translation += " " + full_translation
+                log.info("[T-DONE #%d] %s", seq, full_translation[:60])
+
+                await publish_data(ctx.room, {
+                    "type": "translation",
+                    "seq": seq,
+                    "text": full_translation,
+                })
+                _persist(seq, "ai", full_translation)
+
+                await tts_queue.put((seq, full_translation))
+            except Exception as e:  # noqa: BLE001
+                log.exception("Translator error: %s", e)
+            finally:
+                try:
+                    stt_queue.task_done()
+                except Exception:
+                    pass
+
+    async def speaker_worker():
+        while True:
+            try:
+                if session_closed.is_set():
+                    return
+                # Drop old chunks if backlog (user spoke faster than TTS).
+                while tts_queue.qsize() > cfg.max_tts_backlog:
+                    try:
+                        old_seq, _ = tts_queue.get_nowait()
+                        log.warning("[BACKLOG-DROP #%d] backlog=%d", old_seq, tts_queue.qsize())
+                        await publish_data(ctx.room, {
+                            "type": "tts_skipped",
+                            "seq": old_seq,
+                        })
+                        tts_queue.task_done()
+                    except asyncio.QueueEmpty:
+                        break
+
+                seq, text = await tts_queue.get()
+                if session_closed.is_set():
+                    tts_queue.task_done()
+                    return
+
+                log.info("[TTS-START #%d] queue_size=%d", seq, tts_queue.qsize())
+                try:
+                    await session.say(text, allow_interruptions=False, add_to_chat_ctx=False)
+                    log.info("[TTS-DONE #%d]", seq)
+                except Exception as e:  # noqa: BLE001
+                    log.error("[TTS-FAIL #%d] %s", seq, e)
+                    if "isn't running" in str(e) or "not running" in str(e):
+                        session_closed.set()
+                        return
+            except Exception as e:  # noqa: BLE001
+                log.exception("Speaker error: %s", e)
+            finally:
+                try:
+                    tts_queue.task_done()
+                except Exception:
+                    pass
+
+    translator_task = asyncio.create_task(translator_worker())
+    speaker_task = asyncio.create_task(speaker_worker())
+
+    @session.on("user_input_transcribed")
+    def on_stt(ev):  # type: ignore[no-untyped-def]
+        if not getattr(ev, "is_final", False):
+            return
+        t = (getattr(ev, "transcript", "") or "").strip()
+        if not t:
+            return
+        ok, cleaned = _check(t, dd)
+        if not ok:
+            dd.filtered += 1
+            log.info("[DEDUPE] filtered: %s", t[:50])
+            return
+        dd.seq += 1
+        dd.accum += " " + cleaned
+        dd.recent.append(cleaned)
+        log.info("[STT #%d] %s", dd.seq, cleaned[:80])
+
+        asyncio.create_task(publish_data(ctx.room, {
+            "type": "transcript",
+            "seq": dd.seq,
+            "text": cleaned,
+        }))
+        _persist(dd.seq, "user", cleaned)
+
+        try:
+            stt_queue.put_nowait((dd.seq, cleaned))
+        except asyncio.QueueFull:
+            log.warning("[STT-QUEUE-FULL]")
+
+    await session.start(agent=TranslateAgent(), room=ctx.room)
+    log.info("=== Pipeline ready: %s + %s + %s ===",
+             cfg.stt_model, cfg.llm_model, cfg.tts_model)
+
+    @session.on("close")
+    def _on_session_close(ev):  # type: ignore[no-untyped-def]
+        log.info("[SESSION-CLOSE] clearing queues + stopping workers")
+        session_closed.set()
+        for q in (stt_queue, tts_queue):
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                    q.task_done()
+                except Exception:
+                    break
+
+    try:
+        await session_closed.wait()
+        log.info("[ENTRYPOINT] session_closed signaled, shutting down workers")
+    finally:
+        translator_task.cancel()
+        speaker_task.cancel()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(translator_task, speaker_task, return_exceptions=True),
+                timeout=2.0,
+            )
+        except asyncio.TimeoutError:
+            log.warning("[ENTRYPOINT] workers did not exit within 2s")
+
+
+def main() -> None:
+    cli.run_app(
+        WorkerOptions(
+            entrypoint_fnc=entrypoint,
+            prewarm_fnc=prewarm,
+            # Must match TRANSLATE_AGENT_NAME in backend
+            # (`src/share/utils/aes-function.ts`).
+            agent_name="translate-agent",
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

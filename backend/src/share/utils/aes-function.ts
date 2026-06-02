@@ -15,6 +15,7 @@ const FREETALK_AGENT_NAME = 'freetalk-agent';
 const DEMO_PRO_AGENT_NAME = 'demo-agent';
 const LEARN_PRO_AGENT_NAME = 'learnpro';
 const ROLEPLAY_AGENT_NAME = 'roleplay-agent';
+const TRANSLATE_AGENT_NAME = 'translate-agent';
 
 const DISPATCH_LOCK_TTL_MS = Number(process.env.LIVEKIT_DISPATCH_LOCK_TTL_MS || 3 * 60 * 60 * 1000);
 const DISPATCH_LOCK_DIR = process.env.LIVEKIT_DISPATCH_LOCK_DIR || '/tmp/livekit-dispatch-locks';
@@ -443,22 +444,44 @@ export async function generateTokenTranslate(params: {
   targetLanguage: string;
   room: string;
   conversationType: string;
+  conversationId?: number;
 }): Promise<string> {
-  const { identity, sourceLanguage, targetLanguage, room, conversationType } = params;
+  const { identity, sourceLanguage, targetLanguage, room, conversationType, conversationId } =
+    params;
 
   const apiKey = getRequiredEnv('LIVEKIT_TRANSLATE_API_KEY');
   const apiSecret = getRequiredEnv('LIVEKIT_TRANSLATE_API_SECRET');
   const livekitUrl = getRequiredEnv('LIVEKIT_TRANSLATE_WS_URL');
 
+  // The Python `agent-livetranslate` worker reads `src_lang` / `tgt_lang`
+  // for the interpreter direction and `conversation_id` to persist each turn
+  // to the TRANSLATE FreetalkHistory. We embed every alias so the agent's
+  // `_pick_first` resolves regardless of which key it checks. iOS is
+  // unchanged (it never reads these dispatch-only keys).
   const metadata = JSON.stringify({
     user_id: identity,
     userId: identity,
+    src_lang: sourceLanguage,
     source_language: sourceLanguage,
     sourceLanguage,
+    tgt_lang: targetLanguage,
     target_language: targetLanguage,
     targetLanguage,
+    conversation_id: conversationId,
+    conversationId,
     conversation_type: conversationType,
     conversationType,
+  });
+
+  // Explicit dispatch — same mechanism as freetalk/roleplay/learnpath. Without
+  // this no `translate-agent` joins the room and the mic just echoes silence.
+  await createDispatchOnce({
+    livekitUrl,
+    apiKey,
+    apiSecret,
+    room,
+    agentName: TRANSLATE_AGENT_NAME,
+    metadata,
   });
 
   const token = new AccessToken(apiKey, apiSecret, {

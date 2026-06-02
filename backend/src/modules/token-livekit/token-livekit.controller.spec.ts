@@ -108,3 +108,130 @@ describe('TokenLiveKitController.generateTokenLiveKit — Freetalk bootstrap', (
     );
   });
 });
+
+/**
+ * Regression lock for the LiveTranslate dispatch + bootstrap (2026-06-02).
+ *
+ * Two gaps closed when wiring the LiveTranslate feature:
+ *   1. `generate-translate` minted a token but NEVER bootstrapped a
+ *      conversation, so the Python `agent-livetranslate` worker had no
+ *      `conversationId` to persist turns against.
+ *   2. `generateTokenTranslate` minted a token but NEVER dispatched an
+ *      agent — no `translate-agent` ever joined the room, so the mic
+ *      just echoed silence.
+ *
+ * These tests pin the TRANSLATE bootstrap (mirrors Freetalk) and the
+ * explicit dispatch. Source-pattern style — same approach as above and
+ * the other backend specs. FE-impact must stay 0 (iOS only decodes
+ * `token`; the extra `conversationId` is additive).
+ */
+describe('TokenLiveKitController.generateTokenLivekitTranslate — Translate bootstrap', () => {
+  const CTRL_PATH = path.join(__dirname, 'token-livekit.controller.ts');
+  let source = '';
+
+  beforeAll(() => {
+    source = fs.readFileSync(CTRL_PATH, 'utf8');
+  });
+
+  function getHandlerBody(): string {
+    const startIdx = source.indexOf('async generateTokenLivekitTranslate(');
+    expect(startIdx).toBeGreaterThan(0);
+    const tail = source.slice(startIdx);
+    const endMatch = tail.match(/\n  }\n/);
+    expect(endMatch).not.toBeNull();
+    return tail
+      .slice(0, endMatch!.index! + 4)
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  }
+
+  it('auto-creates a TRANSLATE FreetalkHistory when lessonId is missing or non-positive', () => {
+    const body = getHandlerBody();
+    expect(body).toMatch(/!conversationId\s*\|\|\s*conversationId\s*<=?\s*0/);
+    expect(body).toContain('this.freetalkService.createConversation(');
+    // Crucially TRANSLATE (not FREETALK) so it lands under the right type.
+    expect(body).toContain('type: FreetalkHistoryType.TRANSLATE');
+  });
+
+  it('reuses iOS-provided lessonId when present (resume path)', () => {
+    const body = getHandlerBody();
+    expect(body).toContain('let conversationId = data.lessonId');
+  });
+
+  it('forwards the resolved id into generateTokenTranslate as conversationId', () => {
+    const body = getHandlerBody();
+    expect(body).toMatch(/conversationId,/);
+    expect(body).toContain('conversationType: FreetalkHistoryType.TRANSLATE');
+  });
+
+  it('throws BadRequestException if create fails', () => {
+    const body = getHandlerBody();
+    expect(body).toMatch(
+      /throw\s+new\s+BadRequestException\(\s*['"]Failed to bootstrap Translate conversation/,
+    );
+  });
+
+  it('response includes conversationId (additive — iOS only decodes token)', () => {
+    const body = getHandlerBody();
+    expect(body).toMatch(/return\s*\{\s*token,\s*conversationId\s*\}/);
+  });
+});
+
+/**
+ * Regression lock for the explicit translate-agent dispatch in
+ * `generateTokenTranslate` (src/share/utils/aes-function.ts).
+ */
+describe('aes-function.generateTokenTranslate — dispatch + metadata', () => {
+  const AES_PATH = path.join(
+    __dirname,
+    '..',
+    '..',
+    'share',
+    'utils',
+    'aes-function.ts',
+  );
+  let source = '';
+
+  beforeAll(() => {
+    source = fs.readFileSync(AES_PATH, 'utf8');
+  });
+
+  function getFnBody(): string {
+    const startIdx = source.indexOf('export async function generateTokenTranslate(');
+    expect(startIdx).toBeGreaterThan(0);
+    const tail = source.slice(startIdx);
+    // Function ends at the next top-level `export async function` or EOF.
+    const nextFn = tail.indexOf('export async function', 1);
+    return (nextFn > 0 ? tail.slice(0, nextFn) : tail)
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  }
+
+  it('declares the translate-agent name constant', () => {
+    expect(source).toContain("const TRANSLATE_AGENT_NAME = 'translate-agent'");
+  });
+
+  it('dispatches the translate-agent (without it no worker joins the room)', () => {
+    const body = getFnBody();
+    expect(body).toContain('createDispatchOnce(');
+    expect(body).toContain('agentName: TRANSLATE_AGENT_NAME');
+  });
+
+  it('embeds the interpreter direction the agent reads (src_lang / tgt_lang)', () => {
+    const body = getFnBody();
+    expect(body).toContain('src_lang: sourceLanguage');
+    expect(body).toContain('tgt_lang: targetLanguage');
+  });
+
+  it('embeds the conversation id so the agent persists turns to the right row', () => {
+    const body = getFnBody();
+    expect(body).toMatch(/conversation_id:\s*conversationId/);
+  });
+
+  it('uses the dedicated translate LiveKit creds', () => {
+    const body = getFnBody();
+    expect(body).toContain("getRequiredEnv('LIVEKIT_TRANSLATE_API_KEY')");
+    expect(body).toContain("getRequiredEnv('LIVEKIT_TRANSLATE_API_SECRET')");
+    expect(body).toContain("getRequiredEnv('LIVEKIT_TRANSLATE_WS_URL')");
+  });
+});

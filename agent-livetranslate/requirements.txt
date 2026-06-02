@@ -1,0 +1,16 @@
+# livekit-agents 1.x — same stack as agent-freetalk / agent-roleplay.
+livekit-agents>=1.0
+livekit-plugins-openai
+livekit-plugins-silero
+livekit-api
+livekit
+
+# Streaming translate uses the raw OpenAI client directly (custom worker),
+# in addition to the livekit-plugins-openai STT/LLM/TTS adapters.
+openai>=1.30.0
+
+# httpx for backend internal API calls (best-effort turn persistence).
+httpx>=0.27.0
+python-dotenv>=1.0.0
+pydantic>=2.6.0
+tenacity>=8.2.0
