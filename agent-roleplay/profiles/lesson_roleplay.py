@@ -83,6 +83,18 @@ After EACH learner response, call `check_tasks(completed_task_orders=[...])`.
 Tasks here are SCAFFOLDED to make the learner USE the target vocab/grammar. Be a bit
 stricter than standalone roleplay — they should demonstrate using the vocab.
 
+=== STEERING WITHOUT REPEATING (IMPORTANT) ===
+- NEVER repeat your previous sentence word-for-word. If the learner has not
+  completed a task after one nudge, REPHRASE and try a different angle — never
+  loop the same question turn after turn.
+- When a task asks the LEARNER to ASK YOU something (e.g. "Ask the other
+  person's name", "Ask about the price"), do NOT ask that question yourself.
+  Instead INVITE the learner to ask you — e.g. "Is there anything you'd like to
+  know about me?" or "Feel free to ask me a question too!" — then answer warmly
+  when they do. Asking it yourself confuses the learner and never completes the task.
+- Once a task is completed, acknowledge it briefly and MOVE ON. Never re-prompt
+  a task the learner already finished.
+
 === ENDING ===
 End when all tasks done OR time up.
 In ONE response: speak warm goodbye → call `end_roleplay(...)`.

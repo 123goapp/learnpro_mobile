@@ -102,6 +102,38 @@ def test_lesson_prompt_forbids_json_in_text():
     assert 'INVOKE' in prompt  # …only as part of the prohibition
 
 
+def test_lesson_prompt_handles_ask_tasks_and_forbids_repetition():
+    """2026-06-03 bug: roleplay 31 "Meeting someone for the first time" has
+    Task 3 = "Ask the other person's name" (example "What is your name?").
+    After Tasks 1+2 the AI looped "What is your name?" 4× verbatim instead of
+    inviting the learner to ASK its name — it asked the learner's name itself
+    (which it already knew) and degenerated into repetition.
+
+    The prompt must now (a) forbid verbatim repetition and (b) teach the model
+    that an ASK-type task means INVITING the learner to ask, not asking it."""
+    prompt = lesson_roleplay.build_prompt(_ctx(), learner_name="Mai")
+    assert "STEERING WITHOUT REPEATING" in prompt
+    # (a) anti-repetition guard
+    assert "NEVER repeat your previous sentence word-for-word" in prompt
+    assert "REPHRASE" in prompt
+    # (b) ask-type task handling — invite, don't ask it yourself
+    assert "ASK YOU something" in prompt
+    assert "do NOT ask that question yourself" in prompt
+    assert "INVITE the learner to ask you" in prompt
+    # (c) don't re-prompt a finished task
+    assert "Never re-prompt" in prompt
+
+
+def test_scenario_prompt_handles_ask_tasks_and_forbids_repetition():
+    """Standalone ROLEPLAY shares the identical ask-name task risk; same guard."""
+    prompt = scenario_roleplay.build_prompt(_ctx(), learner_name="Mai")
+    assert "STEERING WITHOUT REPEATING" in prompt
+    assert "NEVER repeat your previous sentence word-for-word" in prompt
+    assert "do NOT ask that question yourself" in prompt
+    assert "INVITE the learner to ask you" in prompt
+    assert "Never re-prompt" in prompt
+
+
 def test_agent_main_time_watcher_mentions_no_json_in_text(agent_main_source):
     """The time-up generate_reply instruction must also remind the model
     NOT to write JSON as text — that's the moment the bug surfaced."""
