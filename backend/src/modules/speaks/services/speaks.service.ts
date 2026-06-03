@@ -21,6 +21,7 @@ import { SpeakWordHistory } from '../entities/speak-word-history.entity';
 import { Speak, TypeGoalSpeak, TypeSpeak } from '../entities/speak.entity';
 import { SpeakStep, SpeakStepContents } from '../entities/step.entity';
 import { buildSpeakGoals, resolveSpeakGoalBucket } from './speak-level-goal.util';
+import { computeSpeakStats, isLessonInLevelScope } from './speak-stats.util';
 import { ISpeakProgressSnapshot } from '../interfaces/speak-progress.interface';
 import { IRootSpeak } from '../interfaces/speak.interface';
 
@@ -120,36 +121,59 @@ export class SpeaksService {
         );
       }
 
+      // 2026-06-03: the Speak summary ("Tổng cộng / Đã hoàn thành / Còn lại") must
+      // count WORDS/ITEMS but ONLY within the lessons the user has unlocked
+      // (level in [1, maxLevel]), consistent with the per-lesson completionStatus
+      // gate below. Previously it summed ALL six levels and counted learnedWordIds
+      // from above-level lessons, so "Đã hoàn thành" was wrong (e.g. an A1 user
+      // showed 3 learned from a level-3 lesson against a 1200-item all-levels total).
+      const statsLessons = speaks.map((speak) => {
+        const sLessonId = this.resolveLessonId(speak);
+        return {
+          lessonId: sLessonId,
+          speakLevel: Number(speak.levelSpeak?.name ?? 0),
+          totalItems:
+            (totalWordsByLesson.get(sLessonId) ?? 0) + (totalSentencesByLesson.get(sLessonId) ?? 0),
+          learnedWordIds: progressByLesson.get(sLessonId)?.learnedWordIds ?? [],
+        };
+      });
+      const inScopeLessonIds = new Set<number>(
+        statsLessons
+          .filter((l) => isLessonInLevelScope(l.speakLevel, maxLevel))
+          .map((l) => l.lessonId),
+      );
+
+      const { totalWordsDone, totalWordsCompleted, totalWordsRemaining } = computeSpeakStats(
+        statsLessons,
+        maxLevel,
+      );
+
+      // workedWords is kept for API completeness (the FE only declares it). Scope it
+      // to unlocked lessons too so its completionStatus flags stay consistent with
+      // the summary above.
       const learnedWordIds = new Set<number>();
-      for (const progress of progressList) {
-        for (const id of progress.learnedWordIds ?? []) {
+      for (const l of statsLessons) {
+        if (!inScopeLessonIds.has(l.lessonId)) continue;
+        for (const id of l.learnedWordIds ?? []) {
           learnedWordIds.add(id);
         }
       }
-
       const evaluatedWordIds = new Set<number>();
-      const lessonIds = new Set<number>(speaks.map((s) => this.resolveLessonId(s)));
       for (const h of speakHistories) {
-        if (typeof h.wordId === 'number' && typeof h.lessonId === 'number') {
-          if (lessonIds.has(h.lessonId)) {
-            evaluatedWordIds.add(h.wordId);
-          }
+        if (
+          typeof h.wordId === 'number' &&
+          typeof h.lessonId === 'number' &&
+          inScopeLessonIds.has(h.lessonId)
+        ) {
+          evaluatedWordIds.add(h.wordId);
         }
       }
-
       const workedWordIds = new Set<number>([...learnedWordIds, ...evaluatedWordIds]);
       const workedWords = Array.from(workedWordIds).map((id) => ({
         wordId: id,
         text: speakContentMap.get(id)?.content ?? null,
         completionStatus: learnedWordIds.has(id),
       }));
-
-      const totalWordsAll =
-        Array.from(totalWordsByLesson.values()).reduce((s, v) => s + v, 0) +
-        Array.from(totalSentencesByLesson.values()).reduce((s, v) => s + v, 0);
-
-      const totalWordsCompleted = workedWords.filter((w) => w.completionStatus).length;
-      const totalWordsRemaining = Math.max(0, totalWordsAll - totalWordsCompleted);
 
       const speaksSummary = speaks.map((speak) => {
         const lessonId = this.resolveLessonId(speak);
@@ -208,7 +232,7 @@ export class SpeaksService {
       return {
         goals,
         summary: {
-          totalWordsDone: totalWordsAll,
+          totalWordsDone,
           totalWordsCompleted,
           totalWordsRemaining,
         },
