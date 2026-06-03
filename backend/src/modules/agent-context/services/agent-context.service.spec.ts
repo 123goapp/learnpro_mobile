@@ -165,3 +165,61 @@ describe('AgentContextService.getFreetalkContext — contract for Python worker'
     expect(ctrl).toContain('@UseGuards(InternalAgentGuard)');
   });
 });
+
+/**
+ * Regression for the Learning-screen (Tab 1) tutor-greeting bug
+ * (2026-06-03): user changes the tutor, but the LearnPath agent still
+ * greets as the default "LINA". Root cause: `getLearningContext` never
+ * resolved the selected tutor, so the Python agent had no name to use.
+ * These tests lock the ADD-only `tutor` block + the
+ * `users.selected_character_id` → Character resolution into
+ * `getLearningContext`, mirroring the working `getFreetalkContext` path.
+ */
+describe('AgentContextService.getLearningContext — selected tutor resolution', () => {
+  const SERVICE_PATH = path.join(__dirname, 'agent-context.service.ts');
+  let source = '';
+
+  beforeAll(() => {
+    source = fs.readFileSync(SERVICE_PATH, 'utf8');
+  });
+
+  function getMethodSource(name: string): string {
+    const startIdx = source.indexOf(`async ${name}(`);
+    expect(startIdx).toBeGreaterThan(0);
+    const tail = source.slice(startIdx);
+    const endMatch = tail.match(/\n {2}}\n/);
+    expect(endMatch).not.toBeNull();
+    const raw = tail.slice(0, endMatch!.index! + 4);
+    return raw
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  }
+
+  it('resolves the selected tutor via users.selectedCharacterId (no hardcoded default)', () => {
+    const m = getMethodSource('getLearningContext');
+    expect(m).toContain('user.selectedCharacterId');
+    expect(m).toContain('this.characterRepo.findOne');
+  });
+
+  it('returns a `tutor` block exposing name + persona fields for the agent prompt', () => {
+    const m = getMethodSource('getLearningContext');
+    // Must surface a `tutor` block keyed off the resolved Character.
+    expect(m).toMatch(/tutor:\s*tutor\s*\?/);
+    for (const field of [
+      'name: tutor.name',
+      'personality:',
+      'introMessage:',
+      'voiceIntro:',
+      'responseLanguage:',
+    ]) {
+      expect(m).toContain(field);
+    }
+  });
+
+  it('tutor is null when the user has not selected one (agent falls back to LINA)', () => {
+    const m = getMethodSource('getLearningContext');
+    // The ternary ends with `: null` so the response shape stays stable
+    // and the agent can default to "LINA" on the Python side.
+    expect(m).toMatch(/tutor:\s*tutor\s*\?[\s\S]*?:\s*null/);
+  });
+});

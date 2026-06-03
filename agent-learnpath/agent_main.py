@@ -595,6 +595,54 @@ async def entrypoint(ctx: JobContext) -> None:
     native_language = user_block.get("nativeLanguage") or "vi"
     learner_name = md.get("learnerName") or user_block.get("name") or ""
 
+    # ── Selected tutor identity ───────────────────────────────────────
+    # The user can CHANGE the tutor (Character) before entering the
+    # Learning screen. The backend resolves the selected tutor via
+    # `users.selected_character_id` and returns it as `tutor` in the
+    # learning context (mirroring the Freetalk agent). Use that name +
+    # personality for the system prompt and the greeting. Fall back to
+    # "LINA" only when no tutor is selected / the field is absent — this
+    # keeps old sessions working. Bug 2026-06-03: the greeting hardcoded
+    # "LINA" and ignored the selected tutor.
+    tutor_block = lesson_ctx.get("tutor") or {}
+    tutor_name = (tutor_block.get("name") or "").strip() or "LINA"
+    _tutor_personality_raw = tutor_block.get("personality") or []
+    if isinstance(_tutor_personality_raw, list):
+        tutor_personality = ", ".join(
+            str(p).strip() for p in _tutor_personality_raw if str(p).strip()
+        )
+    else:
+        tutor_personality = str(_tutor_personality_raw).strip()
+
+    # ── Tutor GREETING language ───────────────────────────────────────
+    # The tutor (Character) has a configured response language
+    # (`Character.responseLanguage`, enum EN/ES/FR/DE/TH) that the user
+    # can change (e.g. set the tutor to English). The kickoff GREETING
+    # must be spoken in THAT language. Previously the greeting was always
+    # instructed in the learner's `native_language` (e.g. Vietnamese), so
+    # even when the tutor was set to English it greeted in Vietnamese, and
+    # the resume branch additionally hardcoded the Vietnamese phrase
+    # "Chào mừng quay lại!". Fall back to `native_language` only when no
+    # tutor / no responseLanguage is present (keeps old behavior).
+    # Bug 2026-06-03 (LearnPath resume greeting ignored tutor language).
+    _RESPONSE_LANG_NAMES = {
+        "EN": "tiếng Anh (English)",
+        "ES": "tiếng Tây Ban Nha (Spanish)",
+        "FR": "tiếng Pháp (French)",
+        "DE": "tiếng Đức (German)",
+        "TH": "tiếng Thái (Thai)",
+    }
+    _WELCOME_BACK_BY_LANG = {
+        "EN": "Welcome back!",
+        "ES": "¡Bienvenido de nuevo!",
+        "FR": "Bon retour !",
+        "DE": "Willkommen zurück!",
+        "TH": "ยินดีต้อนรับกลับมา!",
+    }
+    _tutor_resp_lang = str(tutor_block.get("responseLanguage") or "").strip().upper()
+    greeting_language = _RESPONSE_LANG_NAMES.get(_tutor_resp_lang, native_language)
+    welcome_back_phrase = _WELCOME_BACK_BY_LANG.get(_tutor_resp_lang, "Chào mừng quay lại!")
+
     db_cfg = DbConfig(
         host=cfg.db_host,
         port=cfg.db_port,
@@ -626,8 +674,8 @@ async def entrypoint(ctx: JobContext) -> None:
     instructions = build_system_prompt(
         lesson_for_prompt,
         native_language,
-        tutor_name="LINA",
-        tutor_personality="",
+        tutor_name=tutor_name,
+        tutor_personality=tutor_personality,
         learner_name=learner_name,
         resume_from_step=resume_step,
     )
@@ -1060,14 +1108,19 @@ async def entrypoint(ctx: JobContext) -> None:
         # The percent gives the LLM concrete context so it doesn't
         # re-introduce the lesson topic.
         pct = int(sess_state.state.percent)
+        # The welcome-back phrase + greeting language follow the SELECTED
+        # tutor's responseLanguage (`welcome_back_phrase`/`greeting_language`
+        # resolved above). Default (no tutor) stays the Vietnamese
+        # "Chào mừng quay lại!" so the original resume behavior is preserved.
         initial_instructions = (
             f"NGỮ CẢNH: Học viên{learner_addr} đang QUAY LẠI bài học "
             f"'{lesson_name}' (đã hoàn thành {pct}%, đang dở ở {label}). "
             f"\n\n"
             f"PHẢI LÀM ĐÚNG 2 BƯỚC SAU, KHÔNG THÊM BỚT:\n"
-            f"1. Câu đầu tiên BẮT BUỘC bắt đầu bằng nguyên văn: "
-            f"\"Chào mừng quay lại!\" (chính xác 4 từ này, bằng {native_language}). "
-            f"Có thể thêm tên học viên hoặc 1 câu khuyến khích NGẮN sau đó.\n"
+            f"1. Câu đầu tiên BẮT BUỘC là lời chào mừng quay lại, nói bằng "
+            f"{greeting_language}, nguyên văn: \"{welcome_back_phrase}\". "
+            f"Có thể thêm tên học viên hoặc 1 câu khuyến khích NGẮN sau đó "
+            f"(cũng bằng {greeting_language}).\n"
             f"2. Tiếp tục NGAY {label} đang dở. ĐỪNG chào lại từ đầu, "
             f"ĐỪNG giới thiệu lại bài học, ĐỪNG hỏi 'sẵn sàng chưa'.\n"
             f"\n"
@@ -1076,7 +1129,7 @@ async def entrypoint(ctx: JobContext) -> None:
     else:
         initial_instructions = (
             f"Bắt đầu bài học NGAY BÂY GIỜ. Chào học viên{learner_addr} bằng "
-            f"{native_language} và giới thiệu tên LINA cùng tên bài học "
+            f"{greeting_language} và giới thiệu tên {tutor_name} cùng tên bài học "
             f"'{lesson_name}'. Sau đó hỏi học viên đã sẵn sàng học chưa. "
             f"Giữ ngắn gọn (2-3 câu)."
         )
@@ -1098,10 +1151,23 @@ async def entrypoint(ctx: JobContext) -> None:
     except Exception as e:  # noqa: BLE001
         log.warning("[kickoff] generate_reply failed (%s) — falling back to say()", e)
         try:
-            fallback = (
-                f"Xin chào{learner_addr}! Mình là LINA, hôm nay chúng ta sẽ "
-                f"học bài '{lesson_name}'. Bạn sẵn sàng bắt đầu chưa?"
-            )
+            # Honor the tutor's response language for the spoken fallback too.
+            # Keep the Vietnamese default ("Mình là {tutor_name},") so the
+            # tutor-name regression lock stays valid; localize EN explicitly
+            # (the language users switch to most). Other languages fall back
+            # to the Vietnamese greeting (rare path — generate_reply normally
+            # handles greeting in `greeting_language`).
+            if _tutor_resp_lang == "EN":
+                _en_addr = f" {learner_name}" if learner_name else ""
+                fallback = (
+                    f"Hello{_en_addr}! I'm {tutor_name}. Today we'll study "
+                    f"'{lesson_name}'. Are you ready to begin?"
+                )
+            else:
+                fallback = (
+                    f"Xin chào{learner_addr}! Mình là {tutor_name}, hôm nay chúng ta sẽ "
+                    f"học bài '{lesson_name}'. Bạn sẵn sàng bắt đầu chưa?"
+                )
             session.say(fallback, allow_interruptions=True)
             log.info("[kickoff] say() fallback scheduled")
         except Exception as e2:  # noqa: BLE001
