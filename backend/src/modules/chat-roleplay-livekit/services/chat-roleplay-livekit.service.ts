@@ -50,9 +50,15 @@ export class ChatRoleplayLivekitService {
     if (completionStatus) {
       const rewardAmount =
         history.roleplay?.typeLearning === TypeRoleplayLearning.LEARNING ? undefined : 30;
-      await this.coinService.applyBySource(
+      // ✅ Bug 3: grant the roleplay-completion reward exactly once per
+      // user+lesson. The `noNewTasks` guard above already blocks re-sends of the
+      // same tasks, but resultLesson() can reset a lesson's tasks/status, after
+      // which a re-completion would re-grant; the idempotency key makes the
+      // reward exactly-once regardless of how the result screen is re-hit.
+      await this.coinService.applyBySourceOnce(
         userId,
         CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+        `complete_roleplay:${userId}:${lessonId}`,
         rewardAmount,
       );
     }
