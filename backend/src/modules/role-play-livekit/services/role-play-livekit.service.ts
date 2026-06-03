@@ -96,9 +96,23 @@ export class RoleplayLivekitService {
       const histories = await this.historyService.getHistoryManyIds(userId, roleplayIds);
       for (const history of histories) {
         if (progressByRoleplayId.has(history.roleplayId)) continue;
+        // A genuinely completed roleplay ALWAYS leaves progress_roleplay_livekit
+        // child rows behind (every user/AI turn the agent persisted), so
+        // `hasChatProgress` is true for completed sessions too. Treating any
+        // chat-progress as "in progress" therefore clobbered a real
+        // completionStatus=true back to false on the home read — the user
+        // finished 3/3 but Home showed "not completed" until a later re-enter
+        // wiped the progress rows (resetProgress) and finally surfaced the flag.
+        // Fix: NEVER override a row already marked completed. Only fall back to
+        // the "in progress → false" signal when the row is NOT completed.
+        const isCompleted = history.completionStatus === true;
         const hasChatProgress = (history.progressRoleplay?.length ?? 0) > 0;
         progressByRoleplayId.set(history.roleplayId, {
-          completionStatus: hasChatProgress ? false : (history.completionStatus ?? null),
+          completionStatus: isCompleted
+            ? true
+            : hasChatProgress
+              ? false
+              : (history.completionStatus ?? null),
           completionPercentage: history.completionPercentage ?? 0,
           completedTaskOrders: new Set(history.tasks ?? []),
         });
