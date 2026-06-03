@@ -34,13 +34,17 @@ import {
   calculateFluencyScore,
   calculateGrammarScore,
   calculateGrammarTab1Score,
+  calculateOverallFromDimensions,
   calculatePronunciationScore,
   calculateTab1Score,
   calculateVocabAccuracy,
   calculateVocabularyScore,
+  clusterSessionSignals,
   evaluatePronunciationByMode,
+  foldSessionEMA,
   mappingLevel,
   PronunciationAssessmentResult,
+  SessionSignal,
 } from '@share/utils/evalution.utils';
 import { toIntDeep } from '@share/utils/format-int.utils';
 import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
@@ -1517,6 +1521,58 @@ Requirements:
   }
 
   /**
+   * Fold one pronunciation SOURCE's per-utterance history into a single EMA
+   * value (PRD §6.1, alpha=0.3) using time-cluster sessions. Per-utterance rows
+   * of the same lesson within `gapMs` (default 30 min) collapse into ONE session
+   * (averaged), so a long practice burst contributes exactly one EMA step —
+   * never letting a single session dominate, nor letting a late-day burst get
+   * diluted by the day's earlier mistakes (the "end-of-day dilution" failure
+   * mode of day-grouping). Stateless / idempotent: re-folds the full history on
+   * every refresh, so the per-utterance `refresh-user-summary` calls converge to
+   * the same number regardless of how many times they fire.
+   */
+  private foldPaSourceEMA(
+    rows: EvaluationHistory[],
+    type: EvaluationTypeEnum,
+    pick: 'pron' | 'fluency' | 'prosody',
+  ): number {
+    const signals = clusterSessionSignals(
+      rows
+        .filter((r) => r.evaluationType === type)
+        .map((r) => ({
+          partition: `${type}|${r.lessonId ?? 'na'}`,
+          t: new Date(r.createdAt).getTime(),
+          value: extractPaAvg(r)[pick],
+        })),
+    );
+    return foldSessionEMA(signals);
+  }
+
+  /**
+   * Fold the LiveKit roleplay agent's holistic per-session scores
+   * (`history_roleplay_livekit.summaryFeedback.{grammar_score|vocab_score|comm_score}`)
+   * into a single EMA value. Each row IS one true roleplay session, so no
+   * time-cluster is needed — one row = one EMA step. Preserves the Bug-B fix
+   * (prefer summaryFeedback over the always-0 `evaluation_histories.gpt_eval`),
+   * now smoothed across sessions instead of taking only the latest.
+   */
+  private foldRoleplayFeedbackEMA(
+    rpHistories: HistoryRoleplayLivekit[],
+    key: 'grammar_score' | 'vocab_score' | 'comm_score',
+  ): number {
+    const signals: SessionSignal[] = [];
+    for (const h of rpHistories) {
+      const v = this.getFeedbackScore(
+        (h.summaryFeedback ?? null) as Record<string, unknown> | null,
+        key,
+      );
+      if (v === null) continue;
+      signals.push({ t: new Date(h.updatedAt).getTime(), value: v });
+    }
+    return foldSessionEMA(signals);
+  }
+
+  /**
    * Trigger a refresh of `user_evaluation_summaries` for a user — the
    * source-of-truth for the Home-screen skill scores. The LiveKit
    * roleplay/learnpath agents write `evaluation_histories` via direct SQL
@@ -1631,11 +1687,19 @@ Requirements:
       },
     });
 
-    const overallScore = this.calculateWeightedTabScore({
-      learningScore,
-      speakScore: speakPa.pron,
-      roleplayScore: roleplayPa.pron,
-    });
+    // D1: per-lesson overall also uses the PRD §6.5 5-dimension blend
+    // (normalized over present dimensions). Dimensions here stay point-in-time —
+    // EMA smoothing is scoped to the per-USER summary only. Was
+    // calculateWeightedTabScore (learning/speak/roleplay pronunciation only).
+    const overallScore = Math.round(
+      calculateOverallFromDimensions({
+        pronunciation,
+        fluency,
+        vocabulary,
+        grammar: grammarDimension,
+        communication,
+      }),
+    );
 
     const mappedLevel = mappingLevel(overallScore);
 
@@ -1799,65 +1863,62 @@ Requirements:
 
     const speak = otherMap.get(EvaluationTypeEnum.SPEAK);
     const roleplay = otherMap.get(EvaluationTypeEnum.ROLEPLAY);
+    // DEMO (post-Survey Demo Learning) is kept ONLY as a latest-source pointer
+    // (latest_sources.demoHistoryId) for traceability — it is intentionally NOT
+    // folded into any score dimension (2026-06-03 rule).
     const demo = otherMap.get(EvaluationTypeEnum.DEMO);
 
     const learningMetrics = await this.computeLearningMetricsByHistory(userId);
     const vocabAccuracy = learningMetrics.vocabAccuracy;
     const grammarScore = learningMetrics.grammarTab1Score;
-    const learningScore =
-      learningMetrics.totals.vocab || learningMetrics.totals.grammar || learningMetrics.totals.blank
-        ? learningMetrics.tab1Score
-        : null;
-    const speakPa = extractPaAvg(speak);
-    const roleplayPa = extractPaAvg(roleplay);
-    const demoPa = extractPaAvg(demo);
+    // ── D2: per-skill EMA (PRD §6.1, alpha=0.3) over the user's full history ──
+    // Instead of the latest-utterance snapshot, each skill SOURCE is folded over
+    // its session history. Standalone PA sources (SPEAK / ROLEPLAY) use
+    // time-cluster sessions (gap > 30 min = new session); the LiveKit roleplay
+    // holistic scores use one-row-per-session. Each session = ONE EMA step, so a
+    // long burst neither dominates nor gets diluted. §6.2 cross-source weights
+    // are preserved by feeding each EMA'd source through the same
+    // calculate{Pronunciation,Fluency,Grammar,Communication}Score helpers.
+    //
+    // 2026-06-03 (rule): the post-Survey "Demo Learning" (EvaluationTypeEnum.DEMO)
+    // is an onboarding placement try and MUST NOT count toward the score, so the
+    // Standalone_Speak source (which DEMO used to feed) is intentionally dropped
+    // from Pronunciation / Fluency here.
+    const speakPronEMA = this.foldPaSourceEMA(others, EvaluationTypeEnum.SPEAK, 'pron');
+    const speakFluencyEMA = this.foldPaSourceEMA(others, EvaluationTypeEnum.SPEAK, 'fluency');
+    const speakProsodyEMA = this.foldPaSourceEMA(others, EvaluationTypeEnum.SPEAK, 'prosody');
+    const roleplayPronEMA = this.foldPaSourceEMA(others, EvaluationTypeEnum.ROLEPLAY, 'pron');
+    const roleplayFluencyEMA = this.foldPaSourceEMA(others, EvaluationTypeEnum.ROLEPLAY, 'fluency');
+    const roleplayProsodyEMA = this.foldPaSourceEMA(others, EvaluationTypeEnum.ROLEPLAY, 'prosody');
+
     const pronunciation = calculatePronunciationScore({
-      LP_Tab2_Speak: { pron_score: speakPa.pron },
-      Standalone_Speak: { pron_score: demoPa.pron },
-      Standalone_RolePlay: { pa_avg: { pron_score: roleplayPa.pron } },
+      LP_Tab2_Speak: { pron_score: speakPronEMA },
+      Standalone_RolePlay: { pa_avg: { pron_score: roleplayPronEMA } },
     });
 
     const fluency = calculateFluencyScore({
-      LP_Tab2_Speak: { fluency_score: speakPa.fluency, prosody_score: speakPa.prosody },
-      Standalone_Speak: { fluency_score: demoPa.fluency, prosody_score: demoPa.prosody },
-      Standalone_RolePlay: { pa_avg: { fluency_score: roleplayPa.fluency } },
+      LP_Tab2_Speak: { fluency_score: speakFluencyEMA, prosody_score: speakProsodyEMA },
+      Standalone_RolePlay: { pa_avg: { fluency_score: roleplayFluencyEMA } },
     });
 
-    // 2026-06-03 fix (Home score=0): prefer the LiveKit roleplay agent's
-    // persisted summaryFeedback for grammar/vocab/comm (the agent NEVER writes
-    // evaluation_histories.gpt_eval, so the legacy path always yielded 0). For
-    // the per-user summary we use the latest summaryFeedback across ALL of
-    // this user's roleplay sessions.
-    const latestRpHistoryUser = await this.dataSource
+    // 2026-06-03 fix (Home score=0) + D2: grammar/vocab/comm come from the
+    // LiveKit roleplay agent's per-session summaryFeedback (it NEVER writes
+    // evaluation_histories.gpt_eval). Was: latest session only. Now: EMA-folded
+    // across ALL of this user's roleplay sessions (one row = one true session).
+    const rpHistoriesUser = await this.dataSource
       .getRepository(HistoryRoleplayLivekit)
-      .findOne({ where: { userId }, order: { updatedAt: 'DESC' } });
-    const rpFeedbackUser = (latestRpHistoryUser?.summaryFeedback ?? null) as Record<
-      string,
-      unknown
-    > | null;
-    const summaryGrammarUser = this.getFeedbackScore(rpFeedbackUser, 'grammar_score');
-    const summaryVocabUser = this.getFeedbackScore(rpFeedbackUser, 'vocab_score');
-    const summaryCommUser = this.getFeedbackScore(rpFeedbackUser, 'comm_score');
+      .find({ where: { userId }, order: { updatedAt: 'ASC' } });
+    const roleplayGrammarScore = this.foldRoleplayFeedbackEMA(rpHistoriesUser, 'grammar_score');
+    const roleplayVocabScore = this.foldRoleplayFeedbackEMA(rpHistoriesUser, 'vocab_score');
+    const roleplayCommScore = this.foldRoleplayFeedbackEMA(rpHistoriesUser, 'comm_score');
 
+    // Tab1 vocab accuracy is cumulative first-try mastery (an aggregate, not a
+    // per-session signal) → keep the aggregate; fall back to the roleplay EMA
+    // vocab signal only when the user has no Tab1 data yet.
     const vocabFromTab1User = calculateVocabularyScore({
       LP_Tab1: { vocab_accuracy: vocabAccuracy },
     });
-    const vocabulary = vocabFromTab1User > 0 ? vocabFromTab1User : (summaryVocabUser ?? 0);
-
-    const gptGrammarFromEvalUser =
-      (
-        (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
-          grammar_score?: number;
-        }
-      )?.grammar_score ?? 0;
-    const gptCommFromEvalUser =
-      (
-        (roleplay?.evaluationResult as Record<string, unknown>)?.gpt_eval as {
-          comm_score?: number;
-        }
-      )?.comm_score ?? 0;
-    const roleplayGrammarScore = summaryGrammarUser ?? gptGrammarFromEvalUser;
-    const roleplayCommScore = summaryCommUser ?? gptCommFromEvalUser;
+    const vocabulary = vocabFromTab1User > 0 ? vocabFromTab1User : roleplayVocabScore;
 
     const grammarDimension = calculateGrammarScore({
       LP_Tab1: { grammar_tab1_score: grammarScore },
@@ -1874,19 +1935,28 @@ Requirements:
     const communication = calculateCommunicationScore({
       LP_Tab3_Conversation: {
         gpt_eval: { comm_score: roleplayCommScore },
-        pa_avg: { prosody_score: roleplayPa.prosody },
+        pa_avg: { prosody_score: roleplayProsodyEMA },
       },
       Standalone_RolePlay: {
         gpt_eval: { comm_score: roleplayCommScore },
-        pa_avg: { prosody_score: roleplayPa.prosody },
+        pa_avg: { prosody_score: roleplayProsodyEMA },
       },
     });
 
-    const overallScore = this.calculateWeightedTabScore({
-      learningScore,
-      speakScore: speakPa.pron,
-      roleplayScore: roleplayPa.pron,
-    });
+    // ── D1: Overall = PRD §6.5 5-dimension blend ──────────────────────────
+    // Pron×0.25 + Fluency×0.25 + Vocab×0.20 + Grammar×0.20 + Comm×0.10,
+    // normalized over the dimensions that have data. Replaces the legacy
+    // tab-weighted formula (calculateWeightedTabScore) which only blended
+    // learning/speak/roleplay PRONUNCIATION and ignored grammar/vocab/comm.
+    const overallScore = Math.round(
+      calculateOverallFromDimensions({
+        pronunciation,
+        fluency,
+        vocabulary,
+        grammar: grammarDimension,
+        communication,
+      }),
+    );
 
     const mappedLevel = mappingLevel(overallScore);
 

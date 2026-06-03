@@ -372,7 +372,11 @@ export class ProfileService {
         level: currentLevel,
         evaluation: {
           ...toIntDeep(evaluation),
-          totalScoreCurrent: 91,
+          // 2026-06-03: was hardcoded `91` (a stale placeholder equal to
+          // levelMaxScoreRange[C1]) which made the Home total score always
+          // read 91 regardless of the user's real progress. Use the real
+          // snapshot value from getEvaluationSnapshot (user_evaluation_summaries.total_score).
+          totalScoreCurrent: Math.round(Number(evaluation?.totalScoreCurrent ?? 0)),
           progresLevel: this.clampPercent(
             this.clampPercent(
               (Number(evaluation?.totalScoreCurrent ?? 0) /

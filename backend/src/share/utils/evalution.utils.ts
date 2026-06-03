@@ -716,13 +716,133 @@ export function calculateCommunicationScore(input: {
 }
 
 //#4. Công thức điểm tổng kết (Overall Score)
-//Điểm tổng hợp theo TAB: Overall = Learning × 0.40 + Speak × 0.35 + Roleplay × 0.25
+//Điểm tổng hợp theo TAB (LEGACY — giữ lại cho tương thích, KHÔNG còn dùng cho
+//Overall): Overall = Learning × 0.40 + Speak × 0.35 + Roleplay × 0.25
 export function calculateOverallScore(input: {
   Learning: number;
   Speak: number;
   Roleplay: number;
 }): number {
   return input.Learning * 0.4 + input.Speak * 0.35 + input.Roleplay * 0.25;
+}
+
+//#4b. Overall Score theo 5 SKILL DIMENSION (PRD §6.5):
+//Overall = Pron×0.25 + Fluency×0.25 + Vocab×0.20 + Grammar×0.20 + Comm×0.10
+//
+//Khác PRD nguyên văn ở 1 điểm: dimension = 0 (do user CHƯA luyện tab tương ứng)
+//được coi là "thiếu nguồn" và normalize lại trọng số trên các dimension > 0 —
+//đồng bộ với tinh thần §6.2 ("không tính 0 cho nguồn thiếu") và §9.2 ("skill = 0
+//do chưa có nguồn"). Nhờ vậy user mới chỉ luyện 1 phần không bị tổng điểm tụt
+//oan. Khi đủ cả 5 dimension > 0, công thức rút về đúng §6.5.
+export function calculateOverallFromDimensions(dims: {
+  pronunciation?: number;
+  fluency?: number;
+  vocabulary?: number;
+  grammar?: number;
+  communication?: number;
+}): number {
+  return normalizeWeighted([
+    { value: dims.pronunciation, weight: 0.25, missingIfZero: true },
+    { value: dims.fluency, weight: 0.25, missingIfZero: true },
+    { value: dims.vocabulary, weight: 0.2, missingIfZero: true },
+    { value: dims.grammar, weight: 0.2, missingIfZero: true },
+    { value: dims.communication, weight: 0.1, missingIfZero: true },
+  ]);
+}
+
+//#4c. EMA theo PHIÊN (PRD §6.1, alpha = 0.3) — bản idempotent.
+//
+//PRD muốn EMA cập nhật "sau mỗi phiên" (Skill(t) = 0.3·new + 0.7·prev, lần đầu =
+//new). Nhưng schema chỉ có row per-utterance và endpoint refresh được gọi sau MỖI
+//utterance — nếu blend trực tiếp vào giá trị đã lưu thì trong 1 phiên điểm sẽ hội
+//tụ về chính phiên đó (mất tác dụng "70% lịch sử"). Vì vậy ta KHÔNG lưu trạng thái
+//EMA; thay vào đó mỗi lần tính lại sẽ FOLD toàn bộ chuỗi phiên theo thứ tự thời
+//gian. Kết quả idempotent: gọi refresh bao nhiêu lần cũng ra cùng một số.
+export interface SessionSignal {
+  t: number; // epoch ms — để sắp xếp các phiên theo thời gian
+  value: number; // new_signal của phiên (0–100)
+}
+
+// Fold EMA: acc khởi tạo = phiên đầu tiên, rồi acc = 0.3·new + 0.7·acc cho từng
+// phiên kế tiếp. Trả 0 nếu không có phiên hợp lệ.
+export function foldSessionEMA(signals: SessionSignal[]): number {
+  const sorted = signals
+    .filter((s) => typeof s.value === 'number' && !Number.isNaN(s.value))
+    .sort((a, b) => a.t - b.t);
+  if (sorted.length === 0) return 0;
+  let acc = initializeSkillEMA(sorted[0].value); // lần đầu = new_signal
+  for (let i = 1; i < sorted.length; i++) {
+    acc = updateSkillEMA(sorted[i].value, acc); // 0.3·new + 0.7·prev
+  }
+  return acc;
+}
+
+// Gom các row cùng `key` (vd: `${type}|${lessonId}|${ngày}`) thành 1 tín hiệu/phiên
+// = trung bình các row trong phiên; `t` = thời điểm sớm nhất của phiên. Bỏ qua
+// value null/không hợp lệ.
+export function groupSessionSignals(
+  rows: Array<{ key: string; t: number; value?: number | null }>,
+): SessionSignal[] {
+  const map = new Map<string, { t: number; sum: number; n: number }>();
+  for (const r of rows) {
+    if (typeof r.value !== 'number' || Number.isNaN(r.value)) continue;
+    const cur = map.get(r.key);
+    if (cur) {
+      cur.sum += r.value;
+      cur.n += 1;
+      cur.t = Math.min(cur.t, r.t);
+    } else {
+      map.set(r.key, { t: r.t, sum: r.value, n: 1 });
+    }
+  }
+  return Array.from(map.values()).map((g) => ({ t: g.t, value: g.sum / g.n }));
+}
+
+// Gom các row thành PHIÊN theo "cụm thời gian" (time-cluster). Trong cùng một
+// `partition` (vd `${type}|${lessonId}`) các row được sắp theo thời gian; hai
+// row liền kề cách nhau <= `gapMs` thuộc CÙNG một phiên, vượt quá thì mở phiên
+// mới. Mỗi phiên = trung bình `value` các row trong cụm, `t` = thời điểm sớm
+// nhất. So với gom-theo-ngày: một buổi luyện chiều không bị trung bình chung với
+// buổi sáng, nên tiến bộ trong buổi được phản ánh là một bước EMA riêng thay vì
+// bị "pha loãng cuối ngày". Vẫn idempotent (chỉ phụ thuộc dữ liệu).
+export function clusterSessionSignals(
+  rows: Array<{ partition: string; t: number; value?: number | null }>,
+  gapMs = 30 * 60 * 1000,
+): SessionSignal[] {
+  const byPartition = new Map<string, Array<{ t: number; value: number }>>();
+  for (const r of rows) {
+    if (typeof r.value !== 'number' || Number.isNaN(r.value)) continue;
+    const arr = byPartition.get(r.partition);
+    if (arr) arr.push({ t: r.t, value: r.value });
+    else byPartition.set(r.partition, [{ t: r.t, value: r.value }]);
+  }
+
+  const sessions: SessionSignal[] = [];
+  for (const arr of byPartition.values()) {
+    arr.sort((a, b) => a.t - b.t);
+    let bucket: Array<{ t: number; value: number }> = [];
+    let lastT = Number.NEGATIVE_INFINITY;
+    const flush = () => {
+      if (bucket.length === 0) return;
+      const sum = bucket.reduce((s, x) => s + x.value, 0);
+      sessions.push({ t: bucket[0].t, value: sum / bucket.length });
+      bucket = [];
+    };
+    for (const item of arr) {
+      if (bucket.length > 0 && item.t - lastT > gapMs) flush();
+      bucket.push(item);
+      lastT = item.t;
+    }
+    flush();
+  }
+  return sessions;
+}
+
+// Khoá ngày (YYYY-MM-DD) từ timestamp — dùng để gom phiên theo (lesson|type|ngày).
+export function dayKey(value: Date | string | number | null | undefined): string {
+  if (value === null || value === undefined) return 'na';
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? 'na' : date.toISOString().slice(0, 10);
 }
 
 //hệ thống sẽ ánh xạ (mapping) sang CEFR Level (từ Pre-A1 đến C2) để người dùng biết trình độ thực tế của mình

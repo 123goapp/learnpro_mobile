@@ -73,21 +73,20 @@ describe('EvaluationService — home-skill refresh (2026-06-03 regression)', () 
 
   // ── Bug (B): prefer summaryFeedback in BOTH summary updaters ───────────
 
-  it('updateOverallUserSummary fetches HistoryRoleplayLivekit + prefers summaryFeedback', () => {
+  it('updateOverallUserSummary fetches ALL HistoryRoleplayLivekit + folds summaryFeedback via EMA', () => {
     const region = sliceFn('private async updateOverallUserSummary(');
     expect(region).toContain('this.dataSource');
     expect(region).toContain('getRepository(HistoryRoleplayLivekit)');
     expect(region).toMatch(/where:\s*{\s*userId\s*}/);
-    expect(region).toMatch(/order:\s*{\s*updatedAt:\s*'DESC'\s*}/);
-    expect(region).toContain("getFeedbackScore(rpFeedbackUser, 'grammar_score')");
-    expect(region).toContain("getFeedbackScore(rpFeedbackUser, 'vocab_score')");
-    expect(region).toContain("getFeedbackScore(rpFeedbackUser, 'comm_score')");
-    // ?? fallback to gpt_eval kept for legacy REST-saved rows.
-    expect(region).toMatch(/summaryGrammarUser\s*\?\?\s*gptGrammarFromEvalUser/);
-    expect(region).toMatch(/summaryCommUser\s*\?\?\s*gptCommFromEvalUser/);
-    // Vocab prefers LP_Tab1 when positive (more granular), falls back to summary.
+    // 2026-06-03 (D2): fold ALL sessions chronologically (ASC), not the latest only.
+    expect(region).toMatch(/order:\s*{\s*updatedAt:\s*'ASC'\s*}/);
+    // grammar/vocab/comm still come from summaryFeedback (Bug-B), now EMA-folded.
+    expect(region).toContain("foldRoleplayFeedbackEMA(rpHistoriesUser, 'grammar_score')");
+    expect(region).toContain("foldRoleplayFeedbackEMA(rpHistoriesUser, 'vocab_score')");
+    expect(region).toContain("foldRoleplayFeedbackEMA(rpHistoriesUser, 'comm_score')");
+    // Vocab prefers LP_Tab1 when positive (cumulative mastery), else roleplay EMA.
     expect(region).toMatch(
-      /vocabFromTab1User\s*>\s*0\s*\?\s*vocabFromTab1User\s*:\s*\(summaryVocabUser\s*\?\?\s*0\)/,
+      /vocabFromTab1User\s*>\s*0\s*\?\s*vocabFromTab1User\s*:\s*roleplayVocabScore/,
     );
   });
 
