@@ -154,11 +154,24 @@ export class CoinService {
     return existing > 0;
   }
 
+  /**
+   * Returns true when a transaction carrying this idempotency key already
+   * exists. Used to make one-time grants safe against re-hits.
+   */
+  private async hasTransactionWithKey(idempotencyKey: string) {
+    const existing = await this.txRepo
+      .createQueryBuilder('tx')
+      .where('tx.idempotencyKey = :idempotencyKey', { idempotencyKey })
+      .getCount();
+    return existing > 0;
+  }
+
   async applyBySource(
     userId: string,
     source: CoinTransactionSource,
     amountOverride?: number,
     dedupeWindowMs?: number,
+    idempotencyKey?: string,
   ) {
     const amount = this.resolveAmount(source, amountOverride);
 
@@ -169,6 +182,16 @@ export class CoinService {
         const balance = Number(user?.balance ?? 0);
         return { balance, rank: this.getRank(balance) };
       }
+    }
+
+    // ✅ Bug 3: idempotent grant. If a transaction with this key already exists
+    // (the result screen was re-hit on open/close/re-open), do NOT touch the
+    // balance — just echo the current value. This keeps one-time completion
+    // rewards exactly-once and prevents the balance from drifting by ±reward.
+    if (idempotencyKey && (await this.hasTransactionWithKey(idempotencyKey))) {
+      const user = await this.userRepo.findOne({ where: { id: userId }, select: ['balance'] });
+      const balance = Number(user?.balance ?? 0);
+      return { balance, rank: this.getRank(balance) };
     }
 
     const queryRunner = this.dataSource.createQueryRunner();
@@ -197,6 +220,7 @@ export class CoinService {
           amount,
           type: amount >= 0 ? CoinTransactionType.CREDIT : CoinTransactionType.DEBIT,
           source,
+          idempotencyKey: idempotencyKey ?? null,
         }),
       );
 
@@ -205,10 +229,41 @@ export class CoinService {
       return { balance: nextBalance, rank: this.getRank(nextBalance) };
     } catch (err) {
       await queryRunner.rollbackTransaction();
+      // ✅ Bug 3: a concurrent first grant may have inserted the same key
+      // between our pre-check and commit (the partial UNIQUE index rejects the
+      // second insert). Treat that as a successful no-op idempotent grant
+      // rather than surfacing a DB error.
+      if (idempotencyKey && this.isUniqueViolation(err)) {
+        const user = await this.userRepo.findOne({ where: { id: userId }, select: ['balance'] });
+        const balance = Number(user?.balance ?? 0);
+        return { balance, rank: this.getRank(balance) };
+      }
       throw err;
     } finally {
       await queryRunner.release();
     }
+  }
+
+  /**
+   * Grant a one-time reward keyed by `idempotencyKey`. Repeated calls with the
+   * same key never change the balance again. Thin wrapper over `applyBySource`
+   * so all completion call sites share the same exactly-once semantics.
+   */
+  async applyBySourceOnce(
+    userId: string,
+    source: CoinTransactionSource,
+    idempotencyKey: string,
+    amountOverride?: number,
+  ) {
+    return this.applyBySource(userId, source, amountOverride, undefined, idempotencyKey);
+  }
+
+  private isUniqueViolation(err: unknown): boolean {
+    // Postgres unique_violation = 23505 (driver surfaces it on `code`/`driverError`).
+    const code =
+      (err as { code?: string })?.code ??
+      (err as { driverError?: { code?: string } })?.driverError?.code;
+    return code === '23505';
   }
 
   async addCoins(userId: string, amount: number, source: CoinTransactionSource) {

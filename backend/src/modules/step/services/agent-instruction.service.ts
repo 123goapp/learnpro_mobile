@@ -149,7 +149,15 @@ export class AgentInstructionService {
 
     if (!next) {
       this.logger.log("Haven't any step and Completed Lesson");
-      await this.coinService.applyBySource(userId, CoinTransactionSource.COMPLETE_LESSON_LEARN);
+      // ✅ Bug 3: grant the learn-completion reward exactly once per user+lesson.
+      // The agent re-polls this endpoint after the lesson is already complete
+      // (and the user can re-open/close the result screen), so without the
+      // idempotency key the +5 reward was re-applied / drifted the balance.
+      await this.coinService.applyBySourceOnce(
+        userId,
+        CoinTransactionSource.COMPLETE_LESSON_LEARN,
+        `complete_learn:${userId}:${lessonId}`,
+      );
       return {
         instruction: this.buildCompletedInstruction(
           lessonContent,

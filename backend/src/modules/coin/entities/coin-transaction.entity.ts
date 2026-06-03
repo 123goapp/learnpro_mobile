@@ -51,6 +51,13 @@ export class CoinTransaction {
   @Column({ type: 'enum', enum: CoinTransactionSource, enumName: 'coin_tx_source_enum' })
   source: CoinTransactionSource;
 
+  // ✅ Bug 3: optional idempotency key. When set (e.g. lesson-scoped completion
+  // rewards) a UNIQUE partial index guarantees the grant is recorded at most
+  // once, so re-hitting a result screen cannot re-apply the reward. NULL for all
+  // legacy / non-idempotent transactions (spends, daily login, etc.).
+  @Column({ name: 'idempotency_key', type: 'varchar', length: 255, nullable: true })
+  idempotencyKey?: string | null;
+
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 }

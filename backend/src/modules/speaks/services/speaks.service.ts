@@ -464,7 +464,14 @@ export class SpeaksService {
 
     const saved = await this.progressRepo.save(progress);
     if (saved.completionPercentage === 100) {
-      await this.coinService.applyBySource(userId, CoinTransactionSource.COMPLETE_LESSON_SPEAK);
+      // ✅ Bug 3: grant the speak-completion reward exactly once per user+lesson.
+      // confirmNextWord re-saves at 100% on every subsequent word/replay, so
+      // without the idempotency key the +5 reward was re-applied each time.
+      await this.coinService.applyBySourceOnce(
+        userId,
+        CoinTransactionSource.COMPLETE_LESSON_SPEAK,
+        `complete_speak:${userId}:${lessonId}`,
+      );
     }
     await this.speakWordHistoryRepo.save(
       this.speakWordHistoryRepo.create({
