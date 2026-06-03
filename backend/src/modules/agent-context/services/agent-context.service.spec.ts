@@ -321,3 +321,167 @@ describe('ProfileService.updatePreferences — responseLanguage persistence', ()
     expect(dto).toContain('@IsOptional()');
   });
 });
+
+/**
+ * Demo Learning ("Học thử") — getDemoContext (2026-06-03).
+ *
+ * The `agent-learndemo` worker (registered as `demo-agent`) dispatches with
+ * only `{userId, level, native_language}` in job metadata — there is NO
+ * lessonId and NO goal. So getDemoContext must resolve the single trial
+ * lesson from the user's Survey choices:
+ *   - CEFR level ← profiles.currentLevel ?? profiles.level (numeric → CEFR)
+ *   - goal       ← surveys.achievement[0] mapped to a demo goal label
+ * then look up the unique (cefrLevel, goal) row in `demo_lessons`.
+ *
+ * Product decision: NO silent guessing. Any unresolvable input → a clear
+ * thrown error (data-safe) rather than teaching the wrong material.
+ *
+ * Source-pattern tests (no DI bootstrap) — same approach as above.
+ */
+describe('AgentContextService.getDemoContext — survey-resolved trial lesson', () => {
+  const SERVICE_PATH = path.join(__dirname, 'agent-context.service.ts');
+  let source = '';
+
+  beforeAll(() => {
+    source = fs.readFileSync(SERVICE_PATH, 'utf8');
+  });
+
+  function getMethodSource(name: string): string {
+    const startIdx = source.indexOf(`async ${name}(`);
+    expect(startIdx).toBeGreaterThan(0);
+    const tail = source.slice(startIdx);
+    const endMatch = tail.match(/\n {2}}\n/);
+    expect(endMatch).not.toBeNull();
+    const raw = tail.slice(0, endMatch!.index! + 4);
+    return raw
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  }
+
+  it('maps all FIVE survey achievements to their demo goal labels', () => {
+    /*
+     * The Excel grid keys on these five labels. If a mapping disappears
+     * the corresponding learner cohort gets a hard error on "Học thử"
+     * instead of their trial lesson. Lock the full table.
+     */
+    for (const [achievement, goal] of [
+      ['Career & Work', 'Workplace Communication'],
+      ['Travel & Living Abroad', 'Travel'],
+      ['Exams & Academic', 'Academic'],
+      ['Confidence & Fluency', 'Self-Development'],
+      ['Daily Conversation', 'General / Other'],
+    ]) {
+      expect(source).toContain(`'${achievement}': '${goal}'`);
+    }
+  });
+
+  it('maps every numeric Level (A1..C2) to a CEFR code', () => {
+    /*
+     * profiles.level is the numeric Level enum (1..6). The demo grid keys
+     * on CEFR codes. Lock the switch so a renamed enum can't silently drop
+     * a level into the `default → null → throw` branch.
+     */
+    const start = source.indexOf('mapLevelToCefr(');
+    expect(start).toBeGreaterThan(0);
+    const m = source.slice(start, source.indexOf('mapAchievementToGoal('));
+    for (const code of ['A1', 'A2', 'B1', 'B2', 'C1', 'C2']) {
+      expect(m).toContain(`return LevelName.${code}`);
+    }
+    // No silent guess: unknown level → null (caller throws).
+    expect(m).toMatch(/default:\s*[\s\S]*?return null/);
+  });
+
+  it('resolves the goal from the FIRST survey achievement', () => {
+    const m = getMethodSource('getDemoContext');
+    expect(m).toContain('survey.achievement[0]');
+    expect(m).toContain('this.mapAchievementToGoal(');
+  });
+
+  it('resolves CEFR from currentLevel first, then level (placement wins)', () => {
+    const m = getMethodSource('getDemoContext');
+    expect(m).toMatch(/profile\.currentLevel\s*\?\?\s*profile\.level/);
+    expect(m).toContain('this.mapLevelToCefr(');
+  });
+
+  it('looks up the demo lesson by the unique (cefrLevel, goal) pair', () => {
+    const m = getMethodSource('getDemoContext');
+    expect(m).toMatch(/this\.demoLessonRepo\.findOne\(\{\s*where:\s*\{\s*cefrLevel,\s*goal\s*\}/);
+  });
+
+  it('THROWS (no silent guess) when profile / survey / goal / lesson missing', () => {
+    /*
+     * Decision 2026-06-03 ("Hỏi/Báo lỗi"): every unresolvable branch must
+     * throw a clear error so the agent surfaces a real problem instead of
+     * teaching arbitrary content. Lock all four throw sites.
+     */
+    const m = getMethodSource('getDemoContext');
+    expect(m).toMatch(/if\s*\(!profile\)\s*\{[\s\S]*?throw new NotFoundException/);
+    expect(m).toMatch(/if\s*\(!survey\)\s*\{[\s\S]*?throw new NotFoundException/);
+    expect(m).toMatch(/if\s*\(!cefrLevel\)\s*\{[\s\S]*?throw new BadRequestException/);
+    expect(m).toMatch(/if\s*\(!goal\)\s*\{[\s\S]*?throw new BadRequestException/);
+    expect(m).toMatch(/if\s*\(!demo\)\s*\{[\s\S]*?throw new NotFoundException/);
+  });
+
+  it('returns a `demo` block with phrase + all teaching variables', () => {
+    /*
+     * The DemoLearn 5-step prompt injects these variables ({{phrase}},
+     * {{meaning}}, {{situation}}, {{keywords}}, {{grammar}}, {{expansion}},
+     * {{hook}}). Losing any key leaves an empty slot in the prompt.
+     */
+    const m = getMethodSource('getDemoContext');
+    expect(m).toMatch(/demo:\s*\{[\s\S]*?phrase:\s*demo\.phrase/);
+    for (const field of [
+      'cefrLevel:',
+      'goal:',
+      'topic:',
+      'title:',
+      'meaning:',
+      'situation:',
+      'keywords:',
+      'grammar:',
+      'expansion:',
+      'hook:',
+    ]) {
+      expect(m).toContain(field);
+    }
+  });
+
+  it('user block surfaces responseLanguage defaulting to nativeLanguage', () => {
+    const m = getMethodSource('getDemoContext');
+    expect(m).toMatch(
+      /responseLanguage:\s*profile\.responseLanguage\?\.trim\(\)\s*\|\|\s*profile\.nativeLanguage\?\.trim\(\)\s*\|\|\s*['"]vi['"]/,
+    );
+    // The resolved CEFR + goal ride back so the worker can render {{level}}.
+    expect(m).toMatch(/level:\s*cefrLevel/);
+    expect(m).toMatch(/goal,/);
+  });
+
+  it('resolves the selected tutor (no hardcoded persona)', () => {
+    const m = getMethodSource('getDemoContext');
+    expect(m).toContain('user?.selectedCharacterId');
+    expect(m).toContain('this.characterRepo.findOne');
+    // tutor null-safe so the agent defaults to "Nova".
+    expect(m).toMatch(/tutor:\s*tutor\s*\?[\s\S]*?:\s*null/);
+  });
+
+  it('controller exposes the internal GET /demo route behind the guard', () => {
+    const CONTROLLER_PATH = path.join(
+      __dirname,
+      '..',
+      'controllers',
+      'agent-context.controller.ts',
+    );
+    const ctrl = fs.readFileSync(CONTROLLER_PATH, 'utf8');
+    expect(ctrl).toContain("@Get('demo')");
+    expect(ctrl).toContain('getDemoContext');
+    expect(ctrl).toContain('@UseGuards(InternalAgentGuard)');
+  });
+
+  it('module registers the Survey + DemoLesson repositories', () => {
+    const MODULE_PATH = path.join(__dirname, '..', 'agent-context.module.ts');
+    const mod = fs.readFileSync(MODULE_PATH, 'utf8');
+    expect(mod).toContain('Survey');
+    expect(mod).toContain('DemoLesson');
+    expect(mod).toMatch(/forFeature\(\[[\s\S]*?DemoLesson[\s\S]*?\]\)/);
+  });
+});

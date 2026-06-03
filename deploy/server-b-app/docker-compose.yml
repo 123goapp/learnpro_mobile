@@ -1,7 +1,8 @@
 version: "3.9"
 
 # Server B — LearnPro_Agent+Backend_Demo (69.164.245.153)
-# Chạy: postgres + redis + backend + agent-learnpath + agent-roleplay.
+# Chạy: postgres + redis + backend + agent-learnpath + agent-roleplay
+#        + agent-learndemo + agent-freetalk + agent-livetranslate + translate-service.
 # Postgres chạy LOCAL (DB riêng learn_pro, volume pgdata). Backend + agents
 # trỏ về service "postgres" nội bộ (DATABASE_HOST=postgres trong .env).
 # Đã tách khỏi DB ngoài 153.75.226.165 (DB đó hay bị snapshot-restore đè,
@@ -94,6 +95,34 @@ services:
       context: ../../agent-roleplay
       dockerfile: Dockerfile
     container_name: linaoi-agent-roleplay
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    env_file:
+      - ../../.env
+    environment:
+      LIVEKIT_URL: ws://69.164.245.138:7880
+      BACKEND_BASE_URL: http://backend:3000
+      DB_HOST: ${DATABASE_HOST}
+      DB_PORT: ${DATABASE_PORT}
+      DB_NAME: ${DATABASE_NAME}
+      DB_USER: ${DATABASE_USERNAME}
+      DB_PASSWORD: ${DATABASE_PASSWORD}
+
+  # Demo Learning agent ("Học thử", registered with agent_name=demo-agent).
+  # Backend's generateTokenDemo dispatches THIS name right after Survey. It
+  # resolves the trial lesson from the user's Survey via the internal
+  # agent-context endpoint (by userId only — no lessonId), then persists DEMO
+  # pronunciation rows (lesson_id=0, mode UNSCRIPTED) that getDemoResult reads.
+  # Needs DB env like agent-learnpath (writes evaluation_histories directly).
+  agent-learndemo:
+    build:
+      context: ../../agent-learndemo
+      dockerfile: Dockerfile
+    container_name: linaoi-agent-learndemo
     restart: unless-stopped
     depends_on:
       postgres:

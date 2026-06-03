@@ -10,11 +10,13 @@ import { Character } from '@modules/character/entities/character.entity';
 import { FreetalkHistory } from '@modules/freetalk/entities/freetalk-history.entity';
 import { ProgressFreetalk } from '@modules/freetalk/entities/progress-freetalk.entity';
 import { FreetalkModule } from '@modules/freetalk/freetalk.module';
+import { Survey } from '@modules/survey/entities/survey.entity';
 
 import { AgentContextController } from './controllers/agent-context.controller';
 import { AgentContextService } from './services/agent-context.service';
 import { LearningContentCurated } from './entities/learning-content-curated.entity';
 import { RoleplayCurated } from './entities/roleplay-curated.entity';
+import { DemoLesson } from './entities/demo-lesson.entity';
 
 @Module({
   imports: [
@@ -29,6 +31,8 @@ import { RoleplayCurated } from './entities/roleplay-curated.entity';
       ProgressFreetalk,
       LearningContentCurated,
       RoleplayCurated,
+      Survey,
+      DemoLesson,
     ]),
     // FreetalkService cung cấp summarizeLatest (cached) cho agent context.
     // forwardRef vì FreetalkModule cũng có thể tham chiếu lại agent-context

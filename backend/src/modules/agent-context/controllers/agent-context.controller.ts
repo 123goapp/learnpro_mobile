@@ -33,6 +33,27 @@ export class AgentContextController {
     );
   }
 
+  /**
+   * Demo Learning ("Học thử") — used by the `agent-learndemo` Python worker
+   * (registered as `demo-agent`) on entrypoint. There is NO lessonId: the
+   * worker resolves the single trial lesson from the user's Survey choices
+   * (CEFR level + first achievement → goal). Returns the demo content +
+   * user (native/response language, name, resolved level/goal) + selected
+   * tutor so the worker renders its 5-step prompt in one round-trip.
+   *
+   * `userId` is required (the demo token dispatches with only userId in job
+   * metadata). Throws a clear error when the (level, goal) can't be resolved
+   * — no silent guessing.
+   */
+  @Get('demo')
+  @ApiOperation({
+    summary:
+      'Get demo learning context (trial lesson resolved from survey level + goal)',
+  })
+  async getDemoContext(@Query('userId') userId: string) {
+    return this.agentContextService.getDemoContext(userId);
+  }
+
   @Get('roleplay/:roleplayId')
   @ApiOperation({ summary: 'Get roleplay context (raw + curated + parent lesson) for a roleplay' })
   async getRoleplayContext(

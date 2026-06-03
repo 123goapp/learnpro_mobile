@@ -1,6 +1,12 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
+
+import { Level, LevelName } from '../../../common/enums/level.enum';
 
 import { LearningLesson } from '@modules/learning/entities/lesson.entity';
 import { LessonBundle } from '@modules/lessons/entities/lesson-bundle.entity';
@@ -16,8 +22,11 @@ import {
 import { ProgressFreetalk } from '@modules/freetalk/entities/progress-freetalk.entity';
 import { FreetalkService } from '@modules/freetalk/services/freetalk.service';
 
+import { Survey } from '@modules/survey/entities/survey.entity';
+
 import { LearningContentCurated } from '../entities/learning-content-curated.entity';
 import { RoleplayCurated } from '../entities/roleplay-curated.entity';
+import { DemoLesson } from '../entities/demo-lesson.entity';
 
 /**
  * Service nội bộ phục vụ riêng cho LiveKit agent.
@@ -47,6 +56,10 @@ export class AgentContextService {
     private readonly learningCuratedRepo: Repository<LearningContentCurated>,
     @InjectRepository(RoleplayCurated)
     private readonly roleplayCuratedRepo: Repository<RoleplayCurated>,
+    @InjectRepository(Survey)
+    private readonly surveyRepo: Repository<Survey>,
+    @InjectRepository(DemoLesson)
+    private readonly demoLessonRepo: Repository<DemoLesson>,
     private readonly freetalkService: FreetalkService,
     private readonly dataSource: DataSource,
   ) {}
@@ -388,6 +401,185 @@ export class AgentContextService {
         user: FreetalkUserType.USER,
         ai: FreetalkUserType.AI,
       },
+    };
+  }
+
+  // ── Demo Learning ("Học thử") ──────────────────────────────────────────
+  //
+  // FE values for `surveys.achievement[]` (the goal the learner picked at
+  // onboarding) → the `goal` label used by the `demo_lessons` grid. The
+  // Excel content (25 rows = 5 CEFR × 5 goals) keys on these five labels.
+  // Decision 2026-06-03: NO silent guessing. If we can't map a goal or find
+  // a matching (level, goal) row we throw a clear error (data-safe) instead
+  // of teaching the wrong material.
+  private static readonly GOAL_LABEL_BY_ACHIEVEMENT: Readonly<
+    Record<string, string>
+  > = {
+    'Career & Work': 'Workplace Communication',
+    'Travel & Living Abroad': 'Travel',
+    'Exams & Academic': 'Academic',
+    'Confidence & Fluency': 'Self-Development',
+    'Daily Conversation': 'General / Other',
+  };
+
+  /** Map a numeric `profiles.level` (Level enum 1..6) to its CEFR code. */
+  private mapLevelToCefr(level?: Level | null): string | null {
+    switch (level) {
+      case Level.A1:
+        return LevelName.A1;
+      case Level.A2:
+        return LevelName.A2;
+      case Level.B1:
+        return LevelName.B1;
+      case Level.B2:
+        return LevelName.B2;
+      case Level.C1:
+        return LevelName.C1;
+      case Level.C2:
+        return LevelName.C2;
+      default:
+        return null;
+    }
+  }
+
+  /**
+   * Map the learner's first survey achievement to a demo `goal` label.
+   * Returns null when the achievement isn't one of the five known values.
+   */
+  private mapAchievementToGoal(achievement?: string | null): string | null {
+    if (!achievement) return null;
+    const key = achievement.trim();
+    return AgentContextService.GOAL_LABEL_BY_ACHIEVEMENT[key] ?? null;
+  }
+
+  /**
+   * Demo Learning agent context.
+   *
+   * Resolves the single trial lesson for a user from their Survey choices:
+   *   - CEFR level  ← `profiles.currentLevel ?? profiles.level` (numeric → CEFR)
+   *   - goal        ← `surveys.achievement[0]` mapped to a demo goal label
+   * then looks up the matching `demo_lessons` row (unique on level+goal).
+   *
+   * Unlike `getLearningContext` there is NO lessonId — the worker dispatches
+   * `demo-agent` with only `{userId, level, native_language}` in metadata, so
+   * we resolve everything from `userId` here. The token endpoint hardcodes
+   * `lessonId: 0`; the demo never touches the `learning_lesson` table.
+   *
+   * Throws (data-safe, per the "Hỏi/Báo lỗi" decision) when:
+   *   - the user has no profile / no survey,
+   *   - the level can't be mapped to a CEFR code,
+   *   - the achievement can't be mapped to a known goal, or
+   *   - no `demo_lessons` row exists for that (level, goal).
+   *
+   * Auth: reached only via `@Controller('internal/agent-context')` behind
+   * `InternalAgentGuard` (header `X-Internal-Key`). FE iOS never calls it.
+   */
+  async getDemoContext(userId: string) {
+    if (!userId || !userId.trim()) {
+      throw new BadRequestException('userId is required for demo context');
+    }
+
+    const [profile, survey] = await Promise.all([
+      this.profileRepo.findOne({ where: { userId } }),
+      this.surveyRepo.findOne({ where: { userId } }),
+    ]);
+
+    if (!profile) {
+      throw new NotFoundException(`Profile for user ${userId} not found`);
+    }
+    if (!survey) {
+      throw new NotFoundException(
+        `Survey for user ${userId} not found — cannot resolve demo goal`,
+      );
+    }
+
+    const cefrLevel = this.mapLevelToCefr(
+      profile.currentLevel ?? profile.level,
+    );
+    if (!cefrLevel) {
+      throw new BadRequestException(
+        `Cannot map level "${profile.currentLevel ?? profile.level}" to a CEFR code for demo`,
+      );
+    }
+
+    const firstAchievement = Array.isArray(survey.achievement)
+      ? survey.achievement[0]
+      : null;
+    const goal = this.mapAchievementToGoal(firstAchievement);
+    if (!goal) {
+      throw new BadRequestException(
+        `Cannot map survey achievement "${firstAchievement ?? ''}" to a demo goal`,
+      );
+    }
+
+    const demo = await this.demoLessonRepo.findOne({
+      where: { cefrLevel, goal },
+    });
+    if (!demo) {
+      throw new NotFoundException(
+        `No demo lesson found for level "${cefrLevel}" + goal "${goal}"`,
+      );
+    }
+
+    // Resolve the SELECTED tutor (Character) so the demo greeting uses the
+    // user's chosen persona, mirroring getLearningContext. Falls back to null
+    // → agent defaults to "Nova" (the DemoLearn prompt default tutor).
+    let tutor: Character | null = null;
+    const user = await this.userRepo.findOne({ where: { id: userId } });
+    if (user?.selectedCharacterId) {
+      tutor = await this.characterRepo.findOne({
+        where: { id: user.selectedCharacterId },
+      });
+    }
+
+    return {
+      demo: {
+        id: demo.id,
+        cefrLevel: demo.cefrLevel,
+        goal: demo.goal,
+        topic: demo.topic ?? null,
+        title: demo.title ?? null,
+        // The English sentence the learner practises ({{phrase}}).
+        phrase: demo.phrase,
+        meaning: demo.meaning ?? null,
+        situation: demo.situation ?? null,
+        keywords: demo.keywords ?? null,
+        grammar: demo.grammar ?? null,
+        // {{expansion}} — a related variation suggested in Step 5.
+        expansion: demo.expansion ?? null,
+        hook: demo.hook ?? null,
+      },
+      user: {
+        userId: profile.userId,
+        name: profile.name?.trim() || user?.name?.trim() || '',
+        // TRANSLATION language (dịch nghĩa từ vựng tiếng Anh).
+        nativeLanguage: profile.nativeLanguage ?? 'vi',
+        // Tutor SPEAKING/TEACHING language; defaults to nativeLanguage.
+        responseLanguage:
+          profile.responseLanguage?.trim() ||
+          profile.nativeLanguage?.trim() ||
+          'vi',
+        // The resolved CEFR code the demo grid used ({{level}}).
+        level: cefrLevel,
+        goal,
+      },
+      tutor: tutor
+        ? {
+            id: tutor.id,
+            name: tutor.name,
+            personality: tutor.personality ?? [],
+            speed: tutor.speed,
+            countryCode: tutor.countryCode,
+            gender: tutor.gender,
+            introMessage: tutor.introMessage ?? '',
+            voiceIntro: tutor.voiceIntro ?? '',
+            responseLanguage: tutor.responseLanguage,
+            responseMode: tutor.responseMode,
+            responseLength: tutor.responseLength,
+            feedbackStyle: tutor.feedbackStyle,
+            avatar: tutor.avatar ?? '',
+          }
+        : null,
     };
   }
 }

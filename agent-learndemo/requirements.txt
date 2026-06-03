@@ -1,0 +1,29 @@
+# livekit-agents 1.x — Agent + AgentSession API (matches linaoi-demo).
+# Provides: RoomInputOptions(text_input_cb=...) for keyboard input,
+# RoomOutputOptions(sync_transcription=True) for word-level text/voice sync,
+# @function_tool decorator, MultilingualModel turn detector, endpointing
+# delay knobs, interruption gating. All these replace fragile manual hacks
+# we had on 0.12.x (paced streaming, lk.chat custom handler).
+livekit-agents>=1.0
+livekit-plugins-openai
+livekit-plugins-silero
+livekit-plugins-turn-detector
+# Self-hosted in-process noise suppression (DTLN / ONNX, ~4MB model bundled).
+# LiveKit's own BVC noise_cancellation requires LiveKit Cloud — we self-host
+# LiveKit on Server A, so we use DTLN which runs locally in the agent process.
+livekit-plugins-dtln
+livekit-api
+livekit
+
+openai>=1.30.0
+azure-cognitiveservices-speech>=1.40.0
+
+psycopg[binary]>=3.1.18
+redis>=5.0.0
+httpx>=0.27.0
+python-dotenv>=1.0.0
+pydantic>=2.6.0
+tenacity>=8.2.0
+
+# Language detection (lightweight fallback when STT doesn't return a language)
+lingua-language-detector>=2.0.2
