@@ -13,13 +13,14 @@ import { CacheKeyRegistry } from 'src/common/cache/cache-key.registry';
 import { CacheTtlRegistry } from 'src/common/cache/cache-ttl.registry';
 import { CacheService } from 'src/common/cache/cache.service';
 import { FolderItemType } from 'src/common/enums/folder-item-type.enum';
-import { Level } from 'src/common/enums/level.enum';
+import { Level, resolveLevelDisplayName } from 'src/common/enums/level.enum';
 import { DataSource, Repository } from 'typeorm';
 import { SpeakDetailQueryDto, SpeakQueryDTO } from '../dto/speak-response.dto';
 import { ProgressSpeak } from '../entities/progress-speak.entity';
 import { SpeakWordHistory } from '../entities/speak-word-history.entity';
 import { Speak, TypeGoalSpeak, TypeSpeak } from '../entities/speak.entity';
 import { SpeakStep, SpeakStepContents } from '../entities/step.entity';
+import { buildSpeakGoals, resolveSpeakGoalBucket } from './speak-level-goal.util';
 import { ISpeakProgressSnapshot } from '../interfaces/speak-progress.interface';
 import { IRootSpeak } from '../interfaces/speak.interface';
 
@@ -168,15 +169,30 @@ export class SpeaksService {
               : (progress?.completionStatus ?? false)
             : null;
 
+        // 2026-06-03: the iOS Speak screen buckets each lesson into a filter tab by
+        // matching its `typeGoal` against a `goals[]` entry (SpeakService.swift:
+        // `categoryId: $0.typeGoal`). It does NOT read `levelName`. Product wants
+        // the tabs to be LEVELS, so SPEAK lessons surface the English level label
+        // (Beginner..Expert) as `typeGoal`; My Vocab folders keep their own bucket.
+        // Response-only — the DB `typeGoal`/`typeLevel` columns are untouched.
+        const displayLevel = resolveLevelDisplayName(speak.typeLevel, speak.levelSpeak?.name);
+        const goalBucket = resolveSpeakGoalBucket({
+          typeLearning: speak.typeLearning,
+          typeLevel: speak.typeLevel,
+          numericLevelName: speak.levelSpeak?.name,
+          fallbackTypeGoal: speak.typeGoal,
+        });
+
         return {
           id: speak.id,
           name: speak.title,
-          typeGoal: speak.typeGoal,
+          typeGoal: goalBucket,
           order: speak.order,
           totalWords,
           icon: speak.icon ?? null,
           totalSentences,
-          levelName: speak.levelSpeak?.name ?? null,
+          // Kept for API completeness (FE ignores it); same English level label.
+          levelName: displayLevel,
           progress: {
             completionStatus,
             completion: learnedCount,
@@ -185,10 +201,12 @@ export class SpeaksService {
         };
       });
 
-      const levelOrder = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
+      // Filter tabs = My Vocab + the level labels that ACTUALLY have lessons, in
+      // A1->C2 order (only present levels → no dead/empty tabs, "chọn bị trống").
+      const goals = buildSpeakGoals(speaksSummary.map((s) => s.typeGoal));
 
       return {
-        goals: ['My Vocab', ...levelOrder],
+        goals,
         summary: {
           totalWordsDone: totalWordsAll,
           totalWordsCompleted,
