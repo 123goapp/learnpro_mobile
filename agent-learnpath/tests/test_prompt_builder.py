@@ -99,9 +99,11 @@ def test_prompt_fill_blanks_all_listed(sample_lesson_dict):
 
 def test_prompt_native_language_appears_in_teaching_rules(sample_lesson_dict):
     p = _prompt_for(sample_lesson_dict, learner_name="Bach")
-    # Must mention vi enforcement — if this regresses, AI will start
-    # teaching in English instead of native language.
-    assert "native language is: vi" in p
+    # responseLanguage feature (2026-06-03): with no separate tutor language,
+    # response_language defaults to native_language ("vi"), so the tutor still
+    # teaches in vi. If this regresses, AI will start teaching in English.
+    assert "tutor/teaching language is: vi" in p
+    assert "translation language is: vi" in p
     assert "Address them by name occasionally" in p
     assert "Bach" in p
 

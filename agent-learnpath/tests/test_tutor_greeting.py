@@ -77,59 +77,95 @@ def test_system_prompt_call_passes_tutor_variable_not_literal(agent_main_source)
 
 
 def test_kickoff_greeting_interpolates_tutor_name(agent_main_source):
-    # The fresh-greeting instruction + say() fallback must use the
-    # tutor_name variable, NOT a baked-in "giới thiệu tên LINA".
-    assert "giới thiệu tên {tutor_name}" in agent_main_source
-    assert "Mình là {tutor_name}," in agent_main_source
+    # The fresh-greeting instruction + the English say() fallback must use the
+    # tutor_name variable, NOT a baked-in "LINA".
+    assert "introduce yourself as {tutor_name}" in agent_main_source
+    assert "I'm {tutor_name}." in agent_main_source  # English say() fallback
     # And the old hardcoded greeting phrasings must be gone.
-    assert "giới thiệu tên LINA" not in agent_main_source
-    assert "Mình là LINA," not in agent_main_source
+    assert "introduce yourself as LINA" not in agent_main_source
+    assert "I'm LINA." not in agent_main_source
 
 
-# ── Task 2 (2026-06-03): greeting language follows the tutor's ──────────────
-# configured responseLanguage, NOT the learner's native_language.
-#
-# Bug: in the Learning (LearnPath) screen, resuming an in-progress lesson the
-# AI greeted in Vietnamese even though the user had set the tutor's language
-# to English. Root cause: the kickoff greeting was always instructed in
-# `native_language` and the resume branch hardcoded "Chào mừng quay lại!".
+# ── responseLanguage feature (2026-06-03): the TUTOR teaches/greets in ──────
+# `response_language` ("Ngôn ngữ của gia sư"), sourced from
+# profile.responseLanguage and DEFAULTING to native_language when unset.
+# native_language is used ONLY to gloss vocab meaning. This supersedes the
+# earlier fix that tied the greeting to Character.responseLanguage (a fixed
+# catalog enum) — the wrong source.
 
 
-def test_agent_resolves_tutor_response_language(agent_main_source):
-    # The tutor's responseLanguage (Character.responseLanguage) is read and
-    # mapped to a human-readable greeting language with a native_language
-    # fallback when no tutor / no responseLanguage is present.
-    assert 'tutor_block.get("responseLanguage")' in agent_main_source
-    assert "greeting_language" in agent_main_source
-    # The map must cover the enum's English value (the case users switch to).
-    assert '"EN"' in agent_main_source
-    # Fallback to the learner's native_language when there is no tutor lang.
-    assert ".get(_tutor_resp_lang, native_language)" in agent_main_source
+def test_agent_resolves_response_language_from_user_block(agent_main_source):
+    # response_language comes from the user block (profile.responseLanguage,
+    # already resolved/defaulted by the backend), NOT from the tutor/Character.
+    assert 'user_block.get("responseLanguage")' in agent_main_source
+    assert "response_language" in agent_main_source
+    # Falls back to the learner's native_language when no tutor language is set.
+    assert "or native_language" in agent_main_source
+    # The old Character-enum source + per-enum maps must be gone.
+    assert 'tutor_block.get("responseLanguage")' not in agent_main_source
+    assert "_RESPONSE_LANG_NAMES" not in agent_main_source
 
 
-def test_greeting_uses_tutor_language_not_native(agent_main_source):
-    # Both kickoff branches must instruct the greeting in `greeting_language`,
+def test_greeting_uses_response_language_not_native(agent_main_source):
+    # The kickoff prompt is written in ENGLISH (global learners) and instructs
+    # the greeting in `response_language` (the tutor's teaching language),
     # NOT the learner's native_language.
-    assert "bằng {greeting_language}" in agent_main_source
-    # The old "greet in native_language" instruction must be gone from the
-    # kickoff branches (native_language stays only as the fallback value).
-    assert "bằng {native_language}" not in agent_main_source
+    assert "in {response_language}" in agent_main_source
+    # The old greeting_language variable must be gone.
+    assert "{greeting_language}" not in agent_main_source
 
 
-def test_resume_welcome_back_is_language_aware(agent_main_source):
-    # The resume branch must emit the localized welcome-back phrase variable,
-    # while STILL keeping the Vietnamese default literal (regression lock
-    # `test_resume_kickoff_mandates_welcome_back_phrase` depends on it).
-    assert "{welcome_back_phrase}" in agent_main_source
-    # Vietnamese default preserved as the map fallback.
-    assert '"Chào mừng quay lại!"' in agent_main_source
-    # English welcome-back available for an English tutor.
-    assert '"Welcome back!"' in agent_main_source
+def test_resume_welcome_back_is_response_language(agent_main_source):
+    # The resume branch (English-written) must instruct the welcome-back in
+    # response_language so the tutor greets in its configured language.
+    assert "welcome back" in agent_main_source.lower()
+    assert "spoken in {response_language}" in agent_main_source
+    # The old per-enum verbatim welcome-back phrase variable must be gone.
+    assert "{welcome_back_phrase}" not in agent_main_source
 
 
-def test_say_fallback_localizes_english(agent_main_source):
-    # The spoken say() fallback honors EN too, while keeping the Vietnamese
-    # branch (and its "Mình là {tutor_name}," literal) for the default path.
-    assert 'if _tutor_resp_lang == "EN":' in agent_main_source
+def test_say_fallback_is_english_with_tutor_name(agent_main_source):
+    # The static say() fallback can't be localized to a free-form language
+    # string, so it uses a neutral English greeting that preserves tutor_name.
     assert "I'm {tutor_name}." in agent_main_source
-    assert "Mình là {tutor_name}," in agent_main_source
+    # The old per-enum fallback map + the VN default must be gone.
+    assert "_fallback_by_lang" not in agent_main_source
+    assert "Mình là {tutor_name}," not in agent_main_source
+
+
+def test_build_system_prompt_call_passes_response_language(agent_main_source):
+    tree = ast.parse(agent_main_source)
+    found = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "build_system_prompt":
+            kwargs = {kw.arg: kw.value for kw in node.keywords}
+            assert "response_language" in kwargs, (
+                "build_system_prompt must pass response_language"
+            )
+            val = kwargs["response_language"]
+            assert isinstance(val, ast.Name) and val.id == "response_language"
+            found = True
+    assert found, "build_system_prompt(...) call not found in agent_main.py"
+
+
+# ── Behavioral: the prompt builder honors the two-language model ────────────
+
+
+def test_prompt_teaches_in_response_language(sample_lesson_dict):
+    # When a separate tutor language is set, teaching/greeting uses it while
+    # vocab meaning is glossed in native_language.
+    prompt = build_system_prompt(
+        sample_lesson_dict,
+        "English",  # native_language (translation language)
+        response_language="Vietnamese (Tiếng Việt)",
+    )
+    assert "Your tutor/teaching language is: Vietnamese (Tiếng Việt)." in prompt
+    assert "Greet the learner warmly in Vietnamese (Tiếng Việt)." in prompt
+
+
+def test_prompt_response_language_defaults_to_native(sample_lesson_dict):
+    # When no separate tutor language is set, response_language == native_language
+    # (old profiles keep working).
+    prompt = build_system_prompt(sample_lesson_dict, "vi")
+    assert "Your tutor/teaching language is: vi." in prompt
+    assert "Greet the learner warmly in vi." in prompt

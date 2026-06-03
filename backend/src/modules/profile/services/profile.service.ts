@@ -632,6 +632,18 @@ Write the prediction in English. Be specific, warm, and motivating. Do NOT use b
       }
     }
 
+    // Tutor SPEAKING/TEACHING language ("Ngôn ngữ của gia sư"). Persisted on
+    // the profile, distinct from nativeLanguage (translation language).
+    // Additive: only written when the FE sends it; otherwise the tutor
+    // language defaults to nativeLanguage at read time (agent-context).
+    if (payload.responseLanguage) {
+      const profile = await this.profileRepository.findOne({ where: { userId } });
+      if (profile) {
+        profile.responseLanguage = payload.responseLanguage;
+        await this.profileRepository.save(profile);
+      }
+    }
+
     if (user.selectedCharacterId) {
       const ownership = await this.ownershipRepository.findOne({
         where: { userId, characterId: user.selectedCharacterId },
@@ -656,6 +668,7 @@ Write the prediction in English. Be specific, warm, and motivating. Do NOT use b
       data: {
         userId,
         nativeLanguage: payload.nativeLanguage ?? user.nativeLanguage,
+        responseLanguage: payload.responseLanguage,
         responseLength: payload.responseLength,
         feedbackStyle: payload.feedbackStyle,
       },

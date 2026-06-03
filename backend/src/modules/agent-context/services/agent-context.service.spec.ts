@@ -223,3 +223,101 @@ describe('AgentContextService.getLearningContext — selected tutor resolution',
     expect(m).toMatch(/tutor:\s*tutor\s*\?[\s\S]*?:\s*null/);
   });
 });
+
+/**
+ * responseLanguage feature (2026-06-03): the TUTOR teaches/greets in a
+ * separate language ("Ngôn ngữ của gia sư") sourced from
+ * `profile.responseLanguage`, decoupled from `nativeLanguage` (which is the
+ * vocab-meaning translation language). Product rule: when the user has NOT
+ * set a tutor language, `responseLanguage` DEFAULTS to `nativeLanguage` so old
+ * profiles keep working. The Python LearnPath agent reads
+ * `user.responseLanguage` off this context to drive greeting/teaching.
+ */
+describe('AgentContextService.getLearningContext — responseLanguage on user block', () => {
+  const SERVICE_PATH = path.join(__dirname, 'agent-context.service.ts');
+  let source = '';
+
+  beforeAll(() => {
+    source = fs.readFileSync(SERVICE_PATH, 'utf8');
+  });
+
+  function getMethodSource(name: string): string {
+    const startIdx = source.indexOf(`async ${name}(`);
+    expect(startIdx).toBeGreaterThan(0);
+    const tail = source.slice(startIdx);
+    const endMatch = tail.match(/\n {2}}\n/);
+    expect(endMatch).not.toBeNull();
+    const raw = tail.slice(0, endMatch!.index! + 4);
+    return raw
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  }
+
+  it('user block surfaces responseLanguage (the tutor teaching language)', () => {
+    const m = getMethodSource('getLearningContext');
+    // Lock the ADD-only key on the `user` block. If it disappears, the agent
+    // silently reverts to greeting/teaching in nativeLanguage only.
+    expect(m).toContain('responseLanguage:');
+    expect(m).toContain('profile.responseLanguage?.trim()');
+  });
+
+  it('responseLanguage DEFAULTS to nativeLanguage when unset (old profiles work)', () => {
+    const m = getMethodSource('getLearningContext');
+    // The product rule: response language falls back to nativeLanguage, then
+    // to the 'vi' baseline. Lock the full fallback chain.
+    expect(m).toMatch(
+      /responseLanguage:\s*profile\.responseLanguage\?\.trim\(\)\s*\|\|\s*profile\.nativeLanguage\?\.trim\(\)\s*\|\|\s*['"]vi['"]/,
+    );
+  });
+
+  it('nativeLanguage (translation language) stays distinct on the user block', () => {
+    const m = getMethodSource('getLearningContext');
+    // nativeLanguage must NOT be removed/merged — it is the vocab-gloss language.
+    expect(m).toMatch(/nativeLanguage:\s*profile\.nativeLanguage\s*\?\?\s*['"]vi['"]/);
+  });
+});
+
+/**
+ * responseLanguage persistence — ProfileService.updatePreferences must write
+ * `payload.responseLanguage` to the profile (additive, only when provided) and
+ * echo it back in the response. nativeLanguage and the CharacterOwnership
+ * prefs (responseLength/feedbackStyle) must remain untouched by this addition.
+ */
+describe('ProfileService.updatePreferences — responseLanguage persistence', () => {
+  const SERVICE_PATH = path.join(
+    __dirname,
+    '..',
+    '..',
+    'profile',
+    'services',
+    'profile.service.ts',
+  );
+  let source = '';
+
+  beforeAll(() => {
+    source = fs.readFileSync(SERVICE_PATH, 'utf8');
+  });
+
+  it('persists payload.responseLanguage onto the profile when provided', () => {
+    expect(source).toMatch(/if\s*\(payload\.responseLanguage\)\s*\{/);
+    expect(source).toMatch(/profile\.responseLanguage\s*=\s*payload\.responseLanguage/);
+  });
+
+  it('echoes responseLanguage back in the updatePreferences response data', () => {
+    expect(source).toMatch(/responseLanguage:\s*payload\.responseLanguage/);
+  });
+
+  it('the DTO accepts an optional free-form responseLanguage string', () => {
+    const DTO_PATH = path.join(
+      __dirname,
+      '..',
+      '..',
+      'profile',
+      'dtos',
+      'update-profile-preferences.dto.ts',
+    );
+    const dto = fs.readFileSync(DTO_PATH, 'utf8');
+    expect(dto).toMatch(/responseLanguage\?:\s*string/);
+    expect(dto).toContain('@IsOptional()');
+  });
+});

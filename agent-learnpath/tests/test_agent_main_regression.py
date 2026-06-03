@@ -202,20 +202,21 @@ def test_kickoff_logs_resuming_flag(agent_main_source):
 
 
 def test_resume_kickoff_mandates_welcome_back_phrase(agent_main_source):
-    """Bug regression: the resume kickoff branch MUST instruct the LLM to
-    emit the literal Vietnamese phrase 'Chào mừng quay lại!' as the FIRST
-    sentence. Earlier drafts let the LLM rephrase ("Xin chào lại!",
-    "Quay lại tiếp tục nhé!"...) which the user perceived as a missing
-    welcome-back message."""
-    # The resume branch contains the literal phrase in quotes — assert it
-    # appears within the file in a context that looks like the kickoff
-    # instructions string (a quoted Python string literal).
-    assert '"Chào mừng quay lại!"' in agent_main_source
+    """Bug regression (updated 2026-06-03, responseLanguage feature): the resume
+    kickoff branch MUST instruct the LLM to emit a welcome-back as the FIRST
+    sentence. The kickoff prompt is written in ENGLISH (global learners) and the
+    welcome-back follows the tutor's teaching language (`response_language`,
+    from profile.responseLanguage, default native_language)."""
+    # The resume branch must mandate a welcome-back as the FIRST sentence,
+    # spoken in the tutor's response language.
+    assert "welcome back" in agent_main_source.lower()
+    assert "FIRST sentence MUST" in agent_main_source
+    assert "spoken in {response_language}" in agent_main_source
+    assert "RESUMING" in agent_main_source
     # And the instructions must also FORBID the LLM from re-greeting or
     # re-introducing the lesson topic.
-    assert "QUAY LẠI" in agent_main_source
-    assert "ĐỪNG chào lại từ đầu" in agent_main_source
-    assert "ĐỪNG giới thiệu lại bài học" in agent_main_source
+    assert "greet from scratch" in agent_main_source
+    assert "DO NOT re-introduce the lesson" in agent_main_source
 
 
 def test_user_away_timeout_is_long(agent_main_source):

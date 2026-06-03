@@ -124,7 +124,17 @@ export class AgentContextService {
       user: profile
         ? {
             userId: profile.userId,
+            // TRANSLATION language (dịch nghĩa từ vựng).
             nativeLanguage: profile.nativeLanguage ?? 'vi',
+            // Tutor SPEAKING/TEACHING language ("Ngôn ngữ của gia sư"). The
+            // user sets this on the Learning settings sheet. DEFAULTS to
+            // nativeLanguage when the user hasn't picked a tutor language yet
+            // (per product rule: responseLanguage defaults to nativeLanguage).
+            // Free-form string (FE picker offers ~50 languages).
+            responseLanguage:
+              profile.responseLanguage?.trim() ||
+              profile.nativeLanguage?.trim() ||
+              'vi',
             level: profile.level,
             currentLevel: profile.currentLevel,
           }

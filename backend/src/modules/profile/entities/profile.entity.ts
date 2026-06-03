@@ -18,6 +18,16 @@ export class Profile extends AppBaseEntity {
   @Column({ name: 'native_language_code', type: 'varchar', length: 20, nullable: true })
   nativeLanguageCode?: string | null;
 
+  // Tutor SPEAKING/TEACHING language ("Ngôn ngữ của gia sư" on the Learning
+  // settings sheet). FREE-FORM string (the FE picker offers ~50 languages as
+  // display names e.g. "Vietnamese (Tiếng Việt)"), so this is NOT the strict
+  // `response_language_enum` used by Character (EN/ES/FR/DE/TH). Distinct from
+  // `nativeLanguage` which is the TRANSLATION language. Additive + nullable:
+  // when absent the tutor language DEFAULTS to `nativeLanguage` (resolved at
+  // read time in agent-context), so existing rows are unaffected.
+  @Column({ name: 'response_language', type: 'varchar', length: 50, nullable: true })
+  responseLanguage?: string | null;
+
   @Column({ name: 'country_code', type: 'varchar', length: 10, nullable: true })
   countryCode: string;
 
