@@ -22,6 +22,7 @@ import { Speak, TypeGoalSpeak, TypeSpeak } from '../entities/speak.entity';
 import { SpeakStep, SpeakStepContents } from '../entities/step.entity';
 import { buildSpeakGoals, resolveSpeakGoalBucket } from './speak-level-goal.util';
 import { computeSpeakStats, isLessonInLevelScope } from './speak-stats.util';
+import { resolveLessonItemTotal } from './speak-item-count.util';
 import { ISpeakProgressSnapshot } from '../interfaces/speak-progress.interface';
 import { IRootSpeak } from '../interfaces/speak.interface';
 
@@ -497,7 +498,12 @@ export class SpeaksService {
       where: { id: lessonId },
       relations: ['steps', 'steps.speakContents'],
     });
-    return speak.steps.length;
+    if (!speak) return 0;
+    // 2026-06-03: count LEARNABLE CONTENT ITEMS (words + sentences), NOT steps.
+    // Previously returned `speak.steps.length`, which only matched the real item
+    // count because the data stores one content row per step; any other shape made
+    // completionPercentage / completionStatus (and the completion coin) wrong.
+    return resolveLessonItemTotal(speak);
   }
 
   async getWordIntoLessonById(lessonId: number, wordId: number): Promise<SpeakStepContents | null> {
