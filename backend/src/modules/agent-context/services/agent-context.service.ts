@@ -69,6 +69,25 @@ export class AgentContextService {
       ? await this.profileRepo.findOne({ where: { userId } })
       : null;
 
+    // ── Selected tutor (Character) ────────────────────────────────────
+    // The Learning screen (Tab 1) greeting must use the tutor the user
+    // SELECTED, not the hardcoded default "LINA". The selection is stored
+    // on `users.selected_character_id`. We resolve it here (mirroring
+    // `getFreetalkContext`) so the Python agent can interpolate the name
+    // into its system prompt + kickoff greeting. ADD-only field: FE iOS
+    // ignores unknown response keys, so this is FE-impact=0. When the user
+    // has not selected a tutor, `tutor` is null and the agent falls back
+    // to "LINA". Bug 2026-06-03 (tutor name ignored on Learning screen).
+    let tutor: Character | null = null;
+    if (userId) {
+      const user = await this.userRepo.findOne({ where: { id: userId } });
+      if (user?.selectedCharacterId) {
+        tutor = await this.characterRepo.findOne({
+          where: { id: user.selectedCharacterId },
+        });
+      }
+    }
+
     return {
       lesson: {
         id: lesson.id,
@@ -108,6 +127,25 @@ export class AgentContextService {
             nativeLanguage: profile.nativeLanguage ?? 'vi',
             level: profile.level,
             currentLevel: profile.currentLevel,
+          }
+        : null,
+      // Selected tutor (or null → agent defaults to "LINA"). Mirrors the
+      // `tutor` shape returned by `getFreetalkContext`.
+      tutor: tutor
+        ? {
+            id: tutor.id,
+            name: tutor.name,
+            personality: tutor.personality ?? [],
+            speed: tutor.speed,
+            countryCode: tutor.countryCode,
+            gender: tutor.gender,
+            introMessage: tutor.introMessage ?? '',
+            voiceIntro: tutor.voiceIntro ?? '',
+            responseLanguage: tutor.responseLanguage,
+            responseMode: tutor.responseMode,
+            responseLength: tutor.responseLength,
+            feedbackStyle: tutor.feedbackStyle,
+            avatar: tutor.avatar ?? '',
           }
         : null,
     };
