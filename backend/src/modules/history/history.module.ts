@@ -14,6 +14,7 @@ import { LessonHistoryController } from './controllers/lesson-history.controller
 import { ResumeService } from './services/resume.service';
 import { ProgressRoleplayLivekit } from '@modules/role-play-livekit/entities/progress-roleplay-livekit.entity';
 import { HistoryRoleplayLivekit } from '@modules/role-play-livekit/entities/history-roleplay-livekit.entity';
+import { CoinModule } from '@modules/coin/coin.module';
 
 @Module({
   imports: [
@@ -25,6 +26,7 @@ import { HistoryRoleplayLivekit } from '@modules/role-play-livekit/entities/hist
       HistoryRoleplayLivekit,
       ProgressRoleplayLivekit,
     ]),
+    CoinModule,
   ],
   controllers: [
     // UserTaskHistoryController,

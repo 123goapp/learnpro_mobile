@@ -23,6 +23,8 @@ import { LearningLevel } from '../entities/level.entity';
 import { LearningUnit } from '../entities/unit.entity';
 import { LearningWord } from '../entities/word.entity';
 import { ILearningResponse } from '../interfaces/learning.interface';
+import { CoinService } from '@modules/coin/services/coin.service';
+import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
 
 type LessonSummaryRow = {
   lessonId: number;
@@ -52,6 +54,7 @@ export class LearningService {
     private readonly dataSource: DataSource,
     private readonly cacheService: CacheService,
     private readonly cacheInvalidation: CacheInvalidationService,
+    private readonly coinService: CoinService,
   ) {}
 
   // Create a new learning entry
@@ -441,6 +444,8 @@ export class LearningService {
       [userId, lessonIds],
     );
 
+    await this.grantCompletionCoinsFromSummaries(userId, rows);
+
     let hasActiveLesson = false;
     let hasCompletedBefore = false;
 
@@ -510,6 +515,67 @@ export class LearningService {
         updatedAt: row.updatedAt ? new Date(String(row.updatedAt)) : null,
       };
     });
+  }
+
+  /**
+   * Backend-side safety net for the LEARN (+5) and ROLEPLAY (+10) completion
+   * coin rewards on the LEARNING-PATH (Home) flow.
+   *
+   * Root cause: the livekit-agents (agent-learnpath / agent-roleplay) write
+   * lesson completion DIRECTLY to the source tables
+   * (`user_progress_history.completionStatus` /
+   * `history_roleplay_livekit.completionStatus`) and invalidate Redis
+   * themselves — they never call the HTTP endpoints that hold the grants
+   * (`POST /agent/next-instruction`, `.../save-task-done`). So for the
+   * agent-driven flow those completion coins were never persisted (verified in
+   * prod: zero `complete_lesson_learn` / `complete_lesson_roleplay` rows ever).
+   *
+   * `getLessonSummaries()` is the one backend path the app RELIABLY hits right
+   * after completion: iOS calls `GET /learning` when returning Home, and the
+   * agent has just invalidated `cache:learning:list:*`, so this recomputes and
+   * OBSERVES the agent-written completion. We grant idempotently using the SAME
+   * keys as the app-driven sites — `complete_learn:${userId}:${learningLessonId}`
+   * (= user_progress_history.lessonId) and
+   * `complete_roleplay:${userId}:${roleplayId}` — so the reward is exactly-once
+   * across every entry path (agent OR app). Learning-path roleplays are
+   * LEARNING-type → default amount (10); the standalone-roleplay +30 override
+   * stays owned by saveTaskDoneInLesson. Best-effort: a coin failure must never
+   * break the Home/lesson listing.
+   */
+  private async grantCompletionCoinsFromSummaries(
+    userId: string,
+    rows: Array<Record<string, unknown>>,
+  ): Promise<void> {
+    if (!userId || !Array.isArray(rows) || rows.length === 0) {
+      return;
+    }
+
+    const isComplete = (value: unknown): boolean => Number(value ?? 0) >= 100;
+
+    try {
+      for (const row of rows) {
+        const learningLessonId = Number(row.learningLessonId ?? 0);
+        if (learningLessonId > 0 && isComplete(row.learningCompletionPercentage)) {
+          await this.coinService.applyBySourceOnce(
+            userId,
+            CoinTransactionSource.COMPLETE_LESSON_LEARN,
+            `complete_learn:${userId}:${learningLessonId}`,
+          );
+        }
+
+        const roleplayId = Number(row.roleplayId ?? 0);
+        if (roleplayId > 0 && isComplete(row.roleplayCompletionPercentage)) {
+          await this.coinService.applyBySourceOnce(
+            userId,
+            CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+            `complete_roleplay:${userId}:${roleplayId}`,
+          );
+        }
+      }
+    } catch {
+      // Swallow: the completion-coin grant is a side effect layered on top of a
+      // read path — it must never block the lesson listing / Home render.
+    }
   }
 
   private async getOverallScoreMap(

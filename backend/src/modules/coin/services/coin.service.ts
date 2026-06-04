@@ -125,6 +125,22 @@ export class CoinService {
       return -Math.abs(amountOverride);
     }
 
+    // STANDALONE roleplay completion grants +30 (vs the learning-path default
+    // +10). Every grant site passes the intended amount as `amountOverride`
+    // (30 for non-LEARNING, undefined for LEARNING). Previously this override
+    // was dropped here, so the DB only ever credited the +10 default while the
+    // FE displayed +30 → mismatch. Honor a positive override for this source so
+    // the credited coin matches the FE-displayed reward; LEARNING-path roleplay
+    // passes no override and still falls through to the +10 default.
+    if (
+      source === CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY &&
+      amountOverride !== undefined &&
+      amountOverride !== null &&
+      amountOverride > 0
+    ) {
+      return amountOverride;
+    }
+
     const amount = this.sourceAmountMap[source];
     if (amount === undefined) {
       throw new BadRequestException(`Source ${source} is not configured`);

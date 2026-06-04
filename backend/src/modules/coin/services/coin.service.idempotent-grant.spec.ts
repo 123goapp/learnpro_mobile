@@ -217,4 +217,37 @@ describe('CoinService — one-time completion grants are idempotent (Bug 3)', ()
     expect(res.balance).toBe(110); // +5 lesson 1, +5 lesson 2
     expect(balance).toBe(110);
   });
+
+  // STANDALONE roleplay completion is meant to grant +30 (the learning-path
+  // variant grants the +10 default). Every grant site passes the intended
+  // amount as `amountOverride`; before the fix `resolveAmount` discarded it so
+  // the DB only ever credited +10 while the FE displayed +30. These pin that the
+  // override is honored for COMPLETE_LESSON_ROLEPLAY without leaking to the
+  // learning-path default.
+  it('grants +30 for a standalone roleplay (amountOverride honored)', async () => {
+    const res = await service.applyBySourceOnce(
+      USER_ID,
+      CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+      `complete_roleplay:${USER_ID}:1104`,
+      30,
+    );
+    expect(res.balance).toBe(130); // +30 standalone, matches the FE-displayed reward
+    expect(balance).toBe(130);
+
+    const credit = txStore.filter(
+      (t) => t.source === CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+    );
+    expect(credit).toHaveLength(1);
+    expect(credit[0].amount).toBe(30);
+  });
+
+  it('still grants the +10 default for a learning-path roleplay (no override)', async () => {
+    const res = await service.applyBySourceOnce(
+      USER_ID,
+      CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+      `complete_roleplay:${USER_ID}:31`,
+    );
+    expect(res.balance).toBe(110); // +10 default for the LEARNING-type path
+    expect(balance).toBe(110);
+  });
 });

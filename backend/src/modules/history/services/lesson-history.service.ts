@@ -15,6 +15,9 @@ import { UserProgressHistory } from '../entities/history-progress-learning.entit
 import { ProgressSpeak } from '@modules/speaks/entities/progress-speak.entity';
 import { HistoryRoleplayLivekit } from '@modules/role-play-livekit/entities/history-roleplay-livekit.entity';
 import { RoleplayTask } from '@modules/role-play-livekit/entities/task-roleplay.entity';
+import { TypeRoleplayLearning } from '@modules/role-play-livekit/entities/roleplay.entity';
+import { CoinService } from '@modules/coin/services/coin.service';
+import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
 
 @Injectable()
 export class LessonHistoryService {
@@ -24,6 +27,7 @@ export class LessonHistoryService {
     private readonly summaryRepo: Repository<LessonHistorySummary>,
     private readonly cacheService: CacheService,
     private readonly cacheInvalidation: CacheInvalidationService,
+    private readonly coinService: CoinService,
   ) {}
 
   async getSummary(userId: string, lessonId: number): Promise<ILessonHistorySummary> {
@@ -112,6 +116,9 @@ export class LessonHistoryService {
 
         this.dataSource.getRepository(HistoryRoleplayLivekit).findOne({
           where: { userId, roleplayId: lessonId },
+          // `roleplay` relation needed to read typeLearning for the completion
+          // coin reward amount (LEARNING → default 10, otherwise 30).
+          relations: ['roleplay'],
           // Nếu tasks là relation thì mở dòng này
           // relations: ['tasks'],
         }),
@@ -160,6 +167,8 @@ export class LessonHistoryService {
       (learningPercent + speakPercent + roleplayPercent) / LESSON_HISTORY_PARTS_COUNT,
     );
 
+    await this.grantCompletionCoins(userId, lessonId, learningProgress, roleplayHistory);
+
     return {
       userId,
       lessonId,
@@ -168,6 +177,57 @@ export class LessonHistoryService {
       taskDone: completedTasks,
       vocabDone,
     };
+  }
+
+  /**
+   * Backend-side safety net for the LEARN (+5) and ROLEPLAY (+10/+30) completion
+   * coin rewards.
+   *
+   * The livekit-agents (agent-learnpath / agent-roleplay) write lesson completion
+   * DIRECTLY to the source tables (`user_progress_history.completionStatus` /
+   * `history_roleplay_livekit.completionStatus`) and never call the HTTP endpoints
+   * that hold those grants (`POST /agent/next-instruction`, `.../save-task-done`),
+   * so the coins were never persisted for the agent-driven flow.
+   *
+   * `computeSummary()` is the one backend code path that reliably OBSERVES the
+   * agent-written completion: it recomputes on cache-miss, and the agents
+   * invalidate the lesson_history cache right after writing — so the next history
+   * read recomputes here. We grant idempotently using the SAME keys as the
+   * app-driven grant sites (`complete_learn:` / `complete_roleplay:`), so the
+   * reward is exactly-once across every entry path (agent OR app). Best-effort:
+   * a coin failure must never break history rendering.
+   */
+  private async grantCompletionCoins(
+    userId: string,
+    lessonId: number,
+    learningProgress: UserProgressHistory | null,
+    roleplayHistory: HistoryRoleplayLivekit | null,
+  ): Promise<void> {
+    try {
+      if (learningProgress?.completionStatus === true) {
+        await this.coinService.applyBySourceOnce(
+          userId,
+          CoinTransactionSource.COMPLETE_LESSON_LEARN,
+          `complete_learn:${userId}:${lessonId}`,
+        );
+      }
+
+      if (roleplayHistory?.completionStatus === true) {
+        // Mirror saveTaskDoneInLesson(): LEARNING-type roleplay keeps the default
+        // COMPLETE_LESSON_ROLEPLAY amount (10); any other type overrides to 30.
+        const rewardAmount =
+          roleplayHistory.roleplay?.typeLearning === TypeRoleplayLearning.LEARNING ? undefined : 30;
+        await this.coinService.applyBySourceOnce(
+          userId,
+          CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+          `complete_roleplay:${userId}:${lessonId}`,
+          rewardAmount,
+        );
+      }
+    } catch {
+      // Swallow: the completion-coin grant is a side effect layered on top of a
+      // read/sync path — it must never block summary computation or history render.
+    }
   }
 
   private mapSummary(summary: LessonHistorySummary): ILessonHistorySummary {
