@@ -130,6 +130,10 @@ export class RoleplaySeederService {
               taskOrder: t.taskOrder ?? idx + 1,
               title: t.title ?? `Task ${idx + 1}`,
               content: t.content ?? '',
+              // Persist the per-task EXAMPLE parsed from the CSV ("Example (Task N)").
+              // Previously dropped here, so the `example` column stayed NULL for every
+              // standalone roleplay task and the FE task-detail "Ví dụ" spun forever.
+              example: t.example ?? '',
             }),
           );
           if (tasks.length) {

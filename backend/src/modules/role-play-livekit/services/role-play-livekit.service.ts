@@ -7,10 +7,12 @@ import { DataSource, Repository } from 'typeorm';
 import { FilterDataDTO } from '../dto/rolaplay-livekit.dto';
 import { CategoryRoleplay } from '../entities/category-roleplay.entity';
 import { HistoryRoleplayLivekit } from '../entities/history-roleplay-livekit.entity';
-import { Roleplay } from '../entities/roleplay.entity';
+import { Roleplay, TypeRoleplayLearning } from '../entities/roleplay.entity';
 import { UserType } from '../entities/progress-roleplay-livekit.entity';
 import { HistoryService } from './history-roleplay-livekit.service';
 import { CacheLivekitRoleplayService } from 'src/common/cache/cache-livekit-roleplay.service';
+import { CoinService } from '@modules/coin/services/coin.service';
+import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
 
 @Injectable()
 export class RoleplayLivekitService {
@@ -20,6 +22,7 @@ export class RoleplayLivekitService {
     private logger: WinstonLoggerService,
     private cacheLivekitRoleplayService: CacheLivekitRoleplayService,
     private historyService: HistoryService,
+    private readonly coinService: CoinService,
   ) {}
 
   private profileRepo(): Repository<Profile> {
@@ -92,9 +95,20 @@ export class RoleplayLivekitService {
       }
     >();
 
+    // A coin once earned must never be denied by a later RESTART. getHistoryManyIds
+    // returns ALL rows newest-first and the map below keeps only the newest per
+    // roleplay — so a re-entered (completionStatus=false) row would shadow an older
+    // completed one and silently skip the grant. Collect the "ever completed" set
+    // from the FULL, pre-dedup history list so the reward fires for any roleplay the
+    // user ever finished, regardless of the current (possibly restarted) row.
+    const completedRoleplayIds = new Set<number>();
+
     if (userId && roleplayIds.length) {
       const histories = await this.historyService.getHistoryManyIds(userId, roleplayIds);
       for (const history of histories) {
+        if (history.completionStatus === true) {
+          completedRoleplayIds.add(history.roleplayId);
+        }
         if (progressByRoleplayId.has(history.roleplayId)) continue;
         // A genuinely completed roleplay ALWAYS leaves progress_roleplay_livekit
         // child rows behind (every user/AI turn the agent persisted), so
@@ -118,6 +132,9 @@ export class RoleplayLivekitService {
         });
       }
     }
+
+    await this.grantRoleplayCompletionCoins(userId, sortedRoleplays, completedRoleplayIds);
+
     return categories.map((category) => ({
       ...category,
       roleplays: (roleplayByCategory.get(category.id) ?? []).map((roleplay) => {
@@ -134,11 +151,73 @@ export class RoleplayLivekitService {
           completionPercentage: progress?.completionPercentage ?? 0,
           tasks: (roleplay.tasks ?? []).map((task) => ({
             ...task,
+            // Coalesce the per-task EXAMPLE to a non-null string so the FE
+            // task-detail "Ví dụ" never spins waiting on a null column value
+            // (some legacy rows were imported before `example` was persisted).
+            example: task.example ?? '',
             statusTask: progress?.completedTaskOrders.has(task.taskOrder) ?? false,
           })),
         };
       }),
     }));
+  }
+
+  /**
+   * Backend-side safety net for the STANDALONE-ROLEPLAY completion coin reward
+   * (+30 for non-LEARNING roleplays, +10 for LEARNING) on the agent-driven flow.
+   *
+   * Root cause (same family as the LEARN/learning-path fix): agent-roleplay writes
+   * `history_roleplay_livekit.completionStatus` DIRECTLY via SQL and never calls
+   * `.../save-task-done` (where `saveTaskDoneInLesson` holds the grant). So for the
+   * roleplay LIST on Home (category roleplays, `typeLearning !== LEARNING` → +30)
+   * the coin was never persisted — verified in prod (roleplayId 1104, ROLEPLAY,
+   * NOT in any lesson_bundle, completionStatus=true, zero coin rows). The
+   * learning-PATH roleplays (in lesson_bundle, LEARNING → +10) are caught by
+   * `LearningService.getLessonSummaries`; this covers the rest.
+   *
+   * `getAllDataRoleplay` is the read path the app RELIABLY hits when returning to
+   * the roleplay Home list right after completion (histories read fresh, no cache).
+   * We grant idempotently with the SAME key as `saveTaskDoneInLesson`
+   * (`complete_roleplay:${userId}:${roleplayId}`) and the SAME amount rule
+   * (LEARNING → default 10, otherwise 30), so the reward is exactly-once across
+   * every entry path. Best-effort: a coin failure must never break the Home list.
+   */
+  private async grantRoleplayCompletionCoins(
+    userId: string | undefined,
+    roleplays: Roleplay[],
+    completedRoleplayIds: Set<number>,
+  ): Promise<void> {
+    if (!userId || completedRoleplayIds.size === 0) {
+      return;
+    }
+
+    try {
+      const typeById = new Map<number, TypeRoleplayLearning | undefined>();
+      for (const rp of roleplays) {
+        typeById.set(rp.id, rp.typeLearning);
+      }
+
+      for (const roleplayId of completedRoleplayIds) {
+        // Mirror saveTaskDoneInLesson(): LEARNING-type keeps the default
+        // COMPLETE_LESSON_ROLEPLAY amount (10); any other type overrides to 30.
+        const rewardAmount =
+          typeById.get(roleplayId) === TypeRoleplayLearning.LEARNING ? undefined : 30;
+        await this.coinService.applyBySourceOnce(
+          userId,
+          CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+          `complete_roleplay:${userId}:${roleplayId}`,
+          rewardAmount,
+        );
+      }
+    } catch (err) {
+      // Best-effort: the completion-coin grant is a side effect layered on top of
+      // a read path — it must never block the roleplay Home list render. Log so a
+      // silent grant regression is observable.
+      this.logger?.error?.(
+        `[RoleplayCoin] grant failed user=${userId}: ${(err as Error)?.message ?? err}`,
+        (err as Error)?.stack ?? '',
+      );
+    }
   }
 
   async getBannerDataRoleplay(userId: string) {
@@ -198,7 +277,12 @@ export class RoleplayLivekitService {
 
     return {
       roleplay,
-      tasks: roleplay.tasks ?? [],
+      // Coalesce each task's EXAMPLE to a non-null string so the FE task-detail
+      // "Ví dụ" renders immediately instead of waiting on a null column value.
+      tasks: (roleplay.tasks ?? []).map((task) => ({
+        ...task,
+        example: task.example ?? '',
+      })),
     };
   }
 

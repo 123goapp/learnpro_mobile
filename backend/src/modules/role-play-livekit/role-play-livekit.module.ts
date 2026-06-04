@@ -22,6 +22,7 @@ import { CustomRoleplayService } from './services/custom-roleplay.service';
 import { Character } from '@modules/character/entities/character.entity';
 import { User } from '@modules/user/entities/user.entity';
 import { CharacterModule } from '@modules/character/character.module';
+import { CoinModule } from '@modules/coin/coin.module';
 
 @Module({
   imports: [
@@ -38,6 +39,7 @@ import { CharacterModule } from '@modules/character/character.module';
     HistoryModule,
     OpenAIModule,
     CharacterModule,
+    CoinModule,
   ],
   exports: [RoleplayLivekitService, HistoryService],
   controllers: [
