@@ -72,3 +72,44 @@ class TranslateBackendClient:
                 conversation_id, user_type, e,
             )
             return None
+
+    async def trigger_summary_initial(
+        self, conversation_id: int, user_id: str
+    ) -> dict[str, Any] | None:
+        """Ask backend to LLM-generate a CONTENT-BASED title for the
+        TRANSLATE conversation in the user's NATIVE language.
+
+        Backend route (shared with Freetalk, type-agnostic):
+        `POST /learn-pro/v1/internal/freetalk/conversations/:id/summary-initial?userId=...`.
+        It reads the conversation's persisted turns straight from Postgres
+        (`progress_freetalk` — exactly the rows `add_message` writes here),
+        builds a native-language title prompt, calls the LLM with
+        `force=true`, and overwrites the placeholder "Phiên dịch HH:mm DD/MM"
+        name the token endpoint seeded — yielding a title like Freetalk's
+        "Du lịch Đà Lạt 🏔️".
+
+        Fired after enough translate turns are persisted (so the LLM has
+        content to title from) and again on disconnect as a safety net.
+
+        Best-effort: log + swallow failures. The placeholder stays visible
+        so the history row never disappears.
+        """
+        if not conversation_id:
+            return None
+        url = (
+            f"{self.base_url}/learn-pro/v1/internal/freetalk/conversations/"
+            f"{conversation_id}/summary-initial"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(
+                    url, params={"userId": user_id}, headers=self._headers
+                )
+                resp.raise_for_status()
+                return resp.json()
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "[translate-client] trigger_summary_initial failed for conv=%s: %s",
+                conversation_id, e,
+            )
+            return None

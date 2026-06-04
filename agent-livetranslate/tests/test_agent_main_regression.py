@@ -150,3 +150,64 @@ def test_client_posts_to_shared_freetalk_internal_endpoint(context_client_source
     additive reuse, no new table/route (FE-impact 0)."""
     assert "/learn-pro/v1/internal/freetalk/conversations/" in context_client_source
     assert '"X-Internal-Key"' in context_client_source
+
+
+# ─── 6. Content-based history title (mirror agent-freetalk) ───────────────
+
+
+def test_client_exposes_trigger_summary_initial(context_client_source):
+    """The client must expose `trigger_summary_initial` so the worker can ask
+    the backend to LLM-generate a content title — the same mechanism Freetalk
+    uses to replace its placeholder name."""
+    assert "async def trigger_summary_initial(" in context_client_source
+
+
+def test_summary_initial_hits_shared_internal_route_with_userid(context_client_source):
+    """summary-initial must POST to the SAME type-agnostic internal Freetalk
+    route Freetalk uses, with `userId` so the backend can resolve native lang.
+    Reusing the existing endpoint keeps the fix additive (FE-impact 0)."""
+    src = _func_source(context_client_source, "trigger_summary_initial")
+    assert "/learn-pro/v1/internal/freetalk/conversations/" in src
+    assert "/summary-initial" in src
+    assert 'params={"userId": user_id}' in src
+
+
+def test_summary_initial_is_best_effort(context_client_source):
+    """A title-generation hiccup must NEVER crash the interpreter pipeline —
+    the call swallows exceptions and returns None."""
+    src = _func_source(context_client_source, "trigger_summary_initial")
+    assert "except Exception" in src
+    assert "return None" in src
+
+
+def test_worker_triggers_content_title_after_source_turns(agent_main_source):
+    """The worker must fire `trigger_summary_initial` after enough SOURCE
+    turns persist, so the placeholder 'Phiên dịch HH:mm' gets replaced by an
+    LLM content title — fire-and-forget so it never blocks the pipeline."""
+    src = _func_source(agent_main_source, "entrypoint")
+    assert "client.trigger_summary_initial(conversation_id, user_id)" in src
+    # Fired from the user-turn (STT) path, gated, fire-and-forget.
+    assert "_trigger_summary_initial_if_due()" in src
+    assert "asyncio.create_task(" in src
+
+
+def test_content_title_gate_is_env_overridable(agent_main_source):
+    """The source-turn gate before titling is ENV-overridable so it can be
+    tuned without a rebuild (mirrors Freetalk's FREETALK_NAME_AFTER_N...)."""
+    src = _func_source(agent_main_source, "entrypoint")
+    assert "TRANSLATE_NAME_AFTER_N_USER_TURNS" in src
+
+
+def test_content_title_fires_once_per_session(agent_main_source):
+    """The title trigger must fire AT MOST once per session (the backend
+    force-overwrites — a second call would just burn tokens)."""
+    src = _func_source(agent_main_source, "entrypoint")
+    assert 'summary_state["fired"]' in src
+
+
+def test_content_title_safety_net_on_session_close(agent_main_source):
+    """Short sessions (the mid-session gate never reached) must still get a
+    title: a disconnect/close safety net fires it when ≥1 source turn exists."""
+    src = _func_source(agent_main_source, "entrypoint")
+    assert "safety net" in src.lower()
+    assert "dd.seq >= 1" in src

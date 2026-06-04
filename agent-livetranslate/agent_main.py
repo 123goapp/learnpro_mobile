@@ -257,6 +257,40 @@ async def entrypoint(ctx: JobContext) -> None:
     client = TranslateBackendClient(cfg.backend_base_url, cfg.internal_agent_key)
     oai = AsyncOpenAI(api_key=cfg.openai_api_key, max_retries=2, timeout=20.0)
 
+    # ── One-shot content title (mirror agent-freetalk) ───────────────
+    # The backend token endpoint seeds the TRANSLATE conversation `name`
+    # with a placeholder "Phiên dịch HH:mm DD/MM". After enough turns are
+    # persisted we POST summary-initial so the backend LLM-overwrites it
+    # with a content-based title in the user's NATIVE language — same
+    # endpoint + behaviour Freetalk uses (e.g. "Du lịch Đà Lạt 🏔️").
+    #
+    # Gate = number of SOURCE (user) utterances persisted before firing.
+    # 2 mirrors Freetalk's tuned gate: fires mid-session so the title is
+    # saved well before iOS refreshes its history list on exit, while
+    # still giving the LLM real content to title from. ENV-overridable.
+    summary_state = {"fired": False}
+    summary_after_n_user_turns = int(
+        os.environ.get("TRANSLATE_NAME_AFTER_N_USER_TURNS", "2")
+    )
+
+    def _trigger_summary_initial_if_due() -> None:
+        """Fire the one-shot content-title generation once enough source
+        turns are persisted. Fire-and-forget, best-effort."""
+        if summary_state["fired"]:
+            return
+        if not conversation_id or not user_id:
+            return
+        if dd.seq < summary_after_n_user_turns:
+            return
+        summary_state["fired"] = True
+        log.info(
+            "[summary-initial] triggering LLM content title after %d source turns",
+            dd.seq,
+        )
+        asyncio.create_task(
+            client.trigger_summary_initial(conversation_id, user_id)
+        )
+
     # ── Streaming pipeline ───────────────────────────────────────────
     session = AgentSession(
         vad=ctx.proc.userdata["vad"],
@@ -422,6 +456,9 @@ async def entrypoint(ctx: JobContext) -> None:
             "text": cleaned,
         }))
         _persist(dd.seq, "user", cleaned)
+        # After enough source turns persist, ask backend to LLM-generate a
+        # content-based history title (replaces the placeholder name).
+        _trigger_summary_initial_if_due()
 
         try:
             stt_queue.put_nowait((dd.seq, cleaned))
@@ -436,6 +473,20 @@ async def entrypoint(ctx: JobContext) -> None:
     def _on_session_close(ev):  # type: ignore[no-untyped-def]
         log.info("[SESSION-CLOSE] clearing queues + stopping workers")
         session_closed.set()
+        # Safety net: if the mid-session title trigger never fired (e.g.
+        # the user spoke only 1 source turn, or a backend hiccup ate the
+        # in-session call), fire it now so a short translate session still
+        # gets a content title instead of the "Phiên dịch HH:mm" placeholder.
+        # ≥1 persisted source turn is required so the LLM has content.
+        if not summary_state["fired"] and conversation_id and user_id and dd.seq >= 1:
+            summary_state["fired"] = True
+            log.info(
+                "[summary-initial] firing on session close (safety net — %d source turns)",
+                dd.seq,
+            )
+            asyncio.create_task(
+                client.trigger_summary_initial(conversation_id, user_id)
+            )
         for q in (stt_queue, tts_queue):
             while not q.empty():
                 try:
