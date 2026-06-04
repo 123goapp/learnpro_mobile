@@ -31,6 +31,7 @@ import { CacheTtlRegistry } from 'src/common/cache/cache-ttl.registry';
 import { CacheService } from 'src/common/cache/cache.service';
 import { Repository } from 'typeorm';
 import { LessonBundle } from '@modules/lessons/entities/lesson-bundle.entity';
+import { splitLatestSessions } from '@modules/lessons/services/session-delta.util';
 @Injectable()
 export class LessonsService {
   constructor(
@@ -438,9 +439,17 @@ export class LessonsService {
       ? this.percent(Number(blankAggr.correct), Number(blankAggr.total))
       : 0;
 
-    const previousHistories = histories.slice(1);
+    // The Result screen shows THIS practice session's score and a delta vs the
+    // single immediately-previous session of this lesson (rows clustered by
+    // time-gap). A first-time learner has only the current session → no
+    // previous → no delta. (was histories.slice(1) + an all-time average, which
+    // showed a bogus delta to first-time users and averaged every session.)
+    const { current: currentHistories, previous: previousHistories } =
+      splitLatestSessions(histories);
 
-    const averageScore = histories.length ? this.avgBy(histories, (h) => h.finalScore) : 0;
+    const averageScore = currentHistories.length
+      ? this.avgBy(currentHistories, (h) => h.finalScore)
+      : 0;
 
     const previousAverageScore = previousHistories.length
       ? this.avgBy(previousHistories, (h) => h.finalScore)
@@ -579,15 +588,19 @@ Yêu cầu:
       .orderBy('h.createdAt', 'DESC')
       .getMany();
 
-    const previousHistories = histories.slice(1);
-    const averageScore = this.avgBy(histories, (h) => h.finalScore);
-    const averageFluency = this.avgBy(histories, (h) => h.fluencyScore);
-    const averageAccuracy = this.avgBy(histories, (h) => h.pronunciationScore);
-    const averageProsody = this.avgBy(histories, (h) => h.prosodyScore);
-    const averageComScore = this.avgBy(histories, (h) => h.completenessScore);
+    // Show THIS Speak session's averages and a delta vs the single
+    // immediately-previous session (rows clustered by time-gap). First-time →
+    // no previous → no delta. (was histories.slice(1) + an all-time average.)
+    const { current: currentHistories, previous: previousHistories } =
+      splitLatestSessions(histories);
+    const averageScore = this.avgBy(currentHistories, (h) => h.finalScore);
+    const averageFluency = this.avgBy(currentHistories, (h) => h.fluencyScore);
+    const averageAccuracy = this.avgBy(currentHistories, (h) => h.pronunciationScore);
+    const averageProsody = this.avgBy(currentHistories, (h) => h.prosodyScore);
+    const averageComScore = this.avgBy(currentHistories, (h) => h.completenessScore);
     const previousAverageScore = this.avgBy(previousHistories, (h) => h.finalScore);
     const hasPrevious = previousHistories.length > 0;
-    const lowPronWords = histories.map((h) => {
+    const lowPronWords = currentHistories.map((h) => {
       const wordScores = this.extractWordScores(
         h.rawAssessmentResponse as PronunciationAssessmentResult | null | undefined,
       );
@@ -720,7 +733,11 @@ Yêu cầu:
         order: { createdAt: 'DESC' },
       });
 
-      const previousHistories = histories.slice(1);
+      // Show THIS RolePlay session's averages and a delta vs the single
+      // immediately-previous session (rows clustered by time-gap). First-time →
+      // no previous → no delta. (was histories.slice(1) + an all-time average.)
+      const { current: currentHistories, previous: previousHistories } =
+        splitLatestSessions(histories);
 
       // The LiveKit RolePlay agent persists its holistic per-session scores into
       // history_roleplay_livekit.summaryFeedback (comm/grammar/vocab 0-100). The
@@ -735,15 +752,15 @@ Yêu cầu:
       });
       const feedback = (latestHistory?.summaryFeedback ?? null) as Record<string, unknown> | null;
 
-      const averageScore = this.avgBy(histories, (h) => h.finalScore);
-      const averageFluency = this.avgBy(histories, (h) => h.fluencyScore);
-      const averageAccuracy = this.avgBy(histories, (h) => h.pronunciationScore);
-      const averageProsody = this.avgBy(histories, (h) => h.prosodyScore);
+      const averageScore = this.avgBy(currentHistories, (h) => h.finalScore);
+      const averageFluency = this.avgBy(currentHistories, (h) => h.fluencyScore);
+      const averageAccuracy = this.avgBy(currentHistories, (h) => h.pronunciationScore);
+      const averageProsody = this.avgBy(currentHistories, (h) => h.prosodyScore);
       const feedbackGrammar = this.getFeedbackScore(feedback, 'grammar_score');
       const averageGrammar =
         feedbackGrammar ??
-        this.avgBy(histories, (h) => this.getGptNumber(h, 'grammar_score'), true);
-      const averageCom = this.avgBy(histories, (h) => h.completenessScore);
+        this.avgBy(currentHistories, (h) => this.getGptNumber(h, 'grammar_score'), true);
+      const averageCom = this.avgBy(currentHistories, (h) => h.completenessScore);
 
       const previousAverageScore = this.avgBy(previousHistories, (h) => h.finalScore);
       const hasPrevious = previousHistories.length > 0;
@@ -761,7 +778,7 @@ Yêu cầu:
         ],
         previousAverageScore: hasPrevious ? previousAverageScore : null,
         deltaAverageScore: hasPrevious ? averageScore - previousAverageScore : null,
-        histories: histories.map((h) => ({
+        histories: currentHistories.map((h) => ({
           id: h.id,
           finalScore: h.finalScore ?? 0,
           createdAt: h.createdAt,
@@ -860,35 +877,42 @@ Yêu cầu:
         .orderBy('h.createdAt', 'DESC')
         .getMany();
 
-      const previousHistories = allHistories.slice(1);
-
-      const learningHistories = allHistories.filter(
-        (h) => h.evaluationType === EvaluationTypeEnum.LEARNING,
+      // The overall screen combines THIS practice session of each tab and a
+      // delta vs the single immediately-previous session. Each tab is practised
+      // at a different time, so cluster sessions PER TAB (not across tabs) — a
+      // learning run done yesterday must not be mistaken for "previous roleplay".
+      // First-time in a tab → that tab has no previous → no delta there.
+      // (was allHistories.slice(1), which only dropped the single newest row.)
+      const learningSplit = splitLatestSessions(
+        allHistories.filter((h) => h.evaluationType === EvaluationTypeEnum.LEARNING),
       );
-      const speakHistories = allHistories.filter(
-        (h) => h.evaluationType === EvaluationTypeEnum.SPEAK,
+      const speakSplit = splitLatestSessions(
+        allHistories.filter((h) => h.evaluationType === EvaluationTypeEnum.SPEAK),
       );
-      const roleplayHistories = allHistories.filter(
-        (h) => h.evaluationType === EvaluationTypeEnum.ROLEPLAY,
-      );
-
-      const previousLearningHistories = previousHistories.filter(
-        (h) => h.evaluationType === EvaluationTypeEnum.LEARNING,
-      );
-      const previousSpeakHistories = previousHistories.filter(
-        (h) => h.evaluationType === EvaluationTypeEnum.SPEAK,
-      );
-      const previousRoleplayHistories = previousHistories.filter(
-        (h) => h.evaluationType === EvaluationTypeEnum.ROLEPLAY,
+      const roleplaySplit = splitLatestSessions(
+        allHistories.filter((h) => h.evaluationType === EvaluationTypeEnum.ROLEPLAY),
       );
 
-      const learningAvg = this.avg(learningHistories.map((h) => h.finalScore));
-      const speakAvg = this.avg(speakHistories.map((h) => h.finalScore));
-      const roleplayAvg = this.avg(roleplayHistories.map((h) => h.finalScore));
+      // Union of the current / previous sessions across all tabs — used for the
+      // blended skill averages (fluency/pronunciation/grammar/comm/vocab) below.
+      const currentHistories = [
+        ...learningSplit.current,
+        ...speakSplit.current,
+        ...roleplaySplit.current,
+      ];
+      const previousHistories = [
+        ...learningSplit.previous,
+        ...speakSplit.previous,
+        ...roleplaySplit.previous,
+      ];
 
-      const previousLearningAvg = this.avg(previousLearningHistories.map((h) => h.finalScore));
-      const previousSpeakAvg = this.avg(previousSpeakHistories.map((h) => h.finalScore));
-      const previousRoleplayAvg = this.avg(previousRoleplayHistories.map((h) => h.finalScore));
+      const learningAvg = this.avg(learningSplit.current.map((h) => h.finalScore));
+      const speakAvg = this.avg(speakSplit.current.map((h) => h.finalScore));
+      const roleplayAvg = this.avg(roleplaySplit.current.map((h) => h.finalScore));
+
+      const previousLearningAvg = this.avg(learningSplit.previous.map((h) => h.finalScore));
+      const previousSpeakAvg = this.avg(speakSplit.previous.map((h) => h.finalScore));
+      const previousRoleplayAvg = this.avg(roleplaySplit.previous.map((h) => h.finalScore));
 
       const vocabCompleted = await this.learningHistoryRepo
         .createQueryBuilder('h')
@@ -922,18 +946,18 @@ Yêu cầu:
         [previousLearningAvg, previousSpeakAvg, previousRoleplayAvg],
         true,
       );
-      const averageFluency = this.avg(allHistories.map((h) => h.fluencyScore));
-      const averagePronunciation = this.avg(allHistories.map((h) => h.pronunciationScore));
+      const averageFluency = this.avg(currentHistories.map((h) => h.fluencyScore));
+      const averagePronunciation = this.avg(currentHistories.map((h) => h.pronunciationScore));
       const averageGrammar = this.avg(
-        allHistories.map((h) => this.getGptNumber(h, 'grammar_score')),
+        currentHistories.map((h) => this.getGptNumber(h, 'grammar_score')),
         true,
       );
       const averageCom = this.avg(
-        allHistories.map((h) => this.getGptNumber(h, 'comm_score')),
+        currentHistories.map((h) => this.getGptNumber(h, 'comm_score')),
         true,
       );
       const averageVocabulary = this.avg(
-        allHistories.map((h) => this.getGptNumber(h, 'vocab_score')),
+        currentHistories.map((h) => this.getGptNumber(h, 'vocab_score')),
         true,
       );
 
