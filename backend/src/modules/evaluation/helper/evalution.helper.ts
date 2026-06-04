@@ -170,6 +170,82 @@ export function extractPronunciationIssues(
   return Array.from(issues.values());
 }
 
+/**
+ * MINIMAL_JSON shape fed to the Speak-Result pronunciation coach prompt
+ * (LearnPro spec "Phản hồi kết quả phát âm của AI" v1.0). We strip the heavy
+ * Azure assessment down to ONLY what the coach needs so the LLM stays fast and
+ * focused on the single worst phoneme:
+ *
+ *   { score, words: [ { w, s, e, ph: [ { p, s } ] } ] }
+ *
+ *   - score : overall pronunciation score (NBest[0].PronScore, rounded)
+ *   - words : ONLY problematic words (ErrorType !== "None" OR accuracy < threshold)
+ *   - w/s/e : word text / word accuracy / Azure ErrorType
+ *   - ph    : the word's worst phoneme(s) only (lowest AccuracyScore), where
+ *             p = Azure phoneme code (e.g. "ao"), s = phoneme accuracy
+ *
+ * Phoneme code → IPA conversion is delegated to the prompt (mapping table lives
+ * there), so this reducer keeps Azure's raw codes untouched.
+ */
+export type MinimalPhoneme = { p: string; s: number };
+export type MinimalWord = { w: string; s: number; e: string; ph: MinimalPhoneme[] };
+export type MinimalPronunciation = { score: number; words: MinimalWord[] };
+
+export function buildMinimalPronunciation(
+  raw: PronunciationAssessmentResult,
+  options?: {
+    accuracyThreshold?: number;
+    maxWords?: number;
+    maxPhonemesPerWord?: number;
+  },
+): MinimalPronunciation {
+  const threshold = options?.accuracyThreshold ?? 80;
+  const maxWords = options?.maxWords ?? 5;
+  const maxPhonemesPerWord = options?.maxPhonemesPerWord ?? 1;
+
+  const best = raw?.NBest?.[0];
+  const score = Math.round(Number(best?.PronScore ?? best?.AccuracyScore ?? 0));
+  const words = best?.Words ?? [];
+
+  const problematic: MinimalWord[] = [];
+  for (const w of words) {
+    const wordText = (w.Word ?? '').trim();
+    if (!wordText) continue;
+
+    const errorType = w.ErrorType ?? 'None';
+    const accuracyScore =
+      typeof w.AccuracyScore === 'number' && !Number.isNaN(w.AccuracyScore)
+        ? w.AccuracyScore
+        : undefined;
+
+    const hasErrorType = errorType !== 'None';
+    const hasLowAccuracy = typeof accuracyScore === 'number' && accuracyScore < threshold;
+    if (!hasErrorType && !hasLowAccuracy) continue;
+
+    const phonemes: MinimalPhoneme[] = (w.Phonemes ?? [])
+      .map((p) => ({
+        p: (p.Phoneme ?? '').trim(),
+        s:
+          typeof p.AccuracyScore === 'number' && !Number.isNaN(p.AccuracyScore)
+            ? Math.round(p.AccuracyScore)
+            : 0,
+      }))
+      .filter((p) => p.p.length > 0)
+      .sort((a, b) => a.s - b.s)
+      .slice(0, maxPhonemesPerWord);
+
+    problematic.push({
+      w: wordText,
+      s: typeof accuracyScore === 'number' ? Math.round(accuracyScore) : 0,
+      e: errorType,
+      ph: phonemes,
+    });
+  }
+
+  problematic.sort((a, b) => a.s - b.s);
+  return { score, words: problematic.slice(0, maxWords) };
+}
+
 export function pickLatestByKey<T>(items: T[], keyFn: (item: T) => string | undefined) {
   const map = new Map<string, T>();
   for (const item of items) {

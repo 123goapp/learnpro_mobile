@@ -63,11 +63,13 @@ import { SpeakEvaluationDto } from '../dtos/speak-evaluation.dto';
 import { EvaluationHistory } from '../entities/evalution-history.entity';
 import { LessonEvaluationSummary } from '../entities/lesson-evaluation-summary.entity';
 import {
+  buildMinimalPronunciation,
   extractPaAvg,
   extractPronunciationIssues,
   getRecognizedText,
   getWavMetaFromBuffer,
   getWavMetaFromPath,
+  MinimalPronunciation,
   pickLatestByKey,
   PronunciationIssue,
   safeUnlink,
@@ -669,32 +671,49 @@ JSON format:
     }
   }
 
+  /**
+   * Speak-Result pronunciation coach prompt (LearnPro spec "Phản hồi kết quả
+   * phát âm của AI" v1.0). Feeds the LLM a MINIMAL_JSON (only problematic words
+   * + each word's worst phoneme) and asks for a ≤15-word, single-phoneme,
+   * Markdown-bold tip in the learner's native language. Azure phoneme code → IPA
+   * conversion is done by the model via the mapping table embedded below.
+   */
   private buildSpeakFeedbackPrompt(
-    attempts: Array<{
-      recognizedText: string;
-      issues: PronunciationIssue[];
-    }>,
+    minimal: MinimalPronunciation,
     nativeLanguage: string,
   ): string {
-    const payload = attempts.map((attempt, index) => ({
-      attempt: index + 1,
-      recognized_text: attempt.recognizedText,
-      issues: attempt.issues,
-    }));
-
     return `
 You are an English pronunciation coach.
-Write feedback in the user's native language: "${nativeLanguage}".
+Respond in the learner's native language: ${nativeLanguage}.
+The learner just completed an English pronunciation exercise.
+Below is their assessment result (only problematic words included):
+${JSON.stringify(minimal)}
 
-Input JSON (attempts in chronological order):
-${JSON.stringify(payload)}
+Instructions:
+- Maximum 15 words in ${nativeLanguage}
+- Identify the single worst phoneme error (lowest score in ph[])
+- Convert Azure phoneme code to IPA (e.g. "ao"→/ɔː/, "ae"→/æ/, "iy"→/iː/)
+- If words[] is empty or score >= 95: give brief praise only
 
-Requirements:
-- Output must be valid Markdown.
-- Write 1 concise sentences focused on pronunciation quality.
-- If there are mispronounced words, mention each word and include its standard IPA in parentheses (example: word (/wɜːd/)).
-- If there are multiple attempts, mention improvement trend or repeated mistakes.
-- If no clear mistakes are found, give short praise and 1 small suggestion.
+Phoneme mapping reference:
+ao→/ɔː/, ae→/æ/, iy→/iː/, ah→/ʌ/, eh→/ɛ/,
+uw→/uː/, uh→/ʊ/, er→/ɜː/, ay→/aɪ/, aw→/aʊ/,
+oy→/ɔɪ/, th→/θ/, dh→/ð/, sh→/ʃ/, zh→/ʒ/,
+ch→/tʃ/, jh→/dʒ/, ng→/ŋ/, r→/r/
+
+Formatting rules (Markdown):
+- Wrap the word in bold
+- Wrap the IPA phoneme in bold
+- Wrap the core fix tip (1-2 key words) in bold
+- Plain text for the rest
+- No bullet points, no headers
+
+Output examples:
+- "Âm **/ɔː/** trong **boarding** chưa đúng. Tròn môi, **kéo dài** âm hơn."
+- "**boarding**의 **/ɔː/** 발음이 짧아요. 입술을 둥글게 **길게** 발음하세요."
+- "**boarding**の**/ɔː/**が短い。口を丸めて**長く**伸ばして。"
+
+Output: Markdown text only, no extra formatting beyond bold.
 `.trim();
   }
 
@@ -727,7 +746,7 @@ Requirements:
 
   private async streamSpeakFeedbackWithOpenAI(params: {
     userId: string;
-    attempts: Array<{ recognizedText: string; issues: PronunciationIssue[] }>;
+    minimal: MinimalPronunciation;
     onToken: (token: string) => void;
   }): Promise<string> {
     const profile = await this.dataSource.getRepository(Profile).findOne({
@@ -735,11 +754,10 @@ Requirements:
       select: ['nativeLanguage'],
     });
     const nativeLanguage = profile?.nativeLanguage?.trim() || 'English';
-    const prompt = this.buildSpeakFeedbackPrompt(params.attempts, nativeLanguage);
-    console.log('Promt;: ', prompt);
+    const prompt = this.buildSpeakFeedbackPrompt(params.minimal, nativeLanguage);
     return await this.openaiService.streamPrompt(prompt, {
       temperature: 0.2,
-      max_completion_tokens: 220,
+      max_completion_tokens: 120,
       onToken: params.onToken,
     });
   }
@@ -1177,9 +1195,10 @@ Requirements:
         rawAssessmentResponse: evaluationFormat,
       });
 
+      const minimal = buildMinimalPronunciation(azure.raw);
       const comment = await this.streamSpeakFeedbackWithOpenAI({
         userId: dto.userId,
-        attempts,
+        minimal,
         onToken: stream.onCommentToken,
       });
       const evaluationResult = {

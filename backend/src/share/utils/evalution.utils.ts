@@ -462,6 +462,13 @@ export interface PronunciationAssessmentResult {
       Duration?: number;
       AccuracyScore?: number;
       ErrorType?: string;
+      PronScore?: number;
+      Phonemes?: Array<{
+        Phoneme?: string;
+        Offset?: number;
+        Duration?: number;
+        AccuracyScore?: number;
+      }>;
     }>;
   }>;
 }
