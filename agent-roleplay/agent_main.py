@@ -102,6 +102,7 @@ from audio_capture import UserAudioCapture
 from pronunciation import assess_pronunciation, is_english_utterance
 from stt_hallucination import is_likely_stt_hallucination, is_prompt_echo
 from tool_call_sanitizer import sanitize_text_stream
+from utterance_eval import score_utterance
 
 
 load_dotenv()
@@ -695,6 +696,18 @@ async def entrypoint(ctx: JobContext) -> None:
         for piece in (t.content or "").split():
             scenario_words.add(piece.strip(".,!?;:\"'()[]_").lower())
 
+    # Per-utterance grammar + communication scorer (bug fix): Azure only
+    # yields prosody/accuracy/fluency, so the inline score card had EMPTY
+    # Grammar (Ngữ pháp) + Communication (Giao tiếp) columns. We score each
+    # English utterance with a cheap LLM call so all 3 components are
+    # populated per turn. Best-effort: on failure score_utterance returns
+    # None and we fall back to 0 (the prior behaviour). Reuse a single
+    # client; gpt-4o-mini keeps latency/cost low regardless of cfg model.
+    eval_client = OpenAIClient(api_key=cfg.openai_api_key)
+    scenario_context = " ".join(
+        (t.content or "").strip() for t in sess_state.state.tasks if (t.content or "").strip()
+    ).strip()
+
     # ── STT prompt — English language anchor (2026-06-01, Option 2) ───
     # A Whisper `prompt=` is sent again, but as a NON-CONVERSATIONAL English
     # VOCABULARY LIST (not a greeting). With no prompt, gpt-4o-transcribe lost
@@ -900,13 +913,30 @@ async def entrypoint(ctx: JobContext) -> None:
                 await context_client.refresh_user_summary(sess_state.user_id)
             except Exception as e:  # noqa: BLE001
                 log.warning("refresh_user_summary failed: %s", e)
+            # Grammar + communication for THIS utterance so the inline card's
+            # "Ngữ pháp" / "Giao tiếp" columns aren't blank. Run off-thread;
+            # None → fall back to 0 (prior behaviour, FE shows blank).
+            grammar_score = 0
+            comm_score = 0
+            try:
+                utter = await asyncio.to_thread(
+                    score_utterance,
+                    eval_client,
+                    scores.recognized_text or reference_text,
+                    scenario_context=scenario_context,
+                )
+                if utter is not None:
+                    grammar_score = utter.grammar
+                    comm_score = utter.communication
+            except Exception as e:  # noqa: BLE001
+                log.warning("score_utterance failed: %s", e)
             await emit_evaluation_result(
                 ctx.room,
                 pron_score=scores.pron_score,
                 fluency_score=scores.fluency_score,
                 prosody_score=scores.prosody_score,
-                grammar_score=0,
-                comm_score=0,
+                grammar_score=grammar_score,
+                comm_score=comm_score,
             )
         except Exception as e:  # noqa: BLE001
             log.exception("_assess_and_broadcast failed: %s", e)
