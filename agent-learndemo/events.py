@@ -105,16 +105,29 @@ async def emit_evaluation_result(
     pron_score: int,
     fluency_score: int = 0,
     prosody_score: int = 0,
-    grammar_score: int = 0,
-    comm_score: int = 0,
+    accuracy_score: int | None = None,
+    completeness_score: int | None = None,
+    grammar_score: int | None = None,
+    comm_score: int | None = None,
 ) -> None:
-    scores = {
-        "pron_score": pron_score,
-        "fluency_score": fluency_score,
-        "prosody_score": prosody_score,
-        "grammar_score": grammar_score,
-        "comm_score": comm_score,
-    }
+    # pron_score is the headline (iOS maps it to ScoreModel.total). The remaining
+    # keys become skill rows in display order. accuracy / completeness are Azure
+    # metrics surfaced only when the caller passes them (Tab 1 Learning + Demo);
+    # callers that don't (RolePlay) keep the original pron/fluency/prosody set.
+    scores: dict[str, int] = {"pron_score": pron_score}
+    if accuracy_score is not None:
+        scores["accuracy_score"] = accuracy_score
+    scores["fluency_score"] = fluency_score
+    if completeness_score is not None:
+        scores["completeness_score"] = completeness_score
+    scores["prosody_score"] = prosody_score
+    # Omit grammar / communication entirely when not scored (Demo Learning does
+    # not compute them). iOS iterates scores[] and skips keys it doesn't find, so
+    # the FE shows only the components present instead of blank/zero rows.
+    if grammar_score is not None:
+        scores["grammar_score"] = grammar_score
+    if comm_score is not None:
+        scores["comm_score"] = comm_score
     await publish_json(room, _build_eval_result_payload(scores))
 
 

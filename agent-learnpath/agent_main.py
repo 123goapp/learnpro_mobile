@@ -948,13 +948,17 @@ async def entrypoint(ctx: JobContext) -> None:
             except Exception as e:  # noqa: BLE001
                 log.warning("refresh_user_summary failed: %s", e)
 
+            # Tab 1 Learning does not score grammar / communication, so omit
+            # those keys (grammar_score / comm_score default to None → not sent).
+            # Accuracy + Completeness ARE Azure metrics, so surface them too — iOS
+            # renders the score keys it recognises and skips the rest.
             await emit_evaluation_result(
                 ctx.room,
                 pron_score=scores.pron_score,
+                accuracy_score=scores.accuracy_score,
                 fluency_score=scores.fluency_score,
+                completeness_score=scores.completeness_score,
                 prosody_score=scores.prosody_score,
-                grammar_score=0,
-                comm_score=0,
             )
         except Exception as e:  # noqa: BLE001
             log.exception("_assess_and_broadcast failed: %s", e)

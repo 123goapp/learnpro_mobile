@@ -100,21 +100,104 @@ async def test_evaluation_result_nested_shape_for_ios():
         pron_score=92,
         fluency_score=88,
         prosody_score=85,
-        grammar_score=0,
-        comm_score=0,
     )
     p = _captured_payload(pub)
     assert p["type"] == "evaluation_message"
     msg = p["message"]
     assert msg["type"] == "evaluation.result"
     scores = msg["data"]["data"]["rawAssessmentResponse"]["scores"]
-    # The 5-score shape iOS pulls into ScoreSkillType/.pronunciation.
     by_key = {s["key"]: s["score"] for s in scores}
     assert by_key["pron_score"] == 92
     assert by_key["fluency_score"] == 88
     assert by_key["prosody_score"] == 85
-    assert by_key["grammar_score"] == 0
-    assert by_key["comm_score"] == 0
+
+
+@pytest.mark.asyncio
+async def test_evaluation_result_omits_ungraded_grammar_and_comm():
+    """Tab 1 Learning does NOT score grammar / communication. The agent must
+    OMIT those keys (not send 0) so the iOS score card shows only the components
+    present — iOS iterates scores[] and skips absent keys. Sending 0 would draw
+    two empty/zero rows the user does not want."""
+    room, pub = _make_room_mock()
+    await emit_evaluation_result(
+        room,
+        pron_score=92,
+        fluency_score=88,
+        prosody_score=85,
+    )
+    scores = _captured_payload(pub)["message"]["data"]["data"]["rawAssessmentResponse"]["scores"]
+    keys = {s["key"] for s in scores}
+    assert keys == {"pron_score", "fluency_score", "prosody_score"}
+    assert "grammar_score" not in keys
+    assert "comm_score" not in keys
+
+
+@pytest.mark.asyncio
+async def test_evaluation_result_includes_grammar_and_comm_when_provided():
+    """When grammar / communication ARE scored (e.g. the RolePlay flow reusing
+    this helper), passing explicit values keeps the keys present."""
+    room, pub = _make_room_mock()
+    await emit_evaluation_result(
+        room,
+        pron_score=90,
+        fluency_score=80,
+        prosody_score=70,
+        grammar_score=75,
+        comm_score=65,
+    )
+    scores = _captured_payload(pub)["message"]["data"]["data"]["rawAssessmentResponse"]["scores"]
+    by_key = {s["key"]: s["score"] for s in scores}
+    assert by_key["grammar_score"] == 75
+    assert by_key["comm_score"] == 65
+
+
+@pytest.mark.asyncio
+async def test_evaluation_result_includes_accuracy_and_completeness_when_provided():
+    """Tab 1 Learning + Demo pass the two extra Azure metrics. When present they
+    must appear in scores[] in display order: pron, accuracy, fluency,
+    completeness, prosody — so the iOS card can render all five Azure rows."""
+    room, pub = _make_room_mock()
+    await emit_evaluation_result(
+        room,
+        pron_score=92,
+        accuracy_score=95,
+        fluency_score=88,
+        completeness_score=100,
+        prosody_score=85,
+    )
+    scores = _captured_payload(pub)["message"]["data"]["data"]["rawAssessmentResponse"]["scores"]
+    by_key = {s["key"]: s["score"] for s in scores}
+    assert by_key["accuracy_score"] == 95
+    assert by_key["completeness_score"] == 100
+    # Display order preserved (insertion order of the dict → JSON array order).
+    keys_in_order = [s["key"] for s in scores]
+    assert keys_in_order == [
+        "pron_score",
+        "accuracy_score",
+        "fluency_score",
+        "completeness_score",
+        "prosody_score",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_evaluation_result_omits_accuracy_and_completeness_for_roleplay():
+    """RolePlay reuses this helper without the extra Azure metrics. accuracy /
+    completeness must stay absent (default None → not sent) so the RolePlay card
+    keeps its original pron/fluency/prosody (+ grammar/comm) layout untouched."""
+    room, pub = _make_room_mock()
+    await emit_evaluation_result(
+        room,
+        pron_score=90,
+        fluency_score=80,
+        prosody_score=70,
+        grammar_score=75,
+        comm_score=65,
+    )
+    scores = _captured_payload(pub)["message"]["data"]["data"]["rawAssessmentResponse"]["scores"]
+    keys = {s["key"] for s in scores}
+    assert "accuracy_score" not in keys
+    assert "completeness_score" not in keys
 
 
 @pytest.mark.asyncio
