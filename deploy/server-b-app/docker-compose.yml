@@ -214,5 +214,39 @@ services:
     ports:
       - "5055:5055"
 
+  # Text-to-speech microservice — drop-in replacement for the legacy
+  # aichat.nowtechai.com TTS proxy the iOS app calls to speak lesson text aloud.
+  # Same HTTP contract (POST /now/v1/ai-proxy/text-to-speech → raw mp3 bytes),
+  # but synthesis via OpenAI gpt-4o-mini-tts (honours voice + tone instructions)
+  # and the route is protected by the app's EXISTING RS256 JWT — verified with
+  # the PUBLIC key only (JWT_PUBLIC_KEY from .env), so no secret is held here and
+  # we can rate-limit / log per userId (the token's `sub`). The app's legacy HMAC
+  # headers are still sent but ignored. Stateless, no DB. Audio is cached in the
+  # local redis (key = model+voice+format+content, no userId) so repeated lesson
+  # text skips re-synthesis. FE change = repoint AppConstants.URLs.speech only.
+  speech-service:
+    build:
+      context: ../../speech-service
+      dockerfile: Dockerfile
+    container_name: linaoi-speech-service
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../../.env
+    environment:
+      # OPENAI_API_KEY + JWT_PUBLIC_KEY come from .env (already present for the
+      # backend/agents). PORT defaults to 5056 inside the image.
+      PORT: "5056"
+      SPEECH_TTS_MODEL: gpt-4o-mini-tts
+      # Shared audio cache → repeated lesson sentences skip the model entirely.
+      # Reuses the local redis service (same internal network). REDIS_PASSWORD
+      # comes from .env.
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    ports:
+      - "5056:5056"
+
 volumes:
   pgdata:
