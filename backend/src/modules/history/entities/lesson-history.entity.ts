@@ -48,6 +48,15 @@ export class LessonHistorySummary {
   @Column({ type: 'int', default: 0 })
   vocabDone: number;
 
+  /**
+   * Completion-attempt counter (starts at 1). Bumped by a full lesson reset so
+   * the COMPLETE_ALL_TABS (+20) idempotency key
+   * `complete_all_tabs:<user>:<bundle>:a<attempt>` rolls over — exactly-once per
+   * attempt, re-grantable after reset. Not surfaced to the FE.
+   */
+  @Column({ type: 'int', default: 1 })
+  attempt: number;
+
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 

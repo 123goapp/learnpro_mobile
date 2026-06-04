@@ -134,6 +134,11 @@ export class LessonsService {
         historiesLessonBundle.completionStatus = null;
         historiesLessonBundle.taskDone = 0;
         historiesLessonBundle.vocabDone = 0;
+        // ✅ Over-grant fix: a full reset starts a NEW completion attempt, so the
+        // next "all 3 tabs at 100%" earns a fresh +20 (COMPLETE_ALL_TABS) under a
+        // new idempotency key, while re-opening the result screen within the same
+        // attempt stays exactly-once.
+        historiesLessonBundle.attempt = (historiesLessonBundle.attempt ?? 1) + 1;
         await this.lessonSummaryRepo.save(historiesLessonBundle);
         stepResult.lessonSummaryReset = true;
       } else {
@@ -1091,7 +1096,19 @@ Yêu cầu:
 
     const completionPercentage = Number(result?.completionPercentage ?? 0);
     if (completionPercentage === 100) {
-      await this.coinService.applyBySource(userId, CoinTransactionSource.COMPLETE_ALL_TABS);
+      // ✅ Over-grant fix: the Overall result screen is (re)opened many times, so
+      // the unkeyed applyBySource granted +20 on every open. Key the grant by the
+      // current completion attempt — exactly-once per attempt, but a full reset
+      // bumps `attempt` (see resetLesson) so finishing all 3 tabs again re-grants.
+      const summary = await this.lessonSummaryRepo.findOne({
+        where: { userId, lessonId: lessonBundleId },
+      });
+      const attempt = summary?.attempt ?? 1;
+      await this.coinService.applyBySourceOnce(
+        userId,
+        CoinTransactionSource.COMPLETE_ALL_TABS,
+        `complete_all_tabs:${userId}:${lessonBundleId}:a${attempt}`,
+      );
     }
 
     stream.onEvaluation(result);
