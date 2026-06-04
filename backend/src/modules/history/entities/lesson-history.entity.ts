@@ -57,6 +57,34 @@ export class LessonHistorySummary {
   @Column({ type: 'int', default: 1 })
   attempt: number;
 
+  /**
+   * Per-(user,bundle) LEARN-tab completion-attempt counter (starts at 1).
+   *
+   * The LEARN source rows (`user_progress_history`) are DELETED on reset, so a
+   * learn-tab attempt cannot live there (a fresh row would always default back
+   * to 1 and the +5 reward would never re-grant). This bundle-level row instead
+   * survives every reset. Since `lesson_history_summary.lessonId` == the bundle
+   * id == `learningLessonId` (verified 1:1 in prod), it keys the LEARN
+   * completion-coin idempotency string `complete_learn:<user>:<learningLessonId>:a<attempt>`.
+   * Bumped by ProgressLessonService.deleteUserProgress (the single learn-reset
+   * path, used by both full and standalone reset). Not surfaced to the FE.
+   */
+  @Column({ type: 'int', default: 1 })
+  learnAttempt: number;
+
+  /**
+   * Sticky unlock high-water-mark. Set true the first time a lesson reaches
+   * 100% completion and NEVER cleared by a reset. The Home/learning listing
+   * uses it to keep a previously-completed lesson reported as completed
+   * (completionPercentage=100) even after its progress rows are wiped by a
+   * reset — so resetting an earlier lesson cannot re-lock later lessons that
+   * the user already unlocked (sequential-unlock is one-way). FE-impact=0: the
+   * app still locks purely on completionPercentage==0, we just never report 0
+   * for a lesson the user already passed.
+   */
+  @Column({ type: 'boolean', default: false })
+  everCompleted: boolean;
+
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 

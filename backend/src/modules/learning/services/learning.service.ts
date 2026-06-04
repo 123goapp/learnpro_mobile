@@ -347,6 +347,9 @@ export class LearningService {
         COALESCE(rh."completionPercentage", 0) AS "roleplayCompletionPercentage",
         CASE WHEN rh."updatedAt" IS NULL THEN false ELSE true END AS "hasRoleplayHistory",
         COALESCE(rh."hasUserMessage", false) AS "hasRoleplayUserMessage",
+        COALESCE(rh."attempt", 1) AS "roleplayAttempt",
+        COALESCE(lhs."everCompleted", false) AS "everCompleted",
+        COALESCE(lhs."learnAttempt", 1) AS "learnAttempt",
 
         ROUND(
           (
@@ -422,6 +425,7 @@ export class LearningService {
         SELECT
           h."completionPercentage",
           h."updatedAt",
+          h."attempt",
           EXISTS (
             SELECT 1
             FROM "progress_roleplay_livekit" p
@@ -437,6 +441,14 @@ export class LearningService {
         LIMIT 1
       ) rh ON true
 
+      -- Sticky unlock high-water-mark. Survives a reset (the reset path keeps
+      -- this row, only zeroing its percentages), so a lesson the user already
+      -- completed stays reported as completed and cannot be re-locked when an
+      -- earlier lesson is reset.
+      LEFT JOIN "lesson_history_summary" lhs
+        ON lhs."userId" = $1
+        AND lhs."lessonId" = lb."id"
+
       WHERE lb."id" = ANY($2::int[])
 
       ORDER BY ll."order" ASC NULLS LAST, lb."id" ASC
@@ -449,7 +461,11 @@ export class LearningService {
     let hasActiveLesson = false;
     let hasCompletedBefore = false;
 
-    return rows.map((row: Record<string, unknown>) => {
+    // Lessons observed at 100% on this read whose sticky flag is not yet set —
+    // persisted after the map so future resets keep them unlocked.
+    const lessonIdsToMarkUnlocked: number[] = [];
+
+    const result = rows.map((row: Record<string, unknown>) => {
       const normalizePercentage = (value: unknown): number => {
         const numericValue = Number(value ?? 0);
         if (!Number.isFinite(numericValue) || numericValue <= 0) return 0;
@@ -471,17 +487,39 @@ export class LearningService {
 
       const learningCompletionPercentage = normalizePercentage(row.learningCompletionPercentage);
       const speakCompletionPercentage = normalizePercentage(row.speakCompletionPercentage);
-      const completionPercentage = Math.round(
+      // Real (live) overall percentage from the 3 source tables. Drives
+      // completionStatus, level-progress counting and coin grants — these must
+      // reflect the post-reset truth (a reset DOES delete the source rows).
+      const realCompletionPercentage = Math.round(
         (learningCompletionPercentage + speakCompletionPercentage + roleplayCompletionPercentage) /
           3,
       );
+
+      const everCompleted =
+        row.everCompleted === true ||
+        row.everCompleted === 'true' ||
+        row.everCompleted === 1 ||
+        row.everCompleted === '1';
+
+      const lessonId = Number(row.lessonId ?? 0);
+      if (realCompletionPercentage >= 100 && !everCompleted && lessonId > 0) {
+        lessonIdsToMarkUnlocked.push(lessonId);
+      }
+
+      // Sticky high-water-mark for the lock-driving field ONLY: a lesson the
+      // user already completed (or completes now) must never report < 100 to the
+      // FE, otherwise resetting an earlier lesson steals the single "current"
+      // slot and re-locks later unlocked lessons. Sub-bars below stay real so
+      // the user still sees which tab needs redoing after a reset.
+      const completionPercentage =
+        realCompletionPercentage >= 100 || everCompleted ? 100 : realCompletionPercentage;
 
       const isCompleted =
         row.completionStatus === true ||
         row.completionStatus === 'true' ||
         row.completionStatus === 1 ||
         row.completionStatus === '1' ||
-        completionPercentage >= 100;
+        realCompletionPercentage >= 100;
 
       const isIncomplete =
         row.completionStatus === false ||
@@ -503,7 +541,7 @@ export class LearningService {
       }
 
       return {
-        lessonId: Number(row.lessonId ?? 0),
+        lessonId,
 
         completionStatus,
 
@@ -515,6 +553,42 @@ export class LearningService {
         updatedAt: row.updatedAt ? new Date(String(row.updatedAt)) : null,
       };
     });
+
+    // Persist the sticky unlock flag for lessons observed at 100% on this read.
+    // Best-effort: a failure here must never break the Home/lesson listing.
+    if (lessonIdsToMarkUnlocked.length > 0) {
+      await this.markLessonsUnlocked(userId, lessonIdsToMarkUnlocked);
+    }
+
+    return result;
+  }
+
+  /**
+   * Idempotently records the sticky unlock high-water-mark
+   * (`lesson_history_summary.everCompleted = true`) for lessons just observed at
+   * 100%. Upserts so an agent-driven completion (which never creates a
+   * lesson_history_summary row) still gets a row carrying the flag. NEVER cleared
+   * by a reset (the reset path keeps this row), which is exactly what keeps a
+   * previously-completed lesson unlocked. Best-effort.
+   */
+  private async markLessonsUnlocked(userId: string, lessonIds: number[]): Promise<void> {
+    if (!userId || !Array.isArray(lessonIds) || lessonIds.length === 0) return;
+    const uniqueIds = [...new Set(lessonIds.filter((id) => Number.isFinite(id) && id > 0))];
+    if (uniqueIds.length === 0) return;
+    try {
+      await this.dataSource.query(
+        `
+        INSERT INTO "lesson_history_summary" ("userId", "lessonId", "everCompleted")
+        SELECT $1, x, true FROM UNNEST($2::int[]) AS x
+        ON CONFLICT ("userId", "lessonId")
+        DO UPDATE SET "everCompleted" = true
+        `,
+        [userId, uniqueIds],
+      );
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`markLessonsUnlocked failed (non-fatal): ${message}`);
+    }
   }
 
   /**
@@ -556,19 +630,23 @@ export class LearningService {
       for (const row of rows) {
         const learningLessonId = Number(row.learningLessonId ?? 0);
         if (learningLessonId > 0 && isComplete(row.learningCompletionPercentage)) {
+          // Bug 1: attempt-scoped so a learn reset + re-completion re-grants.
+          const learnAttempt = Number(row.learnAttempt ?? 1);
           await this.coinService.applyBySourceOnce(
             userId,
             CoinTransactionSource.COMPLETE_LESSON_LEARN,
-            `complete_learn:${userId}:${learningLessonId}`,
+            `complete_learn:${userId}:${learningLessonId}:a${learnAttempt}`,
           );
         }
 
         const roleplayId = Number(row.roleplayId ?? 0);
         if (roleplayId > 0 && isComplete(row.roleplayCompletionPercentage)) {
+          // Bug 1: attempt-scoped so a roleplay reset + re-completion re-grants.
+          const roleplayAttempt = Number(row.roleplayAttempt ?? 1);
           await this.coinService.applyBySourceOnce(
             userId,
             CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-            `complete_roleplay:${userId}:${roleplayId}`,
+            `complete_roleplay:${userId}:${roleplayId}:a${roleplayAttempt}`,
           );
         }
       }

@@ -102,12 +102,16 @@ export class RoleplayLivekitService {
     // from the FULL, pre-dedup history list so the reward fires for any roleplay the
     // user ever finished, regardless of the current (possibly restarted) row.
     const completedRoleplayIds = new Set<number>();
+    // Bug 1: per-roleplay completion attempt (survives reset) → attempt-scoped
+    // coin key so a reset + re-completion re-grants the +10/+30 reward.
+    const attemptByRoleplayId = new Map<number, number>();
 
     if (userId && roleplayIds.length) {
       const histories = await this.historyService.getHistoryManyIds(userId, roleplayIds);
       for (const history of histories) {
         if (history.completionStatus === true) {
           completedRoleplayIds.add(history.roleplayId);
+          attemptByRoleplayId.set(history.roleplayId, history.attempt ?? 1);
         }
         if (progressByRoleplayId.has(history.roleplayId)) continue;
         // A genuinely completed roleplay ALWAYS leaves progress_roleplay_livekit
@@ -133,7 +137,12 @@ export class RoleplayLivekitService {
       }
     }
 
-    await this.grantRoleplayCompletionCoins(userId, sortedRoleplays, completedRoleplayIds);
+    await this.grantRoleplayCompletionCoins(
+      userId,
+      sortedRoleplays,
+      completedRoleplayIds,
+      attemptByRoleplayId,
+    );
 
     return categories.map((category) => ({
       ...category,
@@ -186,6 +195,7 @@ export class RoleplayLivekitService {
     userId: string | undefined,
     roleplays: Roleplay[],
     completedRoleplayIds: Set<number>,
+    attemptByRoleplayId: Map<number, number>,
   ): Promise<void> {
     if (!userId || completedRoleplayIds.size === 0) {
       return;
@@ -202,10 +212,15 @@ export class RoleplayLivekitService {
         // COMPLETE_LESSON_ROLEPLAY amount (10); any other type overrides to 30.
         const rewardAmount =
           typeById.get(roleplayId) === TypeRoleplayLearning.LEARNING ? undefined : 30;
+        // Bug 1: attempt-scoped key so a roleplay reset + re-completion re-grants
+        // the reward. `attempt` survives the reset (history row is UPDATEd, not
+        // deleted) and is bumped in resetProgress(); defaults to 1 for rows that
+        // predate the column / were never reset.
+        const attempt = attemptByRoleplayId.get(roleplayId) ?? 1;
         await this.coinService.applyBySourceOnce(
           userId,
           CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-          `complete_roleplay:${userId}:${roleplayId}`,
+          `complete_roleplay:${userId}:${roleplayId}:a${attempt}`,
           rewardAmount,
         );
       }

@@ -55,10 +55,12 @@ export class ChatRoleplayLivekitService {
       // same tasks, but resultLesson() can reset a lesson's tasks/status, after
       // which a re-completion would re-grant; the idempotency key makes the
       // reward exactly-once regardless of how the result screen is re-hit.
+      // Bug 1: attempt-scoped so a roleplay reset + re-completion re-grants. The
+      // `attempt` survives the reset (the history row is UPDATEd, not deleted).
       await this.coinService.applyBySourceOnce(
         userId,
         CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-        `complete_roleplay:${userId}:${lessonId}`,
+        `complete_roleplay:${userId}:${lessonId}:a${history.attempt ?? 1}`,
         rewardAmount,
       );
     }
@@ -174,6 +176,13 @@ export class ChatRoleplayLivekitService {
           completionPercentage: 0,
         },
       );
+
+      // Bug 1: a reset starts a NEW completion attempt for this roleplay, so the
+      // ROLEPLAY +10/+30 idempotency key
+      // `complete_roleplay:<user>:<roleplayId>:a<attempt>` rolls over and the
+      // reward can be earned again on re-completion. The history row is UPDATEd
+      // above (not deleted), so this counter survives.
+      await historyRepository.increment({ id: In(historyIds) }, 'attempt', 1);
 
       // 4. Xóa EvaluationHistory của roleplay này
       const evaluationHistoryRepo = manager.getRepository(EvaluationHistory);

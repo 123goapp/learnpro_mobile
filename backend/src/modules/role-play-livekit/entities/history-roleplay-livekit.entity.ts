@@ -54,6 +54,18 @@ export class HistoryRoleplayLivekit {
   @Column({ type: 'int', default: 0 })
   completionPercentage?: number;
 
+  /**
+   * Per-(user,roleplay) completion-attempt counter (starts at 1). Bumped by a
+   * roleplay reset (full lesson reset OR standalone roleplay reset — both go
+   * through ChatRoleplayLivekitService.resetProgress, which UPDATEs this row
+   * rather than deleting it, so the counter survives). Drives the ROLEPLAY
+   * completion-coin idempotency key
+   * `complete_roleplay:<user>:<roleplayId>:a<attempt>` so the +10/+30 reward
+   * re-grants exactly-once after a reset. Not surfaced to the FE.
+   */
+  @Column({ type: 'int', default: 1 })
+  attempt: number;
+
   // End-of-session feedback persisted by the RolePlay agent (end_roleplay):
   // { comm_score, grammar_score, vocab_score, highlights[], errors[],
   //   suggestions[], completed_tasks, total_tasks }. Nullable — legacy rows

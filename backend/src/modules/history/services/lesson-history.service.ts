@@ -205,10 +205,16 @@ export class LessonHistoryService {
   ): Promise<void> {
     try {
       if (learningProgress?.completionStatus === true) {
+        // Bug 1: attempt-scoped so a LEARN reset (DELETEs user_progress_history)
+        // + re-completion re-grants. `learnAttempt` lives on lesson_history_summary
+        // (the bundle row survives reset) keyed by lessonId (== learningLessonId ==
+        // bundle id). Defaults to 1 when no summary row exists yet.
+        const summary = await this.summaryRepo.findOne({ where: { userId, lessonId } });
+        const learnAttempt = Number(summary?.learnAttempt ?? 1) || 1;
         await this.coinService.applyBySourceOnce(
           userId,
           CoinTransactionSource.COMPLETE_LESSON_LEARN,
-          `complete_learn:${userId}:${lessonId}`,
+          `complete_learn:${userId}:${lessonId}:a${learnAttempt}`,
         );
       }
 
@@ -217,10 +223,14 @@ export class LessonHistoryService {
         // COMPLETE_LESSON_ROLEPLAY amount (10); any other type overrides to 30.
         const rewardAmount =
           roleplayHistory.roleplay?.typeLearning === TypeRoleplayLearning.LEARNING ? undefined : 30;
+        // Bug 1: attempt-scoped so a roleplay reset + re-completion re-grants.
+        // `attempt` survives the reset (history_roleplay_livekit is UPDATEd, not
+        // deleted) and is bumped in resetProgress(); defaults to 1.
+        const roleplayAttempt = Number(roleplayHistory.attempt ?? 1) || 1;
         await this.coinService.applyBySourceOnce(
           userId,
           CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-          `complete_roleplay:${userId}:${lessonId}`,
+          `complete_roleplay:${userId}:${roleplayHistory.roleplayId}:a${roleplayAttempt}`,
           rewardAmount,
         );
       }

@@ -51,6 +51,17 @@ export class ProgressSpeak {
   @Column({ type: 'int', default: 0 })
   completionPercentage?: number;
 
+  /**
+   * Per-(user,speak) completion-attempt counter (starts at 1). Bumped by a speak
+   * reset (full lesson reset OR standalone speak reset — both go through
+   * HistoriesSpeakService.reset, which UPDATEs this row rather than deleting it,
+   * so the counter survives). Drives the SPEAK completion-coin idempotency key
+   * `complete_speak:<user>:<speakId>:a<attempt>` so the +5 reward re-grants
+   * exactly-once after a reset. Not surfaced to the FE.
+   */
+  @Column({ type: 'int', default: 1 })
+  attempt: number;
+
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 

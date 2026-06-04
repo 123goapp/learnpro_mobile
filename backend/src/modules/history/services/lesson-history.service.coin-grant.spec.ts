@@ -37,6 +37,8 @@ type Rows = {
   speak?: Partial<ProgressSpeak> | null;
   roleplay?: Partial<HistoryRoleplayLivekit> | null;
   taskCount?: number;
+  // Bug 1: lesson_history_summary.learnAttempt surfaced for the LEARN coin key.
+  summaryLearnAttempt?: number;
 };
 
 function buildService(rows: Rows) {
@@ -61,7 +63,11 @@ function buildService(rows: Rows) {
   };
 
   const summaryRepo = {
-    findOne: jest.fn().mockResolvedValue(null),
+    findOne: jest
+      .fn()
+      .mockResolvedValue(
+        rows.summaryLearnAttempt != null ? { learnAttempt: rows.summaryLearnAttempt } : null,
+      ),
     create: jest.fn((x: unknown) => x),
     save: jest.fn(async (x: unknown) => x),
   };
@@ -91,11 +97,14 @@ function buildService(rows: Rows) {
 
 const USER = 'user-1';
 const LESSON = 42;
+// Distinct from LESSON to prove the ROLEPLAY key is scoped by roleplayId (not lessonId).
+const ROLEPLAY_ID = 99;
 
 describe('LessonHistoryService — agent-flow completion coin grant', () => {
   it('grants ROLEPLAY (+10 default) once when completionStatus is true (LEARNING type)', async () => {
     const { service, applyBySourceOnce } = buildService({
       roleplay: {
+        roleplayId: ROLEPLAY_ID,
         completionStatus: true,
         tasks: [1, 2, 3],
         roleplay: { typeLearning: TypeRoleplayLearning.LEARNING } as never,
@@ -108,7 +117,7 @@ describe('LessonHistoryService — agent-flow completion coin grant', () => {
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
       CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-      `complete_roleplay:${USER}:${LESSON}`,
+      `complete_roleplay:${USER}:${ROLEPLAY_ID}:a1`,
       undefined,
     );
   });
@@ -116,6 +125,7 @@ describe('LessonHistoryService — agent-flow completion coin grant', () => {
   it('overrides ROLEPLAY reward to 30 for non-LEARNING roleplay type', async () => {
     const { service, applyBySourceOnce } = buildService({
       roleplay: {
+        roleplayId: ROLEPLAY_ID,
         completionStatus: true,
         tasks: [1, 2, 3],
         roleplay: { typeLearning: 'PRACTICE' } as never,
@@ -128,7 +138,7 @@ describe('LessonHistoryService — agent-flow completion coin grant', () => {
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
       CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-      `complete_roleplay:${USER}:${LESSON}`,
+      `complete_roleplay:${USER}:${ROLEPLAY_ID}:a1`,
       30,
     );
   });
@@ -158,7 +168,7 @@ describe('LessonHistoryService — agent-flow completion coin grant', () => {
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
       CoinTransactionSource.COMPLETE_LESSON_LEARN,
-      `complete_learn:${USER}:${LESSON}`,
+      `complete_learn:${USER}:${LESSON}:a1`,
     );
   });
 
@@ -187,14 +197,58 @@ describe('LessonHistoryService — agent-flow completion coin grant', () => {
 
     expect(result).toBeDefined();
   });
+
+  // Bug 1: a reset bumps lesson_history_summary.learnAttempt and
+  // history_roleplay_livekit.attempt, rolling over the idempotency keys so a
+  // re-completion re-grants the reward.
+  it('scopes the LEARN key by the bumped lesson_history_summary.learnAttempt', async () => {
+    const { service, applyBySourceOnce } = buildService({
+      learning: {
+        completionStatus: true,
+        completionPercentage: 100,
+        userLearningLessonProgressHistory: [],
+      },
+      summaryLearnAttempt: 2,
+    });
+
+    await service.syncFromLearning(USER, LESSON);
+
+    expect(applyBySourceOnce).toHaveBeenCalledWith(
+      USER,
+      CoinTransactionSource.COMPLETE_LESSON_LEARN,
+      `complete_learn:${USER}:${LESSON}:a2`,
+    );
+  });
+
+  it('scopes the ROLEPLAY key by the bumped history_roleplay_livekit.attempt', async () => {
+    const { service, applyBySourceOnce } = buildService({
+      roleplay: {
+        roleplayId: ROLEPLAY_ID,
+        attempt: 4,
+        completionStatus: true,
+        tasks: [1, 2, 3],
+        roleplay: { typeLearning: TypeRoleplayLearning.LEARNING } as never,
+      },
+      taskCount: 3,
+    });
+
+    await service.syncFromRoleplay(USER, LESSON);
+
+    expect(applyBySourceOnce).toHaveBeenCalledWith(
+      USER,
+      CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+      `complete_roleplay:${USER}:${ROLEPLAY_ID}:a4`,
+      undefined,
+    );
+  });
 });
 
 describe('LessonHistoryService coin grant — source lock', () => {
   const source = fs.readFileSync(path.join(__dirname, 'lesson-history.service.ts'), 'utf8');
 
   it('grants both LEARN and ROLEPLAY completion coins with the shared idempotency keys', () => {
-    expect(source).toContain('complete_learn:${userId}:${lessonId}');
-    expect(source).toContain('complete_roleplay:${userId}:${lessonId}');
+    expect(source).toContain('complete_learn:${userId}:${lessonId}:a${learnAttempt}');
+    expect(source).toContain('complete_roleplay:${userId}:${roleplayHistory.roleplayId}:a${roleplayAttempt}');
     expect(source).toContain('COMPLETE_LESSON_LEARN');
     expect(source).toContain('COMPLETE_LESSON_ROLEPLAY');
   });

@@ -467,10 +467,12 @@ export class SpeaksService {
       // ✅ Bug 3: grant the speak-completion reward exactly once per user+lesson.
       // confirmNextWord re-saves at 100% on every subsequent word/replay, so
       // without the idempotency key the +5 reward was re-applied each time.
+      // Bug 1: attempt-scoped so a speak reset + re-completion re-grants. The
+      // `attempt` survives the reset (the row is UPDATEd, not deleted).
       await this.coinService.applyBySourceOnce(
         userId,
         CoinTransactionSource.COMPLETE_LESSON_SPEAK,
-        `complete_speak:${userId}:${lessonId}`,
+        `complete_speak:${userId}:${lessonId}:a${saved.attempt ?? 1}`,
       );
     }
     await this.speakWordHistoryRepo.save(

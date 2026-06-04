@@ -39,6 +39,9 @@ type SummaryRow = {
   learningCompletionPercentage: number;
   speakCompletionPercentage: number;
   roleplayCompletionPercentage: number;
+  // Bug 1: attempt counters surfaced by the raw query (COALESCE default 1).
+  learnAttempt?: number;
+  roleplayAttempt?: number;
 };
 
 function buildService(rows: SummaryRow[]) {
@@ -91,7 +94,7 @@ describe('LearningService — agent-flow completion coin grant (GET /learning ho
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
       CoinTransactionSource.COMPLETE_LESSON_LEARN,
-      `complete_learn:${USER}:1`,
+      `complete_learn:${USER}:1:a1`,
     );
   });
 
@@ -112,7 +115,7 @@ describe('LearningService — agent-flow completion coin grant (GET /learning ho
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
       CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-      `complete_roleplay:${USER}:31`,
+      `complete_roleplay:${USER}:31:a1`,
     );
   });
 
@@ -150,7 +153,7 @@ describe('LearningService — agent-flow completion coin grant (GET /learning ho
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
       CoinTransactionSource.COMPLETE_LESSON_LEARN,
-      `complete_learn:${USER}:12`,
+      `complete_learn:${USER}:12:a1`,
     );
   });
 
@@ -171,14 +174,46 @@ describe('LearningService — agent-flow completion coin grant (GET /learning ho
 
     expect(result).toBeDefined();
   });
+
+  // Bug 1: after a reset + re-completion the attempt counter rolls over, so the
+  // idempotency key changes and the reward is granted AGAIN (per the product rule
+  // "Reset học lại vẫn tính có thưởng coin"). The raw query returns the bumped
+  // learnAttempt / roleplayAttempt; the key must carry them.
+  it('scopes the LEARN/ROLEPLAY keys by the bumped attempt (re-grant after reset)', async () => {
+    const { getLessonSummaries, applyBySourceOnce } = buildService([
+      {
+        lessonId: 1,
+        learningLessonId: 1,
+        roleplayId: 31,
+        learningCompletionPercentage: 100,
+        speakCompletionPercentage: 0,
+        roleplayCompletionPercentage: 100,
+        learnAttempt: 2,
+        roleplayAttempt: 3,
+      },
+    ]);
+
+    await getLessonSummaries(USER, [1]);
+
+    expect(applyBySourceOnce).toHaveBeenCalledWith(
+      USER,
+      CoinTransactionSource.COMPLETE_LESSON_LEARN,
+      `complete_learn:${USER}:1:a2`,
+    );
+    expect(applyBySourceOnce).toHaveBeenCalledWith(
+      USER,
+      CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+      `complete_roleplay:${USER}:31:a3`,
+    );
+  });
 });
 
 describe('LearningService coin grant — source lock', () => {
   const source = fs.readFileSync(path.join(__dirname, 'learning.service.ts'), 'utf8');
 
   it('grants both LEARN and ROLEPLAY completion coins with the shared idempotency keys', () => {
-    expect(source).toContain('complete_learn:${userId}:${learningLessonId}');
-    expect(source).toContain('complete_roleplay:${userId}:${roleplayId}');
+    expect(source).toContain('complete_learn:${userId}:${learningLessonId}:a${learnAttempt}');
+    expect(source).toContain('complete_roleplay:${userId}:${roleplayId}:a${roleplayAttempt}');
     expect(source).toContain('COMPLETE_LESSON_LEARN');
     expect(source).toContain('COMPLETE_LESSON_ROLEPLAY');
   });

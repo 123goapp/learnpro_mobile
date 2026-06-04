@@ -51,6 +51,34 @@ export class AgentInstructionService {
     return totalSteps > 0 ? Math.min(Math.round((completedIds.length / totalSteps) * 100), 100) : 0;
   }
 
+  /**
+   * Bug 1: read the LEARN completion attempt for this user+lesson from
+   * `lesson_history_summary.learnAttempt`. The summary row survives a LEARN reset
+   * (which DELETEs user_progress_history), so this counter is the only durable
+   * place to scope the +5 idempotency key per re-completion. `lessonId` here ==
+   * `learningLessonId` == `lesson_history_summary.lessonId` == bundle id (verified
+   * on live DB). Best-effort: any read failure defaults the attempt to 1 so the
+   * coin-grant idempotency key stays well-formed and a DB hiccup never blocks the
+   * instruction response.
+   */
+  private async getLearnAttempt(userId: string, lessonId: number): Promise<number> {
+    try {
+      const rows = await this.historyRepo.manager.query(
+        'SELECT "learnAttempt" FROM "lesson_history_summary" WHERE "userId" = $1 AND "lessonId" = $2 LIMIT 1',
+        [userId, lessonId],
+      );
+      const value = Number(rows?.[0]?.learnAttempt);
+      return Number.isFinite(value) && value > 0 ? value : 1;
+    } catch (err) {
+      this.logger?.warn?.(
+        `[LearnCoin] getLearnAttempt failed user=${userId} lesson=${lessonId}: ${
+          (err as Error)?.message ?? err
+        }`,
+      );
+      return 1;
+    }
+  }
+
   private sortFilteredSteps(blocks: LearningLesson[]) {
     const allSteps = blocks.flatMap((block) =>
       (block.steps ?? []).map((step, index) => ({ block, step, originalIndex: index })),
@@ -153,10 +181,15 @@ export class AgentInstructionService {
       // The agent re-polls this endpoint after the lesson is already complete
       // (and the user can re-open/close the result screen), so without the
       // idempotency key the +5 reward was re-applied / drifted the balance.
+      // Bug 1: attempt-scoped so a LEARN reset (which DELETEs user_progress_history)
+      // + re-completion re-grants. `learnAttempt` lives on lesson_history_summary
+      // (the bundle row survives reset) keyed by lessonId (== learningLessonId ==
+      // bundleId). Defaults to 1 when no summary row exists yet.
+      const learnAttempt = await this.getLearnAttempt(userId, lessonId);
       await this.coinService.applyBySourceOnce(
         userId,
         CoinTransactionSource.COMPLETE_LESSON_LEARN,
-        `complete_learn:${userId}:${lessonId}`,
+        `complete_learn:${userId}:${lessonId}:a${learnAttempt}`,
       );
       return {
         instruction: this.buildCompletedInstruction(

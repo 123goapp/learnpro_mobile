@@ -136,6 +136,13 @@ export class SpeakProgressService {
           ],
         );
 
+        // Bug 1: a reset starts a NEW completion attempt for this speak tab, so
+        // the SPEAK +5 idempotency key `complete_speak:<user>:<speakId>:a<attempt>`
+        // rolls over and the reward can be earned again on re-completion (still
+        // exactly-once within the new attempt). The row is UPDATEd above (not
+        // deleted), so this counter survives.
+        await progressSpeakRepo.increment({ userId, lessonId }, 'attempt', 1);
+
         this.logger.log(
           `[ResetSpeakBackground] Done — ` +
             `contents=${contentIds.length}, ` +

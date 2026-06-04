@@ -1045,6 +1045,16 @@ export class UserProgressLessonHistoryService {
           await progressRepo.delete({
             userId,
           });
+
+          // Bug 1: a full wipe starts a NEW learn attempt for every lesson, so
+          // the LEARN +5 idempotency key
+          // `complete_learn:<user>:<learningLessonId>:a<learnAttempt>` rolls over
+          // and the reward can be earned again on re-completion. The summary rows
+          // survive the wipe (only the source progress is deleted).
+          await manager.query(
+            `UPDATE "lesson_history_summary" SET "learnAttempt" = "learnAttempt" + 1 WHERE "userId" = $1`,
+            [userId],
+          );
         } else {
           // Find ALL rows for this (userId, lessonId) — there can be multiple
           // if the user has restarted the lesson before (the agent creates a
@@ -1085,6 +1095,22 @@ export class UserProgressLessonHistoryService {
           // creates exactly one fresh row via get_or_create_progress_history,
           // so no duplicates can stack up between sessions.
           await progressRepo.delete({ id: In(progressIds) });
+
+          // Bug 1: a learn reset starts a NEW learn attempt, so the LEARN +5
+          // idempotency key `complete_learn:<user>:<learningLessonId>:a<learnAttempt>`
+          // rolls over and the reward can be earned again on re-completion. The
+          // learn source rows are DELETED on reset, so the counter cannot live on
+          // them — it lives on the bundle-level lesson_history_summary row, which
+          // survives. lessonId here == learningLessonId == bundle id (1:1 in
+          // prod). Upsert so an agent-driven learn completion (which never creates
+          // a summary row) still gets a counter to roll over.
+          await manager.query(
+            `INSERT INTO "lesson_history_summary" ("userId", "lessonId", "learnAttempt")
+             VALUES ($1, $2, 2)
+             ON CONFLICT ("userId", "lessonId")
+             DO UPDATE SET "learnAttempt" = "lesson_history_summary"."learnAttempt" + 1`,
+            [userId, lessonId],
+          );
         }
       });
 

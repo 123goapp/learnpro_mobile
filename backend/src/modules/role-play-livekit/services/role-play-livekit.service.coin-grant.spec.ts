@@ -39,6 +39,7 @@ type HistoryRow = {
   completionPercentage?: number;
   tasks?: number[];
   progressRoleplay?: unknown[];
+  attempt?: number;
 };
 
 function buildService(roleplays: RoleplayRow[], histories: HistoryRow[]) {
@@ -87,7 +88,7 @@ describe('RoleplayLivekitService — agent-flow completion coin grant (Home list
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
       CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-      `complete_roleplay:${USER}:1104`,
+      `complete_roleplay:${USER}:1104:a1`,
       30,
     );
   });
@@ -103,7 +104,7 @@ describe('RoleplayLivekitService — agent-flow completion coin grant (Home list
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
       CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-      `complete_roleplay:${USER}:31`,
+      `complete_roleplay:${USER}:31:a1`,
       undefined,
     );
   });
@@ -136,7 +137,25 @@ describe('RoleplayLivekitService — agent-flow completion coin grant (Home list
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
       CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
-      `complete_roleplay:${USER}:1104`,
+      `complete_roleplay:${USER}:1104:a1`,
+      30,
+    );
+  });
+
+  // Bug 1: resetProgress() bumps history_roleplay_livekit.attempt, so a
+  // re-completion produces a NEW idempotency key and re-grants the reward.
+  it('scopes the key by the bumped attempt (re-grant after reset)', async () => {
+    const { service, applyBySourceOnce } = buildService(
+      [{ id: 1104, categoryId: 1, levelId: 1, typeLearning: 'ROLEPLAY' }],
+      [{ roleplayId: 1104, completionStatus: true, attempt: 2, progressRoleplay: [{}] }],
+    );
+
+    await service.getAllDataRoleplay({ userId: USER } as never);
+
+    expect(applyBySourceOnce).toHaveBeenCalledWith(
+      USER,
+      CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+      `complete_roleplay:${USER}:1104:a2`,
       30,
     );
   });
@@ -158,7 +177,7 @@ describe('RoleplayLivekitService coin grant — source lock', () => {
   const source = fs.readFileSync(path.join(__dirname, 'role-play-livekit.service.ts'), 'utf8');
 
   it('grants the roleplay completion coin with the shared idempotency key', () => {
-    expect(source).toContain('complete_roleplay:${userId}:${roleplayId}');
+    expect(source).toContain('complete_roleplay:${userId}:${roleplayId}:a${attempt}');
     expect(source).toContain('COMPLETE_LESSON_ROLEPLAY');
   });
 
@@ -172,6 +191,8 @@ describe('RoleplayLivekitService coin grant — source lock', () => {
   });
 
   it('is wired into the getAllDataRoleplay read path', () => {
-    expect(source).toContain('grantRoleplayCompletionCoins(userId, sortedRoleplays, completedRoleplayIds)');
+    expect(source).toContain(
+      'grantRoleplayCompletionCoins(\n      userId,\n      sortedRoleplays,\n      completedRoleplayIds,\n      attemptByRoleplayId,\n    )',
+    );
   });
 });
