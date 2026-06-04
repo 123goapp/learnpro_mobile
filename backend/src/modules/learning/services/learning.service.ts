@@ -445,8 +445,14 @@ export class LearningService {
       -- this row, only zeroing its percentages), so a lesson the user already
       -- completed stays reported as completed and cannot be re-locked when an
       -- earlier lesson is reset.
+      -- NOTE: lesson_history_summary."userId" is "character varying" whereas the
+      -- other history tables (user_progress_history / progress_speak /
+      -- history_roleplay_livekit) store "userId" as uuid. Postgres infers $1 as
+      -- uuid from those earlier comparisons, so an uncast "lhs.userId = $1"
+      -- becomes "varchar = uuid" → QueryFailedError (operator does not exist).
+      -- Cast the varchar side to uuid so the whole query agrees on one type.
       LEFT JOIN "lesson_history_summary" lhs
-        ON lhs."userId" = $1
+        ON lhs."userId"::uuid = $1
         AND lhs."lessonId" = lb."id"
 
       WHERE lb."id" = ANY($2::int[])
