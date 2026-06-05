@@ -19,7 +19,7 @@ import { RoleplayTask } from '../entities/task-roleplay.entity';
 import { HistoryService } from './history-roleplay-livekit.service';
 import { CharacterService } from '@modules/character/services/character.service';
 
-type GptTask = { title: string; content: string };
+type GptTask = { title: string; content: string; example: string };
 type GptResult = { icon: string; tasks: GptTask[] };
 
 @Injectable()
@@ -50,15 +50,17 @@ Return ONLY valid JSON with this schema:
 {
   "icon": "UNICODE_ICON",
   "tasks": [
-    {"title": "Title 1", "content": "Instruction 1"},
-    {"title": "Title 2", "content": "Instruction 2"},
-    {"title": "Title 3", "content": "Instruction 3"}
+    {"title": "Title 1", "content": "Instruction 1", "example": "Example sentence 1"},
+    {"title": "Title 2", "content": "Instruction 2", "example": "Example sentence 2"},
+    {"title": "Title 3", "content": "Instruction 3", "example": "Example sentence 3"}
   ]
 }
 
 Requirements:
 - Exactly 3 tasks
 - Tasks are short under 15 words, practical, and spoken-roleplay friendly
+- example: ONE short, natural English sentence the learner could actually SAY
+  to accomplish that task (a model answer). Required for every task.
 - Icon must be a single Unicode emoji suitable for mobile
 
 Scenario: ${scenario}
@@ -92,6 +94,10 @@ Character personality: ${(character.personality ?? []).join(', ')}`;
     const tasks = parsed.tasks.map((t) => ({
       title: String(t?.title ?? '').trim(),
       content: String(t?.content ?? '').trim(),
+      // Bug 2026-06-05 (My RolePlay "Ví dụ" empty): persist the model-answer
+      // example per task. Do NOT hard-fail if the model omits it (degrade to '')
+      // so creation never breaks; the FE just shows no example for that task.
+      example: String(t?.example ?? '').trim(),
     }));
     if (tasks.some((t) => !t.title || !t.content)) {
       throw new BadRequestException('GPT tasks must have title and content');
@@ -166,6 +172,7 @@ Character personality: ${(character.personality ?? []).join(', ')}`;
           taskOrder: idx + 1,
           title: t.title,
           content: t.content,
+          example: t.example ?? '', // Bug 2026-06-05: persist task example
         }),
       );
       if (tasks.length) {
@@ -271,7 +278,7 @@ Character personality: ${(character.personality ?? []).join(', ')}`;
           taskOrder: task.taskOrder,
           title: task.title,
           content: task.content,
-          example: task.example,
+          example: task.example ?? '', // Bug 2026-06-05: coalesce legacy NULL → ''
           roleplayId: task.roleplayId,
           createdAt: task.createdAt,
           updatedAt: task.updatedAt,
@@ -293,6 +300,12 @@ Character personality: ${(character.personality ?? []).join(', ')}`;
           relations: ['tasks'],
         });
         if (!rp) throw new NotFoundException('Custom roleplay not found');
+        // Bug 2026-06-05: coalesce legacy NULL task.example → '' so the FE's
+        // "Ví dụ" box shows empty instead of a perpetual loading skeleton.
+        // (New custom roleplays now persist a real example at create/update.)
+        for (const t of rp.tasks ?? []) {
+          if (t.example == null) t.example = '';
+        }
         return rp;
       },
     );
@@ -352,6 +365,7 @@ Character personality: ${(character.personality ?? []).join(', ')}`;
             taskOrder: idx + 1,
             title: t.title,
             content: t.content,
+            example: t.example ?? '', // Bug 2026-06-05: persist task example
           }),
         );
         if (newTasks.length) {
