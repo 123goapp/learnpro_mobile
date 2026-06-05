@@ -266,6 +266,38 @@ export class StreakService {
     return streak;
   }
 
+  /**
+   * Bug 2026-06-05: advance the daily streak when the user FINISHES a tab —
+   * but ONLY if they were actually scored TODAY. The tab result endpoints
+   * (result/learning|speak|roleplay) call this; the "studied today" gate (an
+   * `evaluation_histories` row whose LOCAL date == today, same TZ + 2h grace as
+   * the streak day boundary) means re-viewing an OLD result, or merely opening
+   * the app on a later day, does NOT inflate the streak. Best-effort: any error
+   * is swallowed by the caller; idempotent (recordSessionComplete guards
+   * lastSessionDate). Returns the streak row when advanced, else null.
+   */
+  async recordSessionCompleteIfStudiedToday(userId: string, timeZone?: string) {
+    if (!userId) return null;
+    const userTimezone = await this.resolveUserTimezone(userId, timeZone);
+    const todayKey = this.getLocalDateKey(new Date(), userTimezone);
+
+    const rows = (await this.dataSource.query(
+      `SELECT MAX(created_at) AS "lastAt" FROM "evaluation_histories" WHERE user_id = $1`,
+      [userId],
+    )) as Array<{ lastAt: string | Date | null }>;
+    const lastAtRaw = rows?.[0]?.lastAt ?? null;
+    if (!lastAtRaw) return null;
+
+    const lastAt = lastAtRaw instanceof Date ? lastAtRaw : new Date(lastAtRaw);
+    if (Number.isNaN(lastAt.getTime())) return null;
+
+    // Only count it as "studied today" when the most recent scored activity
+    // falls on the current local streak-day.
+    if (this.getLocalDateKey(lastAt, userTimezone) !== todayKey) return null;
+
+    return this.recordSessionComplete(userId, userTimezone);
+  }
+
   @Cron('10 2 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
   async dailyReset() {
     const all = await this.streakRepo.find();

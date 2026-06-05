@@ -16,6 +16,7 @@ import { Step } from '@modules/step/entities/step.entity';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { CoinModule } from '@modules/coin/coin.module';
+import { StreakModule } from '@modules/streak/streak.module';
 import { LessonsController } from './controllers/lessons.controller';
 import { SeedLessonsController } from './controllers/seed-lessons.controller';
 import { LessonBundle } from '@modules/lessons/entities/lesson-bundle.entity';
@@ -42,6 +43,7 @@ import { SeedLessonsService } from './services/seed-lessons.service';
     HistoryModule,
     ChatRoleplayLivekitModule,
     CoinModule,
+    StreakModule,
   ],
   controllers: [LessonsController, SeedLessonsController],
   providers: [LessonsService, SeedLessonsService, WinstonLoggerService],

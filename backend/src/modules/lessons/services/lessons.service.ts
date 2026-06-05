@@ -1,6 +1,7 @@
 import { ChatRoleplayLivekitService } from '@modules/chat-roleplay-livekit/services/chat-roleplay-livekit.service';
 import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
 import { CoinService } from '@modules/coin/services/coin.service';
+import { StreakService } from '@modules/streak/services/streak.service';
 import { EvaluationTypeEnum } from '@modules/evaluation/const/evaluation.const';
 import { EvaluationHistory } from '@modules/evaluation/entities/evalution-history.entity';
 import { EvaluationService } from '@modules/evaluation/services/evaluation.service';
@@ -61,7 +62,25 @@ export class LessonsService {
     private readonly cacheInvalidation: CacheInvalidationService,
     private readonly cacheLockService: CacheLockService,
     private readonly coinService: CoinService,
+    private readonly streakService: StreakService,
   ) {}
+
+  /**
+   * Bug 2026-06-05 (streak not shown on new-day tab completion): advance the
+   * daily streak when the user finishes ANY LearnPath tab. Called best-effort
+   * from the tab RESULT endpoints (the "đã học xong" moment). The streak
+   * service gates on "actually scored today", so re-viewing an old result or
+   * just opening the app on a later day does NOT inflate the streak. Never
+   * throws — the streak is a side effect layered on the result read.
+   */
+  private async advanceStreakOnTabFinish(userId: string): Promise<void> {
+    if (!userId) return;
+    try {
+      await this.streakService.recordSessionCompleteIfStudiedToday(userId);
+    } catch {
+      // swallow — must never block the result response
+    }
+  }
 
   async resetLesson(userId: string, lessonId: number) {
     const lockKey = `lesson:reset:${userId}:${lessonId}`;
@@ -242,6 +261,36 @@ export class LessonsService {
     const raw = feedback[key];
     if (typeof raw !== 'number' || Number.isNaN(raw)) return null;
     return Math.max(0, Math.min(100, Math.round(raw)));
+  }
+
+  /**
+   * Bug 2026-06-05 (Demo Learning per-word popup): the Demo agent does not
+   * generate an AI feedback sentence, so the popup's `message` was blank. Build
+   * a deterministic, score-driven Vietnamese feedback line (NO LLM call — keeps
+   * it instant and off the CPU-starved agent host). Praise band from the
+   * pronunciation score + a tip pointing at the weakest sub-metric. Grammar is
+   * intentionally excluded (not scored in Demo).
+   */
+  private buildDemoWordFeedback(history: EvaluationHistory): string {
+    const pron =
+      typeof history.pronunciationScore === 'number' ? history.pronunciationScore : 0;
+    let praise: string;
+    if (pron >= 85) praise = 'Phát âm rất tốt! 👏';
+    else if (pron >= 70) praise = 'Phát âm khá tốt. 🙂';
+    else if (pron >= 50) praise = 'Phát âm tạm ổn, luyện thêm nhé.';
+    else praise = 'Hãy đọc chậm và rõ từng âm hơn nhé. 💪';
+
+    const metrics: Array<[string, number]> = [
+      ['độ trôi chảy', typeof history.fluencyScore === 'number' ? history.fluencyScore : 100],
+      ['ngữ điệu', typeof history.prosodyScore === 'number' ? history.prosodyScore : 100],
+      [
+        'độ đầy đủ của câu',
+        typeof history.completenessScore === 'number' ? history.completenessScore : 100,
+      ],
+    ];
+    const weakest = metrics.reduce((a, b) => (b[1] < a[1] ? b : a));
+    const tip = weakest[1] < 70 ? ` Cần cải thiện ${weakest[0]}.` : '';
+    return praise + tip;
   }
 
   private extractWordScores(raw?: PronunciationAssessmentResult | null) {
@@ -490,6 +539,9 @@ export class LessonsService {
   }
 
   async getLearningResult(lessonBundleId: number, userId: string) {
+    // Bug 2026-06-05: viewing a tab result is the "finished a tab" moment → try
+    // to advance the daily streak (gated to "scored today" inside the service).
+    await this.advanceStreakOnTabFinish(userId);
     const cacheKey = CacheKeyRegistry.lessonResultLearning(userId, lessonBundleId);
     return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () =>
       this.buildLearningResult(lessonBundleId, userId),
@@ -564,6 +616,7 @@ Yêu cầu:
   }
 
   async getSpeakResult(lessonBundleId: number, userId: string) {
+    await this.advanceStreakOnTabFinish(userId); // Bug 2026-06-05 (streak)
     // const cacheKey = CacheKeyRegistry.lessonResultSpeak(userId, lessonBundleId);
     // return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () => {
     const bundle = await this.speakRepo.findOne({
@@ -650,29 +703,48 @@ Yêu cầu:
     const averageFluency = this.avgBy(histories, (h) => h.fluencyScore);
     const averageAccuracy = this.avgBy(histories, (h) => h.pronunciationScore);
     const averageProsody = this.avgBy(histories, (h) => h.prosodyScore);
-    const averageGrammar = this.avgBy(
-      histories,
-      (h) => this.getGptNumber(h, 'grammar_score'),
-      true,
-    );
     const averageCom = this.avgBy(histories, (h) => h.completenessScore);
 
     const result = {
       lessonId: 0,
       averageScore,
+      // Bug 2026-06-05 (Demo Learning): grammar is NOT scored in Demo, so do
+      // NOT emit a `grammar` skill entry (it was always 0 → showed a bogus
+      // "Grammar: 0" bar). FE renders one bar per array entry, so dropping the
+      // entry is FE-impact=0 (no field/shape removed from the contract).
       averageSkillScores: [
         { skill: 'fluency', score: averageFluency },
         { skill: 'pronunciation', score: averageAccuracy },
         { skill: 'prosody', score: averageProsody },
-        { skill: 'grammar', score: averageGrammar },
         { skill: 'completenessScore', score: averageCom },
         { skill: 'communication', score: averageCom },
       ],
-      histories: histories.map((h) => ({
-        referenceText: h.referenceText || h.recognizedText || null,
-        finalScore: h.finalScore ?? 0,
-        evaluationResult: h.evaluationResult,
-      })),
+      // Bug 2026-06-05 (Demo Learning per-word popup): the demo `evaluation_result`
+      // column is never written by the agent, so the popup's component scores +
+      // per-word accuracy were blank. Rebuild the `evaluationResult` the iOS popup
+      // expects ({words[], scores[], message}) from the already-persisted
+      // `rawAssessmentResponse` (Azure per-word JSON) + the per-row Azure metrics.
+      // Reuses `extractWordScores` (same helper as the main Learning result).
+      // `message` (AI feedback sentence) is filled separately — see below.
+      histories: histories.map((h) => {
+        const words = this.extractWordScores(
+          h.rawAssessmentResponse as PronunciationAssessmentResult | null,
+        ).map((w) => ({ word: w.word, accuracy_score: w.accuracyScore }));
+        // iOS keys (mapKeyToSkillType): pron_score/fluency_score/prosody_score/
+        // comm_score. Grammar omitted (Bug 1 — not scored). The popup skips
+        // `pron_score` for the component rows but it is harmless to include.
+        const scores = [
+          { key: 'pron_score', score: h.pronunciationScore ?? 0 },
+          { key: 'fluency_score', score: h.fluencyScore ?? 0 },
+          { key: 'prosody_score', score: h.prosodyScore ?? 0 },
+          { key: 'comm_score', score: h.completenessScore ?? 0 },
+        ];
+        return {
+          referenceText: h.referenceText || h.recognizedText || null,
+          finalScore: h.finalScore ?? 0,
+          evaluationResult: { words, scores, message: this.buildDemoWordFeedback(h) },
+        };
+      }),
       sentences: histories.length,
     };
 
@@ -720,6 +792,7 @@ Yêu cầu:
   }
 
   async getRoleplayResult(lessonBundleId: number, userId: string) {
+    await this.advanceStreakOnTabFinish(userId); // Bug 2026-06-05 (streak)
     const cacheKey = CacheKeyRegistry.lessonResultRoleplay(userId, lessonBundleId);
     return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () => {
       const bundle = await this.roleplayRepo.findOne({
