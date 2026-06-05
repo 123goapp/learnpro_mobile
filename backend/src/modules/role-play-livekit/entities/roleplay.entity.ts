@@ -36,6 +36,14 @@ export class Roleplay {
   @Column({ nullable: true })
   name: string;
 
+  // Short display label (e.g. "Meet & Greet") sourced from the RolePlay v2
+  // material's "Scenario Name short (EN)" column. Additive/nullable: the full
+  // `name` stays the canonical title; FE may prefer this compact label in the
+  // RolePlay list/header where space is tight. NULL for rows with no short name
+  // (e.g. LEARNING per-lesson roleplays not covered by the RolePlay-tab Excel).
+  @Column({ nullable: true, type: 'varchar' })
+  nameShort: string;
+
   @Column({ nullable: true, type: 'text' })
   scenario: string;
 
