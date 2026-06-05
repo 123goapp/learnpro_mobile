@@ -211,3 +211,48 @@ def test_content_title_safety_net_on_session_close(agent_main_source):
     src = _func_source(agent_main_source, "entrypoint")
     assert "safety net" in src.lower()
     assert "dd.seq >= 1" in src
+
+
+# ─── 7. Keyboard (lk.chat) text input → same translation pipeline ─────────
+# iOS sends typed text over the lk.chat text-stream via
+# `localParticipant.sendText(text, for: "lk.chat")`. Without wiring a
+# RoomInputOptions text_input_cb the agent silently ignores typed text and
+# only handles voice (STT). These locks ensure typed text is fed into the
+# SAME pipeline the voice path uses, and is NOT republished to
+# lk.transcription (iOS already renders the typed bubble locally — mirror of
+# Tab 1 LearnPath's `test_lk_chat_handler_registered_via_room_input_options`).
+
+
+def test_lk_chat_handler_registered_via_room_input_options(agent_main_source):
+    """Keyboard input arrives on the lk.chat topic. session.start must pass
+    room_input_options=RoomInputOptions(text_enabled=True, text_input_cb=...)
+    so typed messages land in our handler instead of disappearing."""
+    src = _func_source(agent_main_source, "entrypoint")
+    assert "room_input_options=RoomInputOptions(" in src
+    assert "text_enabled=True" in src
+    assert "text_input_cb=_on_text_input" in src
+
+
+def test_text_input_cb_feeds_same_translation_pipeline(agent_main_source):
+    """The typed-text callback must run the SAME pipeline as voice: emit a
+    `transcript` data message and enqueue onto stt_queue for translation."""
+    src = _func_source(agent_main_source, "entrypoint")
+    cb = src[src.index("async def _on_text_input"):src.index("await session.start(")]
+    # reads ev.text defensively, skips empty
+    assert 'getattr(ev, "text", "")' in cb
+    # same transcript data-message the voice path publishes
+    assert '"type": "transcript"' in cb
+    assert '"seq": dd.seq' in cb
+    # feeds the translation worker queue
+    assert "stt_queue.put_nowait(" in cb
+    # persists the source turn as a user turn (same as voice)
+    assert '_persist(dd.seq, "user", cleaned)' in cb
+
+
+def test_text_input_cb_does_not_republish_to_transcription(agent_main_source):
+    """iOS renders the typed bubble locally before sending; the agent must NOT
+    republish typed text to lk.transcription or it would duplicate the bubble.
+    Only the `transcript` data message is allowed out."""
+    src = _func_source(agent_main_source, "entrypoint")
+    cb = src[src.index("async def _on_text_input"):src.index("await session.start(")]
+    assert "lk.transcription" not in cb

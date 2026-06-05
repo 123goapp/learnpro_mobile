@@ -44,6 +44,7 @@ from livekit.agents import (
     JobContext,
     JobProcess,
     ModelSettings,
+    RoomInputOptions,
     WorkerOptions,
     cli,
     llm as lk_llm,
@@ -465,7 +466,52 @@ async def entrypoint(ctx: JobContext) -> None:
         except asyncio.QueueFull:
             log.warning("[STT-QUEUE-FULL]")
 
-    await session.start(agent=TranslateAgent(), room=ctx.room)
+    # ── Keyboard (typed) input handler — same pipeline as voice ───────────
+    # iOS sends typed messages over the lk.chat text-stream
+    # (`sendText(text, for: "lk.chat")`). The framework routes them here via
+    # RoomInputOptions.text_input_cb. We push the typed text through the EXACT
+    # SAME translation pipeline the voice (STT) path uses so typed input is
+    # transcribed → translated → spoken just like speech.
+    #
+    # CRITICAL: do NOT republish typed text to lk.transcription — iOS already
+    # renders the typed bubble locally; re-publishing would duplicate it. We
+    # only emit the "transcript" data message, exactly as the voice path does.
+    async def _on_text_input(sess, ev):  # type: ignore[no-untyped-def]
+        text = (getattr(ev, "text", "") or "").strip()
+        if not text:
+            return
+        ok, cleaned = _check(text, dd)
+        if not ok:
+            dd.filtered += 1
+            log.info("[DEDUPE] filtered (keyboard): %s", text[:50])
+            return
+        dd.seq += 1
+        dd.accum += " " + cleaned
+        dd.recent.append(cleaned)
+        log.info("[CHAT #%d] %s", dd.seq, cleaned[:80])
+
+        asyncio.create_task(publish_data(ctx.room, {
+            "type": "transcript",
+            "seq": dd.seq,
+            "text": cleaned,
+        }))
+        _persist(dd.seq, "user", cleaned)
+        _trigger_summary_initial_if_due()
+
+        try:
+            stt_queue.put_nowait((dd.seq, cleaned))
+        except asyncio.QueueFull:
+            log.warning("[CHAT-QUEUE-FULL]")
+
+    await session.start(
+        agent=TranslateAgent(),
+        room=ctx.room,
+        room_input_options=RoomInputOptions(
+            text_enabled=True,
+            audio_enabled=True,
+            text_input_cb=_on_text_input,
+        ),
+    )
     log.info("=== Pipeline ready: %s + %s + %s ===",
              cfg.stt_model, cfg.llm_model, cfg.tts_model)
 

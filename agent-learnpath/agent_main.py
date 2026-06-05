@@ -631,6 +631,17 @@ async def entrypoint(ctx: JobContext) -> None:
         str(user_block.get("responseLanguage") or "").strip() or native_language
     )
 
+    # ── Mutable holder for the LIVE tutor language (Bug 2026-06-05) ────
+    # The tutor language (`responseLanguage`) used to be read ONCE here and
+    # baked into an immutable system prompt — changing the Tutor-language
+    # setting mid-session had NO effect until reconnect, because the iOS app
+    # only PATCHes the backend profile (no live LiveKit signal). We keep the
+    # current value in a small mutable holder so the background poller
+    # (spawned after session.start) can update it and rebuild the prompt with
+    # `agent.update_instructions(...)` so the NEXT turn speaks the new
+    # language. The current turn finishes in the old language — acceptable.
+    lang_state: dict[str, str] = {"response_language": response_language}
+
     db_cfg = DbConfig(
         host=cfg.db_host,
         port=cfg.db_port,
@@ -659,15 +670,21 @@ async def entrypoint(ctx: JobContext) -> None:
         sess_state.state.current_step.value
         if sess_state.resuming else ""
     )
-    instructions = build_system_prompt(
-        lesson_for_prompt,
-        native_language,
-        tutor_name=tutor_name,
-        tutor_personality=tutor_personality,
-        learner_name=learner_name,
-        resume_from_step=resume_step,
-        response_language=response_language,
-    )
+    def _build_instructions(resp_lang: str) -> str:
+        """Build the system prompt for a given tutor language. Captured here
+        so the live-language poller can rebuild the SAME prompt with a new
+        `response_language` and push it via `agent.update_instructions(...)`."""
+        return build_system_prompt(
+            lesson_for_prompt,
+            native_language,
+            tutor_name=tutor_name,
+            tutor_personality=tutor_personality,
+            learner_name=learner_name,
+            resume_from_step=resume_step,
+            response_language=resp_lang,
+        )
+
+    instructions = _build_instructions(response_language)
 
     # ── STT prompt — English language anchor (2026-06-01, Option 2) ───
     # A Whisper `prompt=` is sent again, but as a NON-CONVERSATIONAL English
@@ -1069,6 +1086,55 @@ async def entrypoint(ctx: JobContext) -> None:
             log.warning("conversation_item_added persist failed: %s", e)
 
     # ── Trigger first AI utterance ────────────────────────────────────
+    # ── Live tutor-language poller (Bug 2026-06-05) ───────────────────
+    # Mirrors the agent-roleplay `_time_watcher` background-task pattern: a
+    # long-running asyncio task that re-fetches the learning context every
+    # few seconds. The iOS app does NOT send a live LiveKit signal when the
+    # user changes "Ngôn ngữ của gia sư" mid-session (it only PATCHes the
+    # backend profile), so we poll for the new `responseLanguage` and, on a
+    # change, rebuild the system prompt and apply it LIVE via
+    # `agent.update_instructions(...)` so the NEXT turn uses the new language.
+    # Resilient by design: a poll failure is logged + swallowed, never
+    # crashes the session. The task is cancelled cleanly on shutdown.
+    async def _lang_poller() -> None:
+        interval = cfg.lang_poll_interval_s
+        if interval <= 0:
+            return
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                fresh_ctx = await context_client.get_learning_context(
+                    lesson_id, user_id
+                )
+                fresh_user = fresh_ctx.get("user") or {}
+                new_lang = (
+                    str(fresh_user.get("responseLanguage") or "").strip()
+                    or native_language
+                )
+                if new_lang and new_lang != lang_state["response_language"]:
+                    old_lang = lang_state["response_language"]
+                    lang_state["response_language"] = new_lang
+                    # Rebuild the system prompt with the new tutor language and
+                    # apply it to the RUNNING agent so the next turn switches.
+                    await agent.update_instructions(_build_instructions(new_lang))
+                    log.info("[LANG-SWITCH] %s -> %s", old_lang, new_lang)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                # Never let a transient backend/context error kill the session.
+                log.warning("[lang-poll] failed (ignored): %s", e)
+
+    _lang_poller_task = asyncio.create_task(_lang_poller())
+
+    async def _cancel_lang_poller() -> None:
+        _lang_poller_task.cancel()
+        try:
+            await _lang_poller_task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+
+    ctx.add_shutdown_callback(_cancel_lang_poller)
+
     # Match demo flow: `await session.generate_reply(instructions=...)`.
     # The LLM produces a dynamic greeting from the instructions and pipes
     # it through TTS → published on the agent's audio track. iOS subscribes

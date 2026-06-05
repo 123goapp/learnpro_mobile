@@ -394,6 +394,14 @@ async def entrypoint(ctx: JobContext) -> None:
 
     learner_name = user_block.get("name") or ""
     native_language = user_block.get("nativeLanguage") or "vi"
+    # TUTOR SPEAKING/TEACHING language ("Ngôn ngữ của gia sư"). The backend
+    # `user` block now carries this (mirrors getLearningContext). It DEFAULTS to
+    # native_language when the user has not set a separate tutor language, so the
+    # AI now follows the Tutor-language setting on Freetalk too — and switches on
+    # reconnect (parity with Learning). Bug 3 (2026-06-05): Freetalk ignored it.
+    response_language = (
+        str(user_block.get("responseLanguage") or "").strip() or native_language
+    )
     cefr_raw = user_block.get("cefr") or "A1"
     time_away_ms = conv_block.get("timeAwayMs")
     last_summary = conv_block.get("lastSummary") or ""
@@ -424,6 +432,7 @@ async def entrypoint(ctx: JobContext) -> None:
             "learnerName": learner_name,
             "recentDialogue": recent_dialogue_lines,
         },
+        response_language=response_language,
     )
     log.info(
         "Built system prompt: tutor=%s cefr=%s timeAway=%r recent=%d summary_len=%d",
@@ -592,6 +601,80 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     log.info("Agent session started (conv=%s user=%s)", conversation_id, user_id)
 
+    # ── Mid-session live Tutor-language switching (agent-side polling) ──
+    # Mirrors the Learning approach: a background task re-fetches the freetalk
+    # context every ~5s, and if `responseLanguage` changed (user flipped the
+    # Tutor-language setting while talking), it rebuilds the system prompt with
+    # the new speaking language and applies it LIVE via the livekit-agents 1.x
+    # API `agent.update_instructions(...)` (verified to exist on Agent in
+    # livekit-agents 1.5.x; it is a coroutine). The current turn finishes in the
+    # old language; the next turn switches. Best-effort: any poll/apply failure
+    # is swallowed + logged, never crashes the session.
+    lang_holder = {"response_language": response_language}
+
+    def _rebuild_system_prompt(new_response_language: str) -> str:
+        return build_freetalk_prompt(
+            tutor=tutor_block,
+            user={
+                "name": learner_name,
+                "nativeLanguage": native_language,
+                "cefr": cefr_raw,
+            },
+            memory={
+                "lastSummary": last_summary,
+                "timeAwayLabel": time_label,
+                "learnerName": learner_name,
+                "recentDialogue": recent_dialogue_lines,
+            },
+            response_language=new_response_language,
+        )
+
+    _LANG_POLL_INTERVAL_S = float(
+        os.environ.get("FREETALK_LANG_POLL_INTERVAL_S", "5")
+    )
+
+    async def _lang_poll_watcher() -> None:
+        while True:
+            try:
+                await asyncio.sleep(_LANG_POLL_INTERVAL_S)
+                fresh = await client.get_freetalk_context(conversation_id, user_id)
+                fresh_user = fresh.get("user") or {}
+                new_lang = (
+                    str(fresh_user.get("responseLanguage") or "").strip()
+                    or (fresh_user.get("nativeLanguage") or "vi")
+                )
+                if new_lang and new_lang != lang_holder["response_language"]:
+                    log.info(
+                        "[LANG-SWITCH] responseLanguage %r → %r (conv=%s) — "
+                        "applying new prompt live",
+                        lang_holder["response_language"], new_lang,
+                        conversation_id,
+                    )
+                    lang_holder["response_language"] = new_lang
+                    new_prompt = _rebuild_system_prompt(new_lang)
+                    await agent.update_instructions(new_prompt)
+                    log.info("[LANG-SWITCH] applied new tutor language %r", new_lang)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("[LANG-SWITCH] poll failed (non-fatal): %s", e)
+
+    _lang_poll_task = asyncio.create_task(_lang_poll_watcher())
+
+    async def _cancel_lang_poll() -> None:
+        _lang_poll_task.cancel()
+        try:
+            await _lang_poll_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        ctx.add_shutdown_callback(_cancel_lang_poll)
+    except Exception as e:  # noqa: BLE001
+        log.warning("[LANG-SWITCH] could not register shutdown cancel: %s", e)
+
     # ── Hook STT user transcripts → persist + first-user emit ─────────
     @session.on("user_input_transcribed")
     def _on_user_transcribed(ev):  # type: ignore[no-untyped-def]
@@ -716,6 +799,9 @@ async def entrypoint(ctx: JobContext) -> None:
         native_language=native_language if native_language != "vi" else "Vietnamese",
         time_away_label_str=time_label,
         is_first_session=is_first_session,
+        response_language=(
+            response_language if response_language != "vi" else "Vietnamese"
+        ),
     )
     log.info(
         "[kickoff] firing generate_reply (first_session=%s, time_away=%r)",

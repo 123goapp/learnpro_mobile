@@ -156,7 +156,9 @@ def test_native_language_vi_normalizes_to_vietnamese_in_prompt():
     p = build_freetalk_prompt(
         tutor=_tutor(), user=_user(nativeLanguage="vi"), memory=_memory()
     )
-    assert "native_language: Vietnamese" in p
+    # The Session context line now annotates what native_language is used for,
+    # but the `vi` → `Vietnamese` normalization must still hold.
+    assert "translate English vocabulary meaning): Vietnamese" in p
 
 
 # ── responseLength + feedbackStyle overrides ──────────────────────────
@@ -330,6 +332,88 @@ def test_kickoff_language_rule_per_cefr():
             time_away_label_str="", is_first_session=True,
         )
         assert "100% English" in text
+
+
+# ── two-language model (response_language vs native_language) ─────────
+
+
+def test_response_language_drives_tutor_speaking_language():
+    """When the user sets a separate tutor language, the CEFR ratios,
+    pronouns, corrections and safety lines must use response_language —
+    while native_language is reserved for vocabulary glosses only."""
+    p = build_freetalk_prompt(
+        tutor=_tutor(),
+        user=_user(cefr="A1", nativeLanguage="vi"),
+        memory=_memory(),
+        response_language="English",
+    )
+    # Session context now carries BOTH languages, distinctly labelled.
+    assert "tutor_language (you SPEAK/TEACH/GREET in this): English" in p
+    assert "translate English vocabulary meaning): Vietnamese" in p
+    # CEFR ratio binds to the tutor (response) language, NOT native.
+    assert "60% English + 40% simple English" in p
+    assert "ask in English first" in p
+    # Echo-method note + safety lines speak the tutor language.
+    assert "One short English note" in p
+    assert "100% English, full empathy" in p
+
+
+def test_response_language_defaults_to_native_when_unset():
+    """Old profiles (no responseLanguage) must behave exactly as before:
+    the tutor speaks in native_language."""
+    p = build_freetalk_prompt(
+        tutor=_tutor(),
+        user=_user(cefr="A1", nativeLanguage="vi"),
+        memory=_memory(),
+        # response_language omitted → defaults to native_language
+    )
+    assert "tutor_language (you SPEAK/TEACH/GREET in this): Vietnamese" in p
+    assert "60% Vietnamese + 40% simple English" in p
+
+
+def test_response_language_vi_normalizes_to_vietnamese():
+    p = build_freetalk_prompt(
+        tutor=_tutor(),
+        user=_user(cefr="A1", nativeLanguage="English"),
+        memory=_memory(),
+        response_language="vi",
+    )
+    assert "tutor_language (you SPEAK/TEACH/GREET in this): Vietnamese" in p
+
+
+def test_kickoff_uses_response_language_when_set():
+    """A1/A2 kickoff greeting must use the tutor language, not native."""
+    text_a1 = build_kickoff_instructions(
+        tutor_name="Nova",
+        cefr="A1",
+        native_language="Vietnamese",
+        time_away_label_str="",
+        is_first_session=True,
+        response_language="Spanish",
+    )
+    assert "mostly in Spanish" in text_a1
+
+    text_a2 = build_kickoff_instructions(
+        tutor_name="Nova",
+        cefr="A2",
+        native_language="Vietnamese",
+        time_away_label_str="",
+        is_first_session=True,
+        response_language="Spanish",
+    )
+    assert "Spanish translation in parentheses" in text_a2
+
+
+def test_kickoff_response_language_defaults_to_native():
+    text = build_kickoff_instructions(
+        tutor_name="Nova",
+        cefr="A1",
+        native_language="Vietnamese",
+        time_away_label_str="",
+        is_first_session=True,
+        # response_language omitted
+    )
+    assert "mostly in Vietnamese" in text
 
 
 # ── time_away_label heuristic ─────────────────────────────────────────

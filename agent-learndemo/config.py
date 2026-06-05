@@ -45,6 +45,14 @@ class AgentConfig:
     stt_vad_threshold: float = 0.8
     stt_vad_silence_ms: int = 600
 
+    # Live tutor-language switch (Bug 2026-06-05). iOS only PATCHes the backend
+    # profile when the user changes "Ngôn ngữ của gia sư" mid-session (no live
+    # LiveKit signal), so the demo agent re-polls getDemoContext every
+    # `lang_poll_interval_s` seconds and rebuilds the system prompt live via
+    # `agent.update_instructions(...)` when `responseLanguage` changes. Mirrors
+    # agent-learnpath. ENV-overridable (LANG_POLL_INTERVAL_S); 0 disables.
+    lang_poll_interval_s: float = 5.0
+
 
 def load_config() -> AgentConfig:
     """Load config from env. Required vars throw if missing."""
@@ -76,4 +84,5 @@ def load_config() -> AgentConfig:
         stt_noise_reduction=os.environ.get("STT_NOISE_REDUCTION", "near_field"),
         stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.8")),
         stt_vad_silence_ms=int(os.environ.get("STT_VAD_SILENCE_MS", "600")),
+        lang_poll_interval_s=float(os.environ.get("LANG_POLL_INTERVAL_S", "5.0")),
     )

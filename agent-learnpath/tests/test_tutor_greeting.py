@@ -134,6 +134,11 @@ def test_say_fallback_is_english_with_tutor_name(agent_main_source):
 
 
 def test_build_system_prompt_call_passes_response_language(agent_main_source):
+    # Live-language switch (Bug 2026-06-05): the build_system_prompt call now
+    # lives inside the `_build_instructions(resp_lang)` helper so the poller can
+    # rebuild the prompt with a NEW language. The call must forward the helper's
+    # `resp_lang` parameter as response_language (NOT a baked-in literal), and
+    # the helper must be seeded once from the connect-time `response_language`.
     tree = ast.parse(agent_main_source)
     found = False
     for node in ast.walk(tree):
@@ -143,9 +148,21 @@ def test_build_system_prompt_call_passes_response_language(agent_main_source):
                 "build_system_prompt must pass response_language"
             )
             val = kwargs["response_language"]
-            assert isinstance(val, ast.Name) and val.id == "response_language"
+            # The argument is the mutable helper parameter (`resp_lang`) so the
+            # poller can swap the language live — it must NOT be a literal.
+            assert isinstance(val, ast.Name), (
+                "response_language arg must be a variable, not a literal"
+            )
+            assert val.id in ("response_language", "resp_lang"), (
+                f"unexpected response_language arg: {val.id!r}"
+            )
             found = True
     assert found, "build_system_prompt(...) call not found in agent_main.py"
+    # The helper must be initialized from the connect-time response_language.
+    assert "_build_instructions(response_language)" in agent_main_source, (
+        "the initial instructions must be seeded from the connect-time "
+        "response_language via _build_instructions(response_language)"
+    )
 
 
 # ── Behavioral: the prompt builder honors the two-language model ────────────

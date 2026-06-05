@@ -45,6 +45,17 @@ class AgentConfig:
     stt_vad_threshold: float = 0.8
     stt_vad_silence_ms: int = 600
 
+    # Live tutor-language switch (Bug 2026-06-05). The iOS app only PATCHes
+    # the backend profile when the user changes "Ngôn ngữ của gia sư"
+    # mid-session — it emits no live LiveKit signal. So the agent re-polls the
+    # learning context every `lang_poll_interval_s` seconds and, when
+    # `responseLanguage` changes, rebuilds the system prompt live via
+    # `agent.update_instructions(...)` so the NEXT turn speaks the new
+    # language. 5s balances responsiveness vs. backend load (1 lightweight GET
+    # per session every 5s). ENV-overridable (LANG_POLL_INTERVAL_S); set 0 to
+    # disable the poller entirely.
+    lang_poll_interval_s: float = 5.0
+
 
 def load_config() -> AgentConfig:
     """Load config from env. Required vars throw if missing."""
@@ -76,4 +87,5 @@ def load_config() -> AgentConfig:
         stt_noise_reduction=os.environ.get("STT_NOISE_REDUCTION", "near_field"),
         stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.8")),
         stt_vad_silence_ms=int(os.environ.get("STT_VAD_SILENCE_MS", "600")),
+        lang_poll_interval_s=float(os.environ.get("LANG_POLL_INTERVAL_S", "5.0")),
     )

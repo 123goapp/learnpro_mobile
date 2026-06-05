@@ -278,13 +278,24 @@ async def entrypoint(ctx: JobContext) -> None:
         native_language=native_language,
     )
 
-    instructions = build_system_prompt(
-        demo,
-        native_language,
-        tutor_name=tutor_name,
-        learner_name=learner_name,
-        response_language=response_language,
-    )
+    # ── Mutable holder for the LIVE tutor language (Bug 2026-06-05) ────
+    # iOS only PATCHes the backend profile when the user changes "Ngôn ngữ của
+    # gia sư" mid-session (no live LiveKit signal). A background poller (spawned
+    # after session.start) re-fetches the demo context and, when responseLanguage
+    # changes, rebuilds this prompt and applies it via agent.update_instructions
+    # so the NEXT turn speaks the new language. Mirrors agent-learnpath.
+    lang_state: dict[str, str] = {"response_language": response_language}
+
+    def _build_instructions(resp_lang: str) -> str:
+        return build_system_prompt(
+            demo,
+            native_language,
+            tutor_name=tutor_name,
+            learner_name=learner_name,
+            response_language=resp_lang,
+        )
+
+    instructions = _build_instructions(response_language)
 
     # English-anchor STT prompt (Option 2, identical rationale to LearnPath):
     # a NON-CONVERSATIONAL vocabulary list anchors gpt-4o-transcribe toward
@@ -372,6 +383,47 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
     )
     log.info("Agent session started")
+
+    # ── Live tutor-language poller (Bug 2026-06-05) ───────────────────
+    # Mid-session "Ngôn ngữ của gia sư" switch: re-fetch the demo context every
+    # few seconds and, when responseLanguage changes, rebuild + apply the system
+    # prompt live (agent.update_instructions) so the NEXT turn speaks the new
+    # language. The current turn finishes in the old language — acceptable.
+    # Resilient: a poll failure is logged + swallowed (never crashes the session);
+    # cancelled cleanly on shutdown. Mirrors agent-learnpath._lang_poller.
+    async def _lang_poller() -> None:
+        interval = cfg.lang_poll_interval_s
+        if interval <= 0:
+            return
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                fresh = await context_client.get_demo_context(user_id)
+                fresh_user = fresh.get("user") or {}
+                new_lang = (
+                    str(fresh_user.get("responseLanguage") or "").strip()
+                    or native_language
+                )
+                if new_lang and new_lang != lang_state["response_language"]:
+                    old_lang = lang_state["response_language"]
+                    lang_state["response_language"] = new_lang
+                    await agent.update_instructions(_build_instructions(new_lang))
+                    log.info("[LANG-SWITCH] %s -> %s", old_lang, new_lang)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("[lang-poll] failed (ignored): %s", e)
+
+    _lang_poller_task = asyncio.create_task(_lang_poller())
+
+    async def _cancel_lang_poller() -> None:
+        _lang_poller_task.cancel()
+        try:
+            await _lang_poller_task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+
+    ctx.add_shutdown_callback(_cancel_lang_poller)
 
     # ── Audio capture for Azure pronunciation ─────────────────────────
     audio_capture = UserAudioCapture(max_seconds=15.0)

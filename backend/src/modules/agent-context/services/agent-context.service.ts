@@ -369,7 +369,19 @@ export class AgentContextService {
       user: {
         userId: resolvedUserId,
         name: learnerName,
+        // TRANSLATION language (dịch nghĩa từ vựng tiếng Anh).
         nativeLanguage:
+          profile?.nativeLanguage?.trim() ||
+          user?.nativeLanguage?.trim() ||
+          'vi',
+        // Tutor SPEAKING/TEACHING language ("Ngôn ngữ của gia sư"). The user
+        // sets this on the settings sheet (profile.responseLanguage). DEFAULTS
+        // to nativeLanguage when unset (per product rule: responseLanguage
+        // defaults to nativeLanguage). Mirrors getLearningContext so Freetalk
+        // honours the tutor language too. NOTE: distinct from the `tutor`
+        // (Character) block's responseLanguage, which is the catalog enum.
+        responseLanguage:
+          profile?.responseLanguage?.trim() ||
           profile?.nativeLanguage?.trim() ||
           user?.nativeLanguage?.trim() ||
           'vi',

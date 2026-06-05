@@ -179,3 +179,46 @@ def test_refreshes_user_summary_after_persist(agent_main_source):
     persist_idx = body.index("insert_evaluation_history(")
     refresh_idx = body.index("refresh_user_summary(")
     assert refresh_idx > persist_idx, "refresh must run AFTER insert"
+
+
+# ─── Live tutor-language switch (Bug 2026-06-05) ─────────────────────────────
+# Mid-session "Ngôn ngữ của gia sư" change must take effect WITHOUT reconnect,
+# mirroring agent-learnpath/freetalk. iOS sends no live LiveKit signal, so the
+# demo agent polls getDemoContext and rebuilds the prompt via update_instructions.
+
+def test_lang_poller_defined(agent_main_source):
+    """A background poller must exist (not a write-once language at entrypoint)."""
+    assert "_lang_poller" in agent_main_source
+    assert "asyncio.create_task(_lang_poller())" in agent_main_source
+
+
+def test_lang_poller_refetches_demo_context(agent_main_source):
+    """Poller re-fetches the demo context to detect a new responseLanguage."""
+    # get_demo_context is called at entrypoint AND inside the poller (>= 2x).
+    assert agent_main_source.count("get_demo_context(") >= 2
+    assert 'fresh_user.get("responseLanguage")' in agent_main_source
+
+
+def test_lang_poller_applies_new_prompt_live(agent_main_source):
+    """On change, rebuild via _build_instructions + apply with update_instructions."""
+    assert "_build_instructions(" in agent_main_source
+    assert "agent.update_instructions(_build_instructions(new_lang))" in agent_main_source
+    assert "[LANG-SWITCH]" in agent_main_source
+
+
+def test_lang_state_is_mutable_holder(agent_main_source):
+    """Language lives in a mutable holder the poller can update (not write-once)."""
+    assert 'lang_state: dict[str, str] = {"response_language": response_language}' in agent_main_source
+    assert 'lang_state["response_language"] = new_lang' in agent_main_source
+
+
+def test_lang_poller_interval_from_config(agent_main_source):
+    """Interval comes from cfg.lang_poll_interval_s (ENV-overridable, 0 disables)."""
+    assert "cfg.lang_poll_interval_s" in agent_main_source
+    assert "if interval <= 0:" in agent_main_source
+
+
+def test_lang_poller_cancelled_on_shutdown(agent_main_source):
+    """Poller task is cancelled cleanly on shutdown (no leak / no crash)."""
+    assert "ctx.add_shutdown_callback(_cancel_lang_poller)" in agent_main_source
+    assert "except asyncio.CancelledError:" in agent_main_source

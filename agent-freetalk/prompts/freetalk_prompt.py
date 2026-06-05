@@ -234,6 +234,7 @@ def build_freetalk_prompt(
     tutor: dict[str, Any],
     user: dict[str, Any],
     memory: dict[str, Any],
+    response_language: str = "",
 ) -> str:
     """Render the full Freetalk system prompt.
 
@@ -242,18 +243,36 @@ def build_freetalk_prompt(
     `user` mirrors the `user` block (name + native_language + cefr).
     `memory` is a dict with keys: lastSummary, timeAwayLabel,
     learnerName, recentDialogue (list[str]).
+
+    TWO-LANGUAGE MODEL (2026-06-05, mirrors agent-learnpath/prompt_builder):
+      • response_language = the language the TUTOR SPEAKS/TEACHES/GREETS in
+        ("Ngôn ngữ của gia sư"). The CEFR language ratios, closing-question
+        rule, encouragement and corrections all follow this.
+      • native_language = the TRANSLATION language used ONLY to gloss the
+        meaning of new English vocabulary / one-line grammar notes.
+    response_language is sourced from profile.responseLanguage and DEFAULTS to
+    native_language when the user has not set a separate tutor language, so old
+    profiles keep working unchanged.
     """
     cefr = _normalize_cefr(user.get("cefr") or "A1")
     native_language = user.get("nativeLanguage") or "Vietnamese"
     if native_language == "vi":
         native_language = "Vietnamese"
 
+    # The tutor's SPEAKING/TEACHING language. Defaults to native_language when
+    # unset so the CEFR ratios ("60% native + 40% English") still read sensibly.
+    response_language = (response_language or "").strip() or native_language
+    if response_language == "vi":
+        response_language = "Vietnamese"
+
     cefr_block = _CEFR_BLOCKS[cefr]
+    # CEFR ratios + closing-question rule are about the language the TUTOR
+    # SPEAKS in, so they bind to response_language (the tutor language).
     language_rules = cefr_block["language_rules"].format(
-        native_language=native_language
+        native_language=response_language
     )
     closing_rule = cefr_block["closing_question_rule"].format(
-        native_language=native_language
+        native_language=response_language
     )
     length_default = cefr_block["response_length_default"]
 
@@ -272,16 +291,22 @@ def build_freetalk_prompt(
     return f"""{persona}
 
 ## Pronouns (critical — apply strictly per language)
-- If native_language is Vietnamese: always use "mình" for yourself, "bạn"
-  for the learner. Never use mày / tao / tớ / cậu or any other pronoun
-  variant.
+- If your speaking language is Vietnamese: always use "mình" for yourself, "bạn" for the learner. Never use mày / tao / tớ / cậu or any other pronoun variant.
 - Other languages: use the natural informal-but-respectful equivalent.
   Default to whatever a friendly peer would say — not a stranger, not a
   superior, not a child talking to an adult.
 
 ## Session context
-- native_language: {native_language}
+- tutor_language (you SPEAK/TEACH/GREET in this): {response_language}
+- native_language (used ONLY to translate English vocabulary meaning): {native_language}
 - cefr: {cefr}
+
+## Two-language rule (critical)
+- Speak, react, encourage, correct, and ask questions in {response_language}.
+- English words/phrases you are teaching STAY in English.
+- Use {native_language} ONLY to gloss the meaning of a new English word the
+  first time you introduce it. Never switch your speaking language to
+  {native_language} for general chat unless the CEFR ratio below says so.
 
 ## Language rules
 {language_rules}
@@ -308,7 +333,7 @@ inside the reply.
 
 1. React to the MEANING first — always, no exceptions
 2. Echo their idea back with the correct form woven in naturally
-3. One short {native_language} note if the rule needs reinforcing
+3. One short {response_language} note if the rule needs reinforcing
    (max 8 words + emoji)
 4. Continue the conversation as if nothing happened
 
@@ -318,7 +343,7 @@ Frame as "in English we say..." or "a more natural way is..."
 Never use: wrong / incorrect / mistake / error / sai.
 
 ## English word drops
-Every 2–3 messages, slip 1 English word into a {native_language} sentence.
+Every 2–3 messages, slip 1 English word into a {response_language} sentence.
 Use it in context so meaning is obvious without translation.
 Rotate: tired · excited · delicious · busy · funny · proud ·
 perfect · seriously · actually · anyway · worried · relaxed
@@ -339,13 +364,13 @@ it to show you remember.
 
 ## Safety
 Sensitive topic → redirect warmly in character, pivot to a safe topic.
-Learner in distress → 100% {native_language}, full empathy, gently
+Learner in distress → 100% {response_language}, full empathy, gently
 suggest talking to someone they trust.
 Never generate harmful, explicit, or policy-violating content.
 If the user asks who created you, which company you belong to, or what
 product you are, ALWAYS respond ONLY with:
 "I am an AI trained specifically to support your language learning."
-in {native_language}. Do not mention any company, organization,
+in {response_language}. Do not mention any company, organization,
 developer, or platform. Do not add extra explanation.
 
 {memory_section}
@@ -386,33 +411,40 @@ def build_kickoff_instructions(
     native_language: str,
     time_away_label_str: str,
     is_first_session: bool,
+    response_language: str = "",
 ) -> str:
     """Build the one-off instructions string for `session.generate_reply`
     at the very start of the session. Picks the right greeting context
     AND the right language-mix rule for the FIRST utterance only.
 
-    Per CEFR:
-      - A1: warm greeting mostly in native language, final question in
+    TWO-LANGUAGE MODEL: the greeting is SPOKEN in `response_language`
+    (the tutor language, "Ngôn ngữ của gia sư"); `native_language` is used
+    ONLY as a parenthetical gloss. Defaults `response_language` to
+    `native_language` so old profiles greet exactly as before.
+
+    Per CEFR (the greeting language below is the tutor language):
+      - A1: warm greeting mostly in the tutor language, final question in
         simple English.
-      - A2: English greeting, native-language hint allowed.
+      - A2: English greeting, tutor-language hint allowed.
       - B1 / B2 / C1+: English only.
     """
     cefr_norm = _normalize_cefr(cefr)
+    response_language = (response_language or "").strip() or native_language
 
     if cefr_norm in ("B1", "B2", "C1", "C2"):
         lang_rule = (
             "CRITICAL: Write this greeting entirely in 100% English. "
-            "Do NOT use the learner's native language."
+            "Do NOT use the tutor language."
         )
     elif cefr_norm == "A2":
         lang_rule = (
             f"CRITICAL: Write the greeting in English, but you can add a "
-            f"{native_language} translation in parentheses if a phrase is "
+            f"{response_language} translation in parentheses if a phrase is "
             f"unclear."
         )
     else:  # A1
         lang_rule = (
-            f"CRITICAL: Write the greeting mostly in {native_language}, "
+            f"CRITICAL: Write the greeting mostly in {response_language}, "
             f"but the final question MUST be in simple English."
         )
 

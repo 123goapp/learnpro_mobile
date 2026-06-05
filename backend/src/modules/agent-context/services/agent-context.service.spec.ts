@@ -147,6 +147,25 @@ describe('AgentContextService.getFreetalkContext — contract for Python worker'
     expect(m).toMatch(/profile\?\.currentLevel\s*\?\?\s*profile\?\.level/);
   });
 
+  it('user block surfaces responseLanguage resolved from profile (Bug 3 — Freetalk tutor language)', () => {
+    /*
+     * Bug 3 (2026-06-05): Freetalk ignored the Tutor-language
+     * (`responseLanguage`) setting entirely. The `user` block now carries
+     * it, resolved IDENTICALLY to getLearningContext (profile.responseLanguage
+     * → profile.nativeLanguage → user.nativeLanguage → 'vi'), so the Freetalk
+     * agent can teach/greet in the configured tutor language. Additive only —
+     * `nativeLanguage` (the vocab-gloss language) stays a distinct field.
+     */
+    const m = getMethodSource('getFreetalkContext');
+    expect(m).toMatch(
+      /responseLanguage:\s*profile\?\.responseLanguage\?\.trim\(\)\s*\|\|\s*profile\?\.nativeLanguage\?\.trim\(\)\s*\|\|\s*user\?\.nativeLanguage\?\.trim\(\)\s*\|\|\s*['"]vi['"]/,
+    );
+    // nativeLanguage must remain its own field (translation language).
+    expect(m).toMatch(
+      /nativeLanguage:\s*profile\?\.nativeLanguage\?\.trim\(\)/,
+    );
+  });
+
   it('controller is wired with userId-scoped freetalk route', () => {
     /*
      * The endpoint MUST be reachable via the internal route the

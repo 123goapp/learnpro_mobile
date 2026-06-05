@@ -133,3 +133,71 @@ def test_tts_text_transforms_filter_markdown_and_emoji(agent_main_source):
     awful through TTS. Lock both filters."""
     assert "filter_markdown" in agent_main_source
     assert "filter_emoji" in agent_main_source
+
+
+# ── Bug 3: per-user Tutor language (responseLanguage) ────────────────
+
+
+def test_reads_response_language_from_user_block(agent_main_source):
+    """Base fix: the agent must read the per-user Tutor-language
+    (`profile.responseLanguage`, surfaced as user.responseLanguage) and
+    fall back to nativeLanguage. If this drops, Freetalk reverts to
+    ALWAYS teaching in nativeLanguage regardless of the user setting."""
+    assert 'user_block.get("responseLanguage")' in agent_main_source
+    # Falls back to native_language when unset (old profiles unchanged).
+    assert re.search(
+        r'response_language\s*=\s*\(\s*\n?\s*str\(user_block\.get\("responseLanguage"\)'
+        r'.*?\)\s*\.strip\(\)\s*or\s*native_language',
+        agent_main_source,
+        re.DOTALL,
+    ), "response_language must default to native_language"
+
+
+def test_response_language_passed_to_both_builders(agent_main_source):
+    """Both the system prompt AND the kickoff greeting must speak the
+    tutor language — not just one of them."""
+    # build_freetalk_prompt receives it.
+    assert re.search(
+        r"build_freetalk_prompt\(.*?response_language\s*=",
+        agent_main_source,
+        re.DOTALL,
+    )
+    # build_kickoff_instructions receives it.
+    assert re.search(
+        r"build_kickoff_instructions\(.*?response_language\s*=",
+        agent_main_source,
+        re.DOTALL,
+    )
+
+
+def test_live_lang_switch_poller_wired(agent_main_source):
+    """Part B: a background task re-fetches the freetalk context on an
+    interval and, when responseLanguage changes mid-session, rebuilds the
+    prompt and applies it LIVE via the livekit-agents 1.x coroutine
+    `agent.update_instructions(...)`. The current turn finishes in the old
+    language; the next turn switches."""
+    # A polling task is created and re-fetches context.
+    assert "asyncio.create_task(" in agent_main_source
+    assert "get_freetalk_context(" in agent_main_source
+    # Interval is env-tunable (defaults to 5s).
+    assert "FREETALK_LANG_POLL_INTERVAL_S" in agent_main_source
+    # The verified live-update API is awaited on change.
+    assert re.search(
+        r"await\s+agent\.update_instructions\(", agent_main_source
+    ), "must apply the new prompt via the awaited update_instructions API"
+    # The prompt is rebuilt with the NEW tutor language.
+    assert "_rebuild_system_prompt(" in agent_main_source
+
+
+def test_live_lang_switch_poller_cancelled_on_shutdown(agent_main_source):
+    """The poller must be cancelled cleanly on session shutdown so it
+    never leaks past a disconnect."""
+    assert "add_shutdown_callback(" in agent_main_source
+    assert ".cancel()" in agent_main_source
+
+
+def test_live_lang_switch_poller_is_best_effort(agent_main_source):
+    """A transient backend hiccup during polling must NEVER crash the live
+    session — failures are swallowed + logged, CancelledError re-raised."""
+    assert "except asyncio.CancelledError" in agent_main_source
+    assert "raise" in agent_main_source
