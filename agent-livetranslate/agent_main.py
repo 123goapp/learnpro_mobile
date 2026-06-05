@@ -564,6 +564,9 @@ def main() -> None:
             # Must match TRANSLATE_AGENT_NAME in backend
             # (`src/share/utils/aes-function.ts`).
             agent_name="translate-agent",
+            # Bug 2026-06-05: never give up reconnecting to LiveKit (default 16 →
+            # worker died after host reboot/blip, container "Up" but agent silent).
+            max_retry=1_000_000,
         )
     )
 

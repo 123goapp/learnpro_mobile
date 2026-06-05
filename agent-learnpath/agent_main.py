@@ -1225,6 +1225,12 @@ def main() -> None:
     cli.run_app(WorkerOptions(
         entrypoint_fnc=entrypoint,
         agent_name="learnpro",
+        # Bug 2026-06-05: never give up reconnecting to LiveKit. Default
+        # max_retry=16 (~160s @10s) → after a host reboot / brief network blip
+        # the worker connection task died while the container stayed "Up", so the
+        # agent silently stopped joining rooms (AI im). Huge max_retry keeps it
+        # retrying (~115 days @10s) → auto-reconnect when LiveKit returns. FE-impact=0.
+        max_retry=1_000_000,
     ))
 
 

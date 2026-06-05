@@ -1080,6 +1080,9 @@ def main() -> None:
         entrypoint_fnc=entrypoint,
         # Phải khớp với ROLEPLAY_AGENT_NAME backend constant.
         agent_name="roleplay-agent",
+        # Bug 2026-06-05: never give up reconnecting to LiveKit (default 16 →
+        # worker died after host reboot/blip, container "Up" but agent silent).
+        max_retry=1_000_000,
     ))
 
 

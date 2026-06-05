@@ -827,6 +827,9 @@ def main() -> None:
             # Phải khớp với FREETALK_AGENT_NAME trong backend
             # (`src/share/utils/aes-function.ts`).
             agent_name="freetalk-agent",
+            # Bug 2026-06-05: never give up reconnecting to LiveKit (default 16 →
+            # worker died after host reboot/blip, container "Up" but agent silent).
+            max_retry=1_000_000,
         )
     )
 
