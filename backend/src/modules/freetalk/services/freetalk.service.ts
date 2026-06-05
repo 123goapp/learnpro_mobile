@@ -294,11 +294,10 @@ export class FreetalkService {
 
     const prompt = this.buildHintPrompt(message, nativeLanguage);
 
-    await this.coinService.spendCoins({
-      userId,
-      source: CoinTransactionSource.SPEND_HINT,
-      dedupeWindowMs: 5000,
-    });
+    // Bug 2026-06-05 (hint trừ 20): the iOS client ALSO deducts via
+    // POST /coins/spend (spend_hint, -10) after receiving the hint. Deducting
+    // here too double-charged (-20). FE /coins/spend is the single source of
+    // truth → do NOT deduct here.
 
     try {
       const hint = await this.openaiService.callPrompt(prompt, {

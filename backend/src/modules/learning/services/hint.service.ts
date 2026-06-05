@@ -27,11 +27,10 @@ export class HintLearningService {
     ];
 
     const promtpHint = this.buildSuggestPrompt(lastMessageAI.text);
-    await this.coinService.spendCoins({
-      source: CoinTransactionSource.SPEND_HINT,
-      userId,
-      dedupeWindowMs: 5000,
-    });
+    // Bug 2026-06-05 (hint trừ 20): the iOS client ALSO deducts via
+    // POST /coins/spend (spend_hint, -10) after receiving the hint. Deducting
+    // here too double-charged (-20). FE /coins/spend is the single source of
+    // truth → do NOT deduct here.
     return this.openAiService.callPrompt(promtpHint);
   }
 

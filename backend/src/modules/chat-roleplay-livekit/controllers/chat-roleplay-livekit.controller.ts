@@ -115,11 +115,10 @@ export class ChatRoleplayLivekitController {
     if (!hint || typeof hint !== 'string') {
       throw new InternalServerErrorException('Failed to generate hint');
     }
-    await this.coinService.spendCoins({
-      source: CoinTransactionSource.SPEND_ROLEPLAY_HINT,
-      userId: body.userId,
-      dedupeWindowMs: 5000,
-    });
+    // Bug 2026-06-05 (hint trừ 20): the iOS client ALSO deducts the hint cost
+    // via POST /coins/spend (source spend_hint, -10) right after receiving the
+    // hint. Auto-deducting here too charged the learner TWICE (-20). The FE
+    // /coins/spend call is the single source of truth, so do NOT deduct here.
     return responseSuccess(hint.trim());
   }
 
