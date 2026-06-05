@@ -31,6 +31,8 @@ from typing import AsyncIterable, AsyncIterator
 # they look like a call / a `functions.`-namespaced reference) is safe.
 TOOL_NAMES: tuple[str, ...] = (
     "end_lesson",
+    "end_demo",  # the demo agent's only end tool — strip it from TTS if the
+    # LLM leaks it as text (Bug 2026-06-05); was missing → user could hear it.
     "advance_to_next_step",
     "skip_current_item",
     "record_attempt",

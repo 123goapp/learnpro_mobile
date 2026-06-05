@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 from dotenv import load_dotenv
@@ -147,6 +148,20 @@ def _parse_metadata(raw: str | None) -> dict[str, Any]:
 
 
 # ─── Session-wide state exposed to tools via RunContext.userdata ────────────
+
+# Detects the `end_demo` tool written as TEXT (e.g. `end_demo(...)` or
+# `functions.end_demo(...)`) instead of being CALLED. The demo's only end
+# mechanism is the `end_demo` tool; when the LLM leaks it as text the session
+# never ends and iOS waits for one more user turn (Bug 2026-06-05). Detecting
+# the leak lets the auto-end fallback fire deterministically. Only `end_demo`
+# is matched (NOT report_pronunciation_score etc.) so mid-lesson turns can't
+# trip it.
+_END_DEMO_TEXT_RE = re.compile(r"(?:functions\.)?end_demo\s*\(")
+
+
+def _looks_like_end_demo(text: str) -> bool:
+    return bool(text) and bool(_END_DEMO_TEXT_RE.search(text))
+
 
 class DemoState:
     """Bundles what the `end_demo` tool + event handlers need. No FSM."""
@@ -535,6 +550,45 @@ async def entrypoint(ctx: JobContext) -> None:
             asyncio.create_task(emit_evaluation_skipped(ctx.room))
             return
         asyncio.create_task(_assess_and_broadcast(text))
+
+    # ── Auto-end fallback (Bug 2026-06-05) ────────────────────────────
+    # The demo's only end mechanism is the `end_demo` tool. When the LLM speaks
+    # the Step-5 wrap-up but writes `end_demo(...)` as TEXT instead of CALLING
+    # it (the "TOOLS ARE SILENT" rule is sometimes violated), nothing ends the
+    # session → iOS waits for ONE MORE user utterance before showing the Result
+    # screen. This deterministic fallback (mirrors agent-learnpath's summary
+    # auto-end) detects the leaked call in the committed assistant turn and fires
+    # `lesson.completed` itself — AFTER the wrap-up TTS plays out, so iOS does
+    # NOT switch mid-speech. Idempotent via `demo_end_triggered`.
+    @session.on("conversation_item_added")
+    def _on_item(ev):  # type: ignore[no-untyped-def]
+        try:
+            item = ev.item
+            role = getattr(item, "role", "")
+            text = getattr(item, "text_content", None) or getattr(item, "content", "") or ""
+            if role != "assistant" or not isinstance(text, str) or not text.strip():
+                return
+            if _looks_like_end_demo(text) and not sess_state.demo_end_triggered:
+                sess_state.demo_end_triggered = True
+                log.info("[auto-end] end_demo leaked as text → waiting for TTS playout")
+
+                async def _fire():
+                    try:
+                        sh = session.current_speech
+                        if sh is not None and not sh.done():
+                            await asyncio.wait_for(sh.wait_for_playout(), timeout=60.0)
+                        else:
+                            await asyncio.sleep(0.8)
+                    except asyncio.TimeoutError:
+                        log.warning("[auto-end] TTS playout timeout — emitting anyway")
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("[auto-end] wait_for_playout failed: %s", e)
+                    log.info("[auto-end] TTS done → emitting lesson.completed")
+                    await emit_lesson_completed(ctx.room, "Demo complete")
+
+                asyncio.create_task(_fire())
+        except Exception as e:  # noqa: BLE001
+            log.warning("conversation_item_added (demo auto-end) failed: %s", e)
 
     # ── Kickoff: start Step 1 (Hook & Situation) ──────────────────────
     learner_addr = f" {learner_name}" if learner_name else ""
