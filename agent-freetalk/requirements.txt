@@ -1,8 +1,9 @@
 # livekit-agents 1.x — same stack as agent-roleplay / agent-learnpath.
-livekit-agents>=1.0
-livekit-plugins-openai
-livekit-plugins-silero
-livekit-plugins-turn-detector
+livekit-agents==1.5.15
+livekit-plugins-openai==1.5.15
+livekit-plugins-elevenlabs==1.5.15
+livekit-plugins-silero==1.5.15
+livekit-plugins-turn-detector==1.5.15
 # Self-hosted in-process noise suppression (DTLN / ONNX, ~4MB model bundled).
 # Cloud BVC needs LiveKit Cloud; we run self-hosted LiveKit on Server A, so
 # DTLN runs locally in the agent process for far-field/background rejection.

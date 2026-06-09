@@ -15,6 +15,7 @@ import { RedisService } from '../../../redis/redis.service';
 import { Device } from '../../device/entities/device.entity';
 import { CoinService } from '../../coin/services/coin.service';
 import { User } from '../../user/entities/user.entity';
+import { PaymentStatus } from '../../../common/enums/payment-status.enum';
 import { AUTH_ERROR, AUTH_MESSAGE, SESSION_TTL_SECONDS } from '../const/auth.const';
 import { LoginDeviceDto } from '../dtos/login-device.dto';
 import { LoginSocialDto } from '../dtos/login-social.dto';
@@ -148,6 +149,56 @@ export class AuthService {
     return this.withAuthLock(`auth:refresh:session:${sessionId}`, 3, action);
   }
 
+  /**
+   * Premium-trial theo LẦN MỞ APP (xem user.entity premiumTrialActive/Used).
+   * - Lần mở app ĐẦU TIÊN (chưa từng dùng trial): bật `premiumTrialActive=true`,
+   *   đánh dấu `premiumTrialUsed=true` → cả phiên đầu dùng model/tutor Premium.
+   * - Lần mở app sau: `premiumTrialActive=false`; nếu user FREE đang chọn tutor
+   *   PREMIUM → revert `selectedCharacterId` về tutor FREE mặc định (Ava).
+   * PAID không bị ảnh hưởng (luôn premium ở tầng dispatch).
+   */
+  private async applyPremiumTrialOnAppOpen(userId: string): Promise<void> {
+    const u = await this.userRepository.findOne({
+      where: { id: userId },
+      select: [
+        'id',
+        'premiumTrialUsed',
+        'premiumTrialActive',
+        'paymentStatus',
+        'selectedCharacterId',
+      ],
+    });
+    if (!u) return;
+
+    if (!u.premiumTrialUsed) {
+      await this.userRepository.update(
+        { id: userId },
+        { premiumTrialActive: true, premiumTrialUsed: true },
+      );
+      return;
+    }
+
+    const patch: Partial<User> = {};
+    if (u.premiumTrialActive) patch.premiumTrialActive = false;
+
+    if (u.paymentStatus === PaymentStatus.FREE && u.selectedCharacterId) {
+      const sel = await this.userRepository.manager.query(
+        `SELECT unlock_type FROM characters WHERE id = $1 LIMIT 1`,
+        [u.selectedCharacterId],
+      );
+      if (sel?.[0]?.unlock_type === 'PREMIUM') {
+        const ava = await this.userRepository.manager.query(
+          `SELECT id FROM characters WHERE unlock_type = 'FREE' ORDER BY created_at ASC LIMIT 1`,
+        );
+        if (ava?.[0]?.id) patch.selectedCharacterId = ava[0].id;
+      }
+    }
+
+    if (Object.keys(patch).length > 0) {
+      await this.userRepository.update({ id: userId }, patch);
+    }
+  }
+
   async loginDevice(payload: LoginDeviceDto) {
     const deviceCacheKey = CacheKeyRegistry.authDevice(payload.deviceId);
     const deviceUserCacheKey = CacheKeyRegistry.authDeviceUser(payload.deviceId);
@@ -273,6 +324,12 @@ export class AuthService {
     ]);
 
     const finalUserId = userId ?? device.userId;
+
+    // Premium-trial theo LẦN MỞ APP: lần mở app đầu tiên (login/device đầu) bật
+    // trial; lần 2+ revert (best-effort, không chặn login nếu lỗi).
+    if (finalUserId) {
+      await this.applyPremiumTrialOnAppOpen(finalUserId).catch(() => undefined);
+    }
 
     const { accessToken, refreshToken } = await this.withUserLoginLock(finalUserId, async () => {
       const currentUser = await this.userRepository.findOne({ where: { id: finalUserId } });

@@ -14,6 +14,8 @@ import { Roleplay } from '@modules/role-play-livekit/entities/roleplay.entity';
 import { Profile } from '@modules/profile/entities/profile.entity';
 import { User } from '@modules/user/entities/user.entity';
 import { Character } from '@modules/character/entities/character.entity';
+import { CharacterUnlockType } from '../../../common/enums/character-unlock-type.enum';
+import { PaymentStatus } from '../../../common/enums/payment-status.enum';
 import { FreetalkHistory } from '@modules/freetalk/entities/freetalk-history.entity';
 import {
   FreetalkHistoryType,
@@ -64,6 +66,30 @@ export class AgentContextService {
     private readonly dataSource: DataSource,
   ) {}
 
+  /**
+   * Quyết định TTS cho LearnPath / FreeTalk / DemoLearning:
+   *  - ElevenLabs (voice = code) NẾU tutor có mã ElevenLabs thật (khác 'OpenAI_TTS')
+   *    VÀ user được phép premium: PAID, hoặc đang trong phiên trial
+   *    (premiumTrialActive), hoặc tutor là COIN (đã sở hữu mới chọn được).
+   *  - Ngược lại → OpenAI (voice=null → agent dùng OPENAI_TTS_VOICE mặc định).
+   * RolePlay / LiveTranslate KHÔNG dùng helper này (giữ OpenAI).
+   */
+  private resolveTutorTts(
+    user: User | null,
+    tutor: Character | null,
+  ): { provider: 'elevenlabs' | 'openai'; voice: string | null } {
+    const code = tutor?.codeElevenlabVoice ?? null;
+    const hasEleven = !!code && code !== 'OpenAI_TTS';
+    if (!hasEleven) return { provider: 'openai', voice: null };
+    const allowed =
+      user?.paymentStatus === PaymentStatus.PAID ||
+      user?.premiumTrialActive === true ||
+      tutor?.unlockType === CharacterUnlockType.COIN;
+    return allowed
+      ? { provider: 'elevenlabs', voice: code }
+      : { provider: 'openai', voice: null };
+  }
+
   async getLearningContext(lessonId: number, userId?: string) {
     const lesson = await this.lessonRepo.findOne({
       where: { id: lessonId },
@@ -92,16 +118,20 @@ export class AgentContextService {
     // has not selected a tutor, `tutor` is null and the agent falls back
     // to "LINA". Bug 2026-06-03 (tutor name ignored on Learning screen).
     let tutor: Character | null = null;
+    let tutorUser: User | null = null;
     if (userId) {
-      const user = await this.userRepo.findOne({ where: { id: userId } });
-      if (user?.selectedCharacterId) {
+      tutorUser = await this.userRepo.findOne({ where: { id: userId } });
+      if (tutorUser?.selectedCharacterId) {
         tutor = await this.characterRepo.findOne({
-          where: { id: user.selectedCharacterId },
+          where: { id: tutorUser.selectedCharacterId },
         });
       }
     }
 
     return {
+      // TTS theo tutor + quyền premium (LearnPath/FreeTalk/Demo dùng ElevenLabs
+      // khi tutor có voice ElevenLabs & user đang được phép premium; ngược lại OpenAI).
+      tts: this.resolveTutorTts(tutorUser, tutor),
       lesson: {
         id: lesson.id,
         title: lesson.title,
@@ -353,6 +383,8 @@ export class AgentContextService {
     const cefrLevel = profile?.currentLevel ?? profile?.level ?? null;
 
     return {
+      // TTS theo tutor + quyền premium (FreeTalk dùng ElevenLabs khi đủ điều kiện).
+      tts: this.resolveTutorTts(user, character),
       conversation: {
         id: conversation.id,
         type: conversation.type ?? FreetalkHistoryType.FREETALK,
@@ -545,6 +577,8 @@ export class AgentContextService {
     }
 
     return {
+      // TTS theo tutor + quyền premium (DemoLearning dùng ElevenLabs khi đủ điều kiện).
+      tts: this.resolveTutorTts(user, tutor),
       demo: {
         id: demo.id,
         cefrLevel: demo.cefrLevel,

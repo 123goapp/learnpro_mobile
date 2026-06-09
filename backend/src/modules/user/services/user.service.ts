@@ -13,6 +13,7 @@ import { CacheKeyRegistry } from '../../../common/cache/cache-key.registry';
 import { CacheTtlRegistry } from '../../../common/cache/cache-ttl.registry';
 import { CacheInvalidationService } from '../../../common/cache/cache-invalidation.service';
 import { User } from '../entities/user.entity';
+import { PaymentStatus } from '../../../common/enums/payment-status.enum';
 import { CreateUserDto } from '../dtos/create-user.dto';
 import { UpdateBalanceDto } from '../dtos/update-balance.dto';
 import { UpdateUserDto } from '../dtos/update-user.dto';
@@ -149,10 +150,20 @@ export class UserService {
       },
     );
 
+    // Premium-trial (additive): cờ tiện dụng cho FE quyết định popup "hết trial".
+    // Raw fields premiumTrialActive/premiumTrialUsed cũng có sẵn trong `data`.
+    const premiumTrial = {
+      active: user.premiumTrialActive || user.paymentStatus === PaymentStatus.PAID,
+      downgraded:
+        user.premiumTrialUsed &&
+        !user.premiumTrialActive &&
+        user.paymentStatus === PaymentStatus.FREE,
+    };
+
     return {
       success: true,
       message: USER_MESSAGE.FETCH_SUCCESS,
-      data: user,
+      data: { ...user, premiumTrial },
     };
   }
 

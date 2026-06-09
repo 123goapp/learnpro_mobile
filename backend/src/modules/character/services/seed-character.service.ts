@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
 import { CharacterSpeed } from 'src/common/enums/character-speed.enum';
 import { CharacterStatus } from 'src/common/enums/character-status.enum';
+import { CharacterUnlockType } from 'src/common/enums/character-unlock-type.enum';
 import { FeedbackStyle } from 'src/common/enums/feedback-style.enum';
 import { Gender } from 'src/common/enums/gender.enum';
 import { ResponseLanguage } from 'src/common/enums/response-language.enum';
@@ -154,6 +155,11 @@ export class SeedCharacterService {
       responseMode: src.responseMode ?? ResponseMode.MIXED,
       feedbackStyle: src.feedbackStyle ?? FeedbackStyle.BALANCED,
       responseLength: src.responseLength ?? ResponseLength.MEDIUM,
+      // Premium-trial (additive): default COIN/false; giá trị thật seed riêng
+      // qua scripts/seed_premium_trial_tutors.sql theo data Tutor.
+      unlockType: CharacterUnlockType.COIN,
+      codeElevenlabVoice: null,
+      trialFirstTime: false,
     };
   }
 }

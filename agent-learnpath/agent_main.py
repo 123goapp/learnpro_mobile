@@ -63,6 +63,16 @@ except Exception:  # pragma: no cover
 
 from livekit.plugins import openai, silero
 
+# ElevenLabs TTS (premium tutor voices) — optional plugin. Khi không cài/đặt
+# được key thì fallback OpenAI. Chỉ dùng cho LearnPath/FreeTalk/DemoLearning.
+try:  # pragma: no cover
+    from livekit.plugins import elevenlabs as _elevenlabs  # type: ignore
+
+    _ELEVENLABS_OK = True
+except Exception:  # noqa: BLE001
+    _elevenlabs = None  # type: ignore
+    _ELEVENLABS_OK = False
+
 try:
     from livekit.plugins.turn_detector.multilingual import MultilingualModel
     _TURN_DETECTOR_AVAILABLE = True
@@ -107,6 +117,30 @@ from tool_call_sanitizer import sanitize_text_stream
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("agent.main")
+
+
+def _build_tts(ctx: dict, cfg):
+    """Chọn TTS theo `ctx['tts']` từ backend agent-context.
+
+    provider='elevenlabs' + voice=<id> (tutor Premium/Coin, user được phép) →
+    ElevenLabs; ngược lại OpenAI (gpt-4o-mini-tts, voice mặc định). Lỗi init
+    ElevenLabs → fallback OpenAI để không vỡ phiên.
+    """
+    tts_cfg = (ctx or {}).get("tts") or {}
+    provider = tts_cfg.get("provider")
+    voice = tts_cfg.get("voice")
+    if provider == "elevenlabs" and voice and _ELEVENLABS_OK:
+        try:
+            log.info("[TTS] ElevenLabs voice_id=%s", voice)
+            return _elevenlabs.TTS(
+                voice_id=voice,
+                model="eleven_turbo_v2_5",
+                api_key=(os.environ.get("ELEVEN_API_KEY") or os.environ.get("ELEVENLABS_API_KEY")),
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("[TTS] ElevenLabs init failed (%s) → fallback OpenAI", e)
+    log.info("[TTS] OpenAI voice=%s", cfg.openai_tts_voice)
+    return openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice)
 
 
 class _FilteredAgent(Agent):
@@ -743,7 +777,7 @@ async def entrypoint(ctx: JobContext) -> None:
             },
         ),
         llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
-        tts=openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice),
+        tts=_build_tts(lesson_ctx, cfg),
         # VAD tuned to NOT trigger on brief pauses between sentences AND to
         # ignore short / low-energy environmental noise being mistaken for
         # learner speech (layer C, on top of DTLN noise suppression).

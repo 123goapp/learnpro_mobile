@@ -50,6 +50,18 @@ export class User extends AppBaseEntity {
   @Column({ name: 'is_new', type: 'boolean', default: true })
   isNew: boolean;
 
+  // --- Premium-trial theo LẦN MỞ APP (additive) ---
+  // Lần mở app ĐẦU TIÊN (login/device đầu): bật premium trial cho cả phiên.
+  // `premiumTrialActive` = đang trong phiên dùng thử Premium (mở app lần 1).
+  // Mở app lần 2+: set false → revert về Free (với user FREE).
+  @Column({ name: 'premium_trial_active', type: 'boolean', default: false })
+  premiumTrialActive: boolean;
+
+  // Đã từng dùng (đã đi qua) phiên trial đầu tiên chưa — để báo "downgraded"
+  // cho FE hiện popup, và không cấp lại trial.
+  @Column({ name: 'premium_trial_used', type: 'boolean', default: false })
+  premiumTrialUsed: boolean;
+
   @Column({ name: 'native_language', type: 'varchar', length: 50, nullable: true })
   nativeLanguage?: string | null;
 

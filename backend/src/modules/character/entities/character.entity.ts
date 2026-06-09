@@ -2,6 +2,7 @@ import { Column, Entity, Index, OneToMany } from 'typeorm';
 import { AppBaseEntity } from '../../../common/base/entities/app-base.entity';
 import { CharacterSpeed } from '../../../common/enums/character-speed.enum';
 import { CharacterStatus } from '../../../common/enums/character-status.enum';
+import { CharacterUnlockType } from '../../../common/enums/character-unlock-type.enum';
 import { FeedbackStyle } from '../../../common/enums/feedback-style.enum';
 import { ResponseLanguage } from '../../../common/enums/response-language.enum';
 import { ResponseLength } from '../../../common/enums/response-length.enum';
@@ -60,6 +61,28 @@ export class Character extends AppBaseEntity {
 
   @Column({ type: 'numeric', precision: 12, scale: 2 })
   price: string;
+
+  // --- Premium-trial feature (additive, nullable/default → backward-compatible) ---
+  // Loại unlock của tutor (FREE/PREMIUM/COIN). Default COIN cho an toàn (tutor cũ
+  // price>0). Seed lại từ LearnPro_Voice_Tutor để gán PREMIUM (Lina/Noah/Milo),
+  // FREE (Ava), COIN (còn lại).
+  @Column({
+    name: 'unlock_type',
+    type: 'enum',
+    enum: CharacterUnlockType,
+    enumName: 'character_unlock_type_enum',
+    default: CharacterUnlockType.COIN,
+  })
+  unlockType: CharacterUnlockType;
+
+  // Mã voice ElevenLabs của tutor. 'OpenAI_TTS' (hoặc null) ⇒ agent dùng OpenAI TTS;
+  // mã thật ⇒ agent dùng ElevenLabs TTS với voice này.
+  @Column({ name: 'code_elevenlab_voice', type: 'varchar', length: 120, nullable: true })
+  codeElevenlabVoice?: string | null;
+
+  // Tutor có được unlock sẵn trong phiên dùng thử Premium (lần đầu mở app) không.
+  @Column({ name: 'trial_first_time', type: 'boolean', default: false })
+  trialFirstTime: boolean;
 
   @Column({ name: 'video_url', type: 'varchar', length: 500 })
   videoUrl: string;
