@@ -7,18 +7,26 @@
 
 ## 0. NGUYÊN TẮC TỐI THƯỢNG (đọc trước mọi việc)
 
-> 🔴🔴 **MÔI TRƯỜNG PRODUCTION (chốt 2026-06-05) — ĐỌC ĐẦU TIÊN MỌI TASK** 🔴🔴
-> - **Server A (LiveKit):** `69.164.245.138` — Caddy TLS `wss://livekit.linaoi.com` → LiveKit :7880.
-> - **Server C (Backend + Agents):** `69.10.46.10` — nginx `api/translate/speech.linaoi.com` → docker (backend :3000 / translate :5055 / speech :5056), postgres+redis nội bộ.
-> - **CẢ HAI LÀ PRODUCTION.** TUYỆT ĐỐI **KHÔNG chạy BẤT KỲ lệnh nào** (ssh/docker/psql/rsync/restart/deploy/sửa file…) trên Server A hoặc Server C **nếu CHƯA được tôi cho phép rõ ràng từng lần**. Chỉ được điều tra/đề xuất; mọi thao tác chờ tôi duyệt.
-> - ⚪ `livekit.linaoi.com` PHẢI để **Cloudflare DNS-only (xám)** — bật proxy là LiveKit chết (WebRTC media không qua CF). DNS thật ở **Cloudflare** (NS jo/pete.ns.cloudflare.com), KHÔNG phải GoDaddy.
-> - (Server B demo cũ `69.164.245.153` vẫn còn — KHÔNG nhầm với Server C prod.)
+> 🔴🔴 **2 MÔI TRƯỜNG (chốt 2026-06-05) — ĐỌC ĐẦU TIÊN MỌI TASK** 🔴🔴
+>
+> **🔴 PRODUCT (LIVE) — TUYỆT ĐỐI KHÔNG động vào nếu chưa được cho phép từng lần:**
+> - **Server A — LiveKit (PROD):** `69.164.245.138` — Caddy TLS `wss://livekit.linaoi.com` → LiveKit :7880.
+> - **Server C — Backend + Agents (PROD):** `69.10.46.10` — nginx `api/translate/speech.linaoi.com` → docker (backend :3000 / translate :5055 / speech :5056), postgres+redis nội bộ, 5 agents → **Server A**.
+> - **KHÔNG chạy BẤT KỲ lệnh nào** (ssh/docker/psql/rsync/restart/deploy/sửa file/nginx/caddy…) trên Server A hoặc Server C **nếu CHƯA được tôi cho phép rõ ràng TỪNG LẦN**. Chỉ được điều tra/đề xuất; mọi thao tác chờ tôi duyệt.
+>
+> **🟢 DEV (test trước khi đưa lên Product) — vẫn xin phép trước khi deploy:**
+> - **Server D — LiveKit (DEV):** `153.75.244.25`.
+> - **Server B — Backend + Agents (DEV):** `69.164.245.153`.
+> - **Agent DEV PHẢI trỏ LiveKit Server D**, KHÔNG dùng Server A prod.
+>
+> ⚠️ **Quy tắc vàng:** mỗi agent CHỈ đăng ký vào ĐÚNG LiveKit môi trường của nó (PROD agents→A, DEV agents→D). Hai cụm cùng `agent_name` vào CÙNG 1 LiveKit = tranh job round-robin = app "lúc trả lời lúc không". Deploy/đổi server → tắt agent ở chỗ cũ.
+> ⚪ `livekit.linaoi.com` PHẢI để **Cloudflare DNS-only (xám)** — bật proxy là LiveKit chết (WebRTC media không qua CF). DNS thật ở **Cloudflare** (NS jo/pete.ns.cloudflare.com), KHÔNG phải GoDaddy.
 
 1. **FE-impact = 0.** App iOS (`FE_mobile_IOS_Linaoi`) KHÔNG được sửa code Swift. Mọi thay đổi backend phải tương thích ngược với FE hiện tại.
 2. **Chỉ THÊM, không SỬA/XOÁ contract cũ.** Mở rộng backend được, nhưng API/DB/event đang chạy phải giữ nguyên shape.
 3. **Lỗi đã fix không được tái phát.** Mỗi bug fix xong phải có "rào chắn" (test hoặc ghi chú) để không vô tình phá lại ở task sau.
 4. **Khi nghi ngờ một thay đổi có thể ảnh hưởng FE hoặc code đã ổn → DỪNG và hỏi tôi trước, đừng tự refactor.**
-5. **KHÔNG tự deploy.** Sửa code + chạy test + cập nhật §6 log xong thì DỪNG. Chỉ rsync/rebuild lên server (Server B / Server A) **khi tôi cho phép rõ ràng**. (Tương tự: chỉ commit/push khi tôi yêu cầu.)
+5. **KHÔNG tự deploy.** Sửa code + chạy test + cập nhật §6 log xong thì DỪNG. Chỉ rsync/rebuild lên server (DEV = Server B/D, hoặc PROD = Server A/C) **khi tôi cho phép rõ ràng từng lần**. (Tương tự: chỉ commit/push khi tôi yêu cầu.)
 
 Tài liệu contract đầy đủ: `docs/AGENT_CONTRACT.md`. Khi xung đột, **AGENT_CONTRACT.md là chân lý**, không phải trí nhớ của AI.
 
