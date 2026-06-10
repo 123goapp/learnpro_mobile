@@ -784,7 +784,7 @@ async def entrypoint(ctx: JobContext) -> None:
         vad=silero.VAD.load(
             # 0.7 → 0.75: require higher speech-probability before counting a
             # frame as voice, so steady background noise doesn't activate VAD.
-            activation_threshold=0.75,
+            activation_threshold=0.7,
             # 0.3 → 0.4: a noise blip must last ≥0.4s to count as speech,
             # filtering taps/clicks/short bursts.
             min_speech_duration=0.4,

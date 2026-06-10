@@ -371,7 +371,7 @@ async def entrypoint(ctx: JobContext) -> None:
         llm=openai.LLM(model=cfg.openai_model, temperature=0.8),
         tts=_build_tts(demo_ctx, cfg),
         vad=silero.VAD.load(
-            activation_threshold=0.75,
+            activation_threshold=0.7,
             min_speech_duration=0.4,
             min_silence_duration=0.8,
         ),

@@ -21,7 +21,7 @@ Fixes brought from agent-learnpath migration (don't regress):
   - `close_on_disconnect=False`            (survives iOS mic mute toggles)
   - `user_away_timeout=1800`               (iOS keeps mic muted at start)
   - `min_interruption_words=3`             ("uhm" doesn't cut AI off)
-  - `min_endpointing_delay=2.0`            (let learner finish sentences)
+  - `min_endpointing_delay=1.0`            (let learner finish sentences)
   - `tts_text_transforms` filter markdown/emoji
   - kickoff via `session.generate_reply(instructions=…)` not `session.say`
   - `end_roleplay` tool awaits `ctx.wait_for_playout()` BEFORE emit
@@ -100,6 +100,7 @@ from profiles import scenario_roleplay, lesson_roleplay, custom_roleplay
 
 from audio_capture import UserAudioCapture
 from pronunciation import assess_pronunciation, is_english_utterance
+from azure_stt import AzureSTT  # PoC: Azure STT gộp transcript + chấm phát âm
 from stt_hallucination import is_likely_stt_hallucination, is_prompt_echo
 from tool_call_sanitizer import sanitize_text_stream
 from utterance_eval import score_utterance
@@ -728,34 +729,25 @@ async def entrypoint(ctx: JobContext) -> None:
         "tired, busy, money, time, city, country, language, English."
     )
 
-    # ── Agent (1.x API) ──────────────────────────────────────────────
-    # _FilteredAgent overrides stt_node to drop Whisper prompt-echo
-    # hallucinations before they reach the frontend / LLM (phantom bubble).
-    agent = _FilteredAgent(
-        instructions=system_prompt,
-        stt=openai.STT(
+    # ── STT chọn theo profile ────────────────────────────────────────
+    # PoC: profile ROLEPLAY (bottom-bar) dùng AzureSTT gộp transcript + chấm
+    # phát âm trong 1 lần nhận dạng (đa ngôn ngữ auto-detect VI/EN). Các profile
+    # khác (LEARNING in-lesson / CUSTOM) giữ OpenAI STT như cũ.
+    azure_stt: AzureSTT | None = None
+    if profile == RoleplayProfileType.ROLEPLAY and cfg.azure_speech_key:
+        azure_stt = AzureSTT(
+            speech_key=cfg.azure_speech_key,
+            speech_region=cfg.azure_speech_region,
+            languages=["en-US", "vi-VN"],
+        )
+        _stt_impl = azure_stt
+        log.info("[AzureSTT] enabled for ROLEPLAY profile (STT+pronunciation gộp)")
+    else:
+        _stt_impl = openai.STT(
             model="gpt-4o-transcribe",
             detect_language=True,
-            # English language anchor (see the stt_prompt note above) — a
-            # vocab list, NOT a greeting, so is_prompt_echo can drop its echo.
             prompt=stt_prompt,
-            # CRITICAL — livekit-plugins-openai 1.5.x defaults `use_realtime=False`,
-            # which advertises `STTCapabilities(streaming=False, interim_results=False)`.
-            # With our agent-level Silero VAD + client-side endpointing, that path
-            # silently fails to commit chunks for `gpt-4o-transcribe` → STT emits
-            # NO `user_input_transcribed` events. Pin `use_realtime=True` to open
-            # the OpenAI Realtime WSS endpoint, which has server-side VAD + interim
-            # transcripts. Verified the OpenAI key has access via
-            # `curl /v1/models | grep gpt-4o-transcribe`.
             use_realtime=True,
-            # Far-field / background-voice rejection (self-hosted stand-in for
-            # LiveKit Cloud BVC, which we can't use on a self-hosted server).
-            # near_field => OpenAI assumes the mic is close to the mouth and
-            # suppresses far-away speakers. The server VAD threshold is raised
-            # from the 0.5 default + a longer end-of-turn silence so quiet /
-            # distant speech isn't committed as a learner turn. ENV-overridable
-            # (STT_NOISE_REDUCTION / STT_VAD_THRESHOLD / STT_VAD_SILENCE_MS) so
-            # we can tune without a rebuild.
             noise_reduction_type=cfg.stt_noise_reduction,
             turn_detection={
                 "type": "server_vad",
@@ -763,7 +755,14 @@ async def entrypoint(ctx: JobContext) -> None:
                 "prefix_padding_ms": 300,
                 "silence_duration_ms": cfg.stt_vad_silence_ms,
             },
-        ),
+        )
+
+    # ── Agent (1.x API) ──────────────────────────────────────────────
+    # _FilteredAgent overrides stt_node to drop Whisper prompt-echo
+    # hallucinations before they reach the frontend / LLM (phantom bubble).
+    agent = _FilteredAgent(
+        instructions=system_prompt,
+        stt=_stt_impl,
         llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
         tts=openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice),
         # VAD tuned to ignore short / low-energy environmental noise being
@@ -771,10 +770,10 @@ async def entrypoint(ctx: JobContext) -> None:
         vad=silero.VAD.load(
             # 0.7 → 0.75: higher speech-probability gate so steady background
             # noise doesn't activate VAD.
-            activation_threshold=0.75,
+            activation_threshold=0.5,
             # 0.3 → 0.4: a noise blip must last ≥0.4s to count as speech.
-            min_speech_duration=0.4,
-            min_silence_duration=0.8,
+            min_speech_duration=0.2,
+            min_silence_duration=0.5,
         ),
         tools=[check_tasks, end_roleplay],
     )
@@ -793,7 +792,7 @@ async def entrypoint(ctx: JobContext) -> None:
         allow_interruptions=True,
         min_interruption_duration=1.0,
         min_interruption_words=3,
-        min_endpointing_delay=2.0,
+        min_endpointing_delay=1.0,
         max_endpointing_delay=8.0,
         # iOS keeps mic muted at start; default 15s fires user_away before
         # any audio arrives. 30 min keeps the session alive comfortably.
@@ -870,18 +869,23 @@ async def entrypoint(ctx: JobContext) -> None:
             if not cfg.azure_speech_key:
                 await emit_evaluation_skipped(ctx.room)
                 return
-            est = max(3.0, min(12.0, len(reference_text) / 25.0))
-            audio_bytes = await audio_capture.get_recent_audio(seconds=est + 1.0)
-            if len(audio_bytes) < 6400:
-                await emit_evaluation_skipped(ctx.room)
-                return
-            scores = await asyncio.to_thread(
-                assess_pronunciation,
-                audio_bytes,
-                reference_text,
-                speech_key=cfg.azure_speech_key,
-                speech_region=cfg.azure_speech_region,
-            )
+            if azure_stt is not None:
+                # AzureSTT đã chấm điểm NGAY lúc nhận dạng (gộp 1 lần Azure)
+                # → lấy điểm đã stash, KHÔNG gọi Azure lần 2.
+                scores = azure_stt.pop_last_scores()
+            else:
+                est = max(3.0, min(12.0, len(reference_text) / 25.0))
+                audio_bytes = await audio_capture.get_recent_audio(seconds=est + 1.0)
+                if len(audio_bytes) < 6400:
+                    await emit_evaluation_skipped(ctx.room)
+                    return
+                scores = await asyncio.to_thread(
+                    assess_pronunciation,
+                    audio_bytes,
+                    reference_text,
+                    speech_key=cfg.azure_speech_key,
+                    speech_region=cfg.azure_speech_region,
+                )
             if not scores:
                 await emit_evaluation_skipped(ctx.room)
                 return
