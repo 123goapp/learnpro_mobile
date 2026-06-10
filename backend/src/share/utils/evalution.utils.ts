@@ -648,10 +648,13 @@ export function calculatePronunciationScore(input: {
   const lpTab2Pron = input.LP_Tab2_Speak?.pron_score ?? 0;
   const standalonePron = input.Standalone_Speak?.pron_score ?? 0;
   const roleplayPron = input.Standalone_RolePlay?.pa_avg?.pron_score ?? 0;
+  // missingIfZero: nguồn KHÔNG có data (=0) bị loại, trọng số chia lại trên nguồn
+  // có data (PRD §6.2 "KHÔNG tính 0 cho nguồn thiếu") — nhất quán với Grammar/Comm
+  // + Overall. Trước đây thiếu cờ này nên slot Standalone_Speak vắng (=0) dìm điểm.
   return normalizeWeighted([
-    { value: lpTab2Pron, weight: 0.35 },
-    { value: standalonePron, weight: 0.4 },
-    { value: roleplayPron, weight: 0.25 },
+    { value: lpTab2Pron, weight: 0.35, missingIfZero: true },
+    { value: standalonePron, weight: 0.4, missingIfZero: true },
+    { value: roleplayPron, weight: 0.25, missingIfZero: true },
   ]);
 }
 
@@ -667,12 +670,13 @@ export function calculateFluencyScore(input: {
   const standaloneProsody = input.Standalone_Speak?.prosody_score ?? 0;
   const roleplayFluency = input.Standalone_RolePlay?.pa_avg?.fluency_score ?? 0;
 
+  // missingIfZero ở mọi nguồn (xem ghi chú ở calculatePronunciationScore).
   return normalizeWeighted([
-    { value: lpTab2Fluency, weight: 0.3 },
-    { value: lpTab2Prosody, weight: 0.1 },
-    { value: standaloneFluency, weight: 0.35 },
-    { value: standaloneProsody, weight: 0.1 },
-    { value: roleplayFluency, weight: 0.15 },
+    { value: lpTab2Fluency, weight: 0.3, missingIfZero: true },
+    { value: lpTab2Prosody, weight: 0.1, missingIfZero: true },
+    { value: standaloneFluency, weight: 0.35, missingIfZero: true },
+    { value: standaloneProsody, weight: 0.1, missingIfZero: true },
+    { value: roleplayFluency, weight: 0.15, missingIfZero: true },
   ]);
 }
 
@@ -692,7 +696,7 @@ export function calculateGrammarScore(input: {
   const roleplayGrammar = input.Standalone_RolePlay?.gpt_eval?.grammar_score ?? 0;
 
   return normalizeWeighted([
-    { value: tab1Grammar, weight: 0.4 },
+    { value: tab1Grammar, weight: 0.4, missingIfZero: true },
     { value: tab3Grammar, weight: 0.35, missingIfZero: true },
     { value: roleplayGrammar, weight: 0.25, missingIfZero: true },
   ]);
@@ -716,9 +720,9 @@ export function calculateCommunicationScore(input: {
 
   return normalizeWeighted([
     { value: tab3Comm, weight: 0.45, missingIfZero: true },
-    { value: tab3Prosody, weight: 0.1 },
+    { value: tab3Prosody, weight: 0.1, missingIfZero: true },
     { value: roleplayComm, weight: 0.35, missingIfZero: true },
-    { value: roleplayProsody, weight: 0.1 },
+    { value: roleplayProsody, weight: 0.1, missingIfZero: true },
   ]);
 }
 
