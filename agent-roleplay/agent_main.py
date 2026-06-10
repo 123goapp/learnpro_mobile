@@ -730,18 +730,25 @@ async def entrypoint(ctx: JobContext) -> None:
     )
 
     # ── STT chọn theo profile ────────────────────────────────────────
-    # PoC: profile ROLEPLAY (bottom-bar) dùng AzureSTT gộp transcript + chấm
-    # phát âm trong 1 lần nhận dạng (đa ngôn ngữ auto-detect VI/EN). Các profile
-    # khác (LEARNING in-lesson / CUSTOM) giữ OpenAI STT như cũ.
+    # ROLEPLAY (bottom-bar) + LEARNING (RolePlay trong LearnPath/Tab 3) dùng
+    # AzureSTT gộp transcript + chấm phát âm trong 1 lần nhận dạng, CỐ ĐỊNH en-US
+    # (khoá tiếng Anh — không auto-detect). CUSTOM giữ OpenAI STT đa ngôn ngữ.
+    # ⚠️ en-US cố định: học viên nói tiếng Việt sẽ bị phiên âm sai (đánh đổi đã chốt).
     azure_stt: AzureSTT | None = None
-    if profile == RoleplayProfileType.ROLEPLAY and cfg.azure_speech_key:
+    if (
+        profile in (RoleplayProfileType.ROLEPLAY, RoleplayProfileType.LEARNING)
+        and cfg.azure_speech_key
+    ):
         azure_stt = AzureSTT(
             speech_key=cfg.azure_speech_key,
             speech_region=cfg.azure_speech_region,
             languages=["en-US", "vi-VN"],
         )
         _stt_impl = azure_stt
-        log.info("[AzureSTT] enabled for ROLEPLAY profile (STT+pronunciation gộp)")
+        log.info(
+            "[AzureSTT] enabled for %s profile (STT+pronunciation gộp, en-US)",
+            profile.value,
+        )
     else:
         _stt_impl = openai.STT(
             model="gpt-4o-transcribe",
