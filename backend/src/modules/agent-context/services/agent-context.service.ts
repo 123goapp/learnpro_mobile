@@ -257,6 +257,9 @@ export class AgentContextService {
         roleAI: roleplay.roleAI,
         categoryId: roleplay.categoryId,
         isCustom: roleplay.isCustom,
+        // Giọng OpenAI TTS riêng cho scenario tab RolePlay (NULL ⇒ agent dùng
+        // giọng mặc định cfg.openai_tts_voice). Chỉ ROLEPLAY mới có data.
+        openaiVoice: roleplay.openaiVoice ?? null,
         tasks: (roleplay.tasks ?? [])
           .sort((a, b) => a.taskOrder - b.taskOrder)
           .map((t) => ({

@@ -77,6 +77,12 @@ export class Roleplay {
   @Column({ nullable: true, type: 'varchar' })
   roleAI: string;
 
+  // Giọng OpenAI TTS riêng cho scenario tab RolePlay (file ID voice Model_Roleplay
+  // V2.0). RolePlay không dùng ElevenLabs nên chỉ lưu giọng OpenAI. NULL ⇒ agent
+  // dùng giọng mặc định cfg.openai_tts_voice (nova).
+  @Column({ name: 'openai_voice', type: 'varchar', nullable: true })
+  openaiVoice?: string | null;
+
   @Column({ nullable: true })
   userId: string;
 

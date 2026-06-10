@@ -757,6 +757,26 @@ async def entrypoint(ctx: JobContext) -> None:
             },
         )
 
+    # ── Giọng OpenAI TTS theo scenario ───────────────────────────────
+    # File "ID voice Model_Roleplay_V2.0" gán giọng OpenAI riêng cho từng
+    # scenario tab RolePlay → roleplay.openai_voice (BE trả qua agent-context).
+    # Whitelist các giọng gpt-4o-mini-tts hỗ trợ: giá trị NULL / không hợp lệ
+    # (vd marin/cedar chỉ có ở realtime) → fallback giọng mặc định cfg.openai_tts_voice.
+    _ALLOWED_OPENAI_VOICES = {
+        "alloy", "ash", "ballad", "coral", "echo", "fable",
+        "nova", "onyx", "sage", "shimmer", "verse",
+    }
+    _scenario_voice = (rp_ctx.get("roleplay") or {}).get("openaiVoice")
+    tts_voice = (
+        _scenario_voice
+        if _scenario_voice in _ALLOWED_OPENAI_VOICES
+        else cfg.openai_tts_voice
+    )
+    log.info(
+        "[TTS] voice=%s (scenario=%r, default=%s)",
+        tts_voice, _scenario_voice, cfg.openai_tts_voice,
+    )
+
     # ── Agent (1.x API) ──────────────────────────────────────────────
     # _FilteredAgent overrides stt_node to drop Whisper prompt-echo
     # hallucinations before they reach the frontend / LLM (phantom bubble).
@@ -764,7 +784,7 @@ async def entrypoint(ctx: JobContext) -> None:
         instructions=system_prompt,
         stt=_stt_impl,
         llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
-        tts=openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice),
+        tts=openai.TTS(model="gpt-4o-mini-tts", voice=tts_voice),
         # VAD tuned to ignore short / low-energy environmental noise being
         # mistaken for learner speech (layer C, on top of DTLN suppression).
         vad=silero.VAD.load(
