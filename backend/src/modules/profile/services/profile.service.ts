@@ -356,6 +356,12 @@ export class ProfileService {
       Level.A1) as Level;
     const learningProgress = await this.getLearningCompletionProgressByLevel(userId, currentLevel);
 
+    // Premium-trial (tươi, KHÔNG cache) để Home bật popup "hết trial". updateTime
+    // (tiêu trial) + login (revert) đổi cờ này → tính mỗi lần gọi cho chính xác.
+    const premiumTrial = await this.userService
+      .getPremiumTrialState(userId)
+      .catch(() => ({ active: false, downgraded: false }));
+
     const levelMaxScoreRange: Record<number, number> = {
       [Level.A1]: 32,
       [Level.A2]: 48,
@@ -391,6 +397,7 @@ export class ProfileService {
           streakDays: streak?.streakDays ?? 0,
         },
         selected,
+        premiumTrial,
       },
     };
   }

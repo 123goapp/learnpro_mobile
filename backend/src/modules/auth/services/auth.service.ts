@@ -170,14 +170,17 @@ export class AuthService {
     });
     if (!u) return;
 
+    // Trial chỉ TIÊU khi phiên AI ĐẦU kết thúc (agent gọi consumePremiumTrial),
+    // KHÔNG tiêu ở login. login/device fire nhiều lần mỗi lần mở app → ở đây
+    // chỉ CẤP `active=true` (idempotent), không set `used`, không revert.
     if (!u.premiumTrialUsed) {
-      await this.userRepository.update(
-        { id: userId },
-        { premiumTrialActive: true, premiumTrialUsed: true },
-      );
+      if (!u.premiumTrialActive) {
+        await this.userRepository.update({ id: userId }, { premiumTrialActive: true });
+      }
       return;
     }
 
+    // Đã tiêu trial → đảm bảo về Free + revert tutor.
     const patch: Partial<User> = {};
     if (u.premiumTrialActive) patch.premiumTrialActive = false;
 

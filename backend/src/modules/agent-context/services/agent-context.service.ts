@@ -81,13 +81,18 @@ export class AgentContextService {
     const code = tutor?.codeElevenlabVoice ?? null;
     const hasEleven = !!code && code !== 'OpenAI_TTS';
     if (!hasEleven) return { provider: 'openai', voice: null };
+
+    // Trial premium = đang trong cửa sổ trial (active) VÀ chưa tiêu hết 20' (used=false).
+    // Việc "tiêu" trial (set used=true khi đủ 20' học) làm ở user.service.updateTime,
+    // KHÔNG làm ở đây → premium duy trì qua mọi phiên AI trong 20' đầu.
+    const trialPremium =
+      user?.premiumTrialActive === true && user?.premiumTrialUsed !== true;
     const allowed =
       user?.paymentStatus === PaymentStatus.PAID ||
-      user?.premiumTrialActive === true ||
+      trialPremium ||
       tutor?.unlockType === CharacterUnlockType.COIN;
-    return allowed
-      ? { provider: 'elevenlabs', voice: code }
-      : { provider: 'openai', voice: null };
+    if (!allowed) return { provider: 'openai', voice: null };
+    return { provider: 'elevenlabs', voice: code };
   }
 
   async getLearningContext(lessonId: number, userId?: string) {

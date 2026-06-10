@@ -125,7 +125,8 @@ export class TokenLiveKitController {
     // it for subsequent calls (hint / messages / exit-time). Adding
     // fields is forward-compatible with the current iOS Codable which
     // only decodes `token`.
-    return { token, conversationId };
+    const premiumTrial = await this.userService.getPremiumTrialState(data.userId);
+    return { token, conversationId, premiumTrial };
   }
 
   @Post('generate-learn-path')
@@ -165,7 +166,8 @@ export class TokenLiveKitController {
       lessonId: data.lessonId,
     });
 
-    return { token, roomName };
+    const premiumTrial = await this.userService.getPremiumTrialState(data.userId);
+    return { token, roomName, premiumTrial };
   }
 
   @Post('generate-role-play')
@@ -245,7 +247,8 @@ export class TokenLiveKitController {
       room: `demo_room_${data.userId}_${randomUUID()}`,
     });
 
-    return { token };
+    const premiumTrial = await this.userService.getPremiumTrialState(data.userId);
+    return { token, premiumTrial };
   }
 
   @Post('generate-translate')

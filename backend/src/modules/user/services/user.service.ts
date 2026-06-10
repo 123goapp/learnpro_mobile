@@ -153,17 +153,41 @@ export class UserService {
     // Premium-trial (additive): cờ tiện dụng cho FE quyết định popup "hết trial".
     // Raw fields premiumTrialActive/premiumTrialUsed cũng có sẵn trong `data`.
     const premiumTrial = {
-      active: user.premiumTrialActive || user.paymentStatus === PaymentStatus.PAID,
+      // Đang được premium: PAID, hoặc đang cửa sổ trial CHƯA tiêu.
+      active:
+        user.paymentStatus === PaymentStatus.PAID ||
+        (user.premiumTrialActive === true && user.premiumTrialUsed !== true),
+      // Đã tiêu trial (xong phiên AI đầu) & là FREE → FE bật popup "hết trial".
       downgraded:
-        user.premiumTrialUsed &&
-        !user.premiumTrialActive &&
-        user.paymentStatus === PaymentStatus.FREE,
+        user.paymentStatus === PaymentStatus.FREE && user.premiumTrialUsed === true,
     };
 
     return {
       success: true,
       message: USER_MESSAGE.FETCH_SUCCESS,
       data: { ...user, premiumTrial },
+    };
+  }
+
+  /**
+   * Trạng thái premium-trial gọn để gắn kèm response token-livekit (FE đã await
+   * token để vào bài → không cần API riêng → không khựng chuyển màn). FE dùng
+   * `downgraded` để bật popup overlay.
+   */
+  async getPremiumTrialState(
+    userId: string,
+  ): Promise<{ active: boolean; downgraded: boolean }> {
+    const u = await this.userRepository.findOne({
+      where: { id: userId },
+      select: ['id', 'paymentStatus', 'premiumTrialActive', 'premiumTrialUsed'],
+    });
+    if (!u) return { active: false, downgraded: false };
+    return {
+      active:
+        u.paymentStatus === PaymentStatus.PAID ||
+        (u.premiumTrialActive === true && u.premiumTrialUsed !== true),
+      downgraded:
+        u.paymentStatus === PaymentStatus.FREE && u.premiumTrialUsed === true,
     };
   }
 
@@ -272,6 +296,26 @@ export class UserService {
     }
     const next = current + delta;
     user.time = next;
+
+    // Premium trial theo THỜI LƯỢNG học: trong lúc đang trial (FREE + active +
+    // chưa tiêu), cộng dồn delta vào premiumTrialUsedSeconds; đủ ngưỡng
+    // (PREMIUM_TRIAL_SECONDS, mặc định 1200s = 20') → tiêu trial (used=true).
+    // → Premium duy trì qua mọi phiên AI trong 20' đầu; hết 20' → revert (lần
+    // fetch context/đăng nhập sau về Free). FE-impact=0.
+    if (
+      user.paymentStatus === PaymentStatus.FREE &&
+      user.premiumTrialActive === true &&
+      user.premiumTrialUsed !== true &&
+      delta > 0
+    ) {
+      const limit = Number(process.env.PREMIUM_TRIAL_SECONDS ?? 1200);
+      const usedSec = Number(user.premiumTrialUsedSeconds ?? 0) + delta;
+      user.premiumTrialUsedSeconds = usedSec;
+      if (usedSec >= limit) {
+        user.premiumTrialUsed = true;
+      }
+    }
+
     await this.userRepository.save(user);
     const data = await this.userRepository.findOne({ where: { id } });
 

@@ -57,10 +57,15 @@ export class User extends AppBaseEntity {
   @Column({ name: 'premium_trial_active', type: 'boolean', default: false })
   premiumTrialActive: boolean;
 
-  // Đã từng dùng (đã đi qua) phiên trial đầu tiên chưa — để báo "downgraded"
-  // cho FE hiện popup, và không cấp lại trial.
+  // Đã tiêu trial chưa (đủ 20' học với AI) — để báo "downgraded" cho FE hiện
+  // popup, và không cấp lại trial.
   @Column({ name: 'premium_trial_used', type: 'boolean', default: false })
   premiumTrialUsed: boolean;
+
+  // Tổng số GIÂY đã học với AI trong cửa sổ trial (cộng dồn từ PATCH /users/:id/time).
+  // Đủ PREMIUM_TRIAL_SECONDS (mặc định 1200=20') → set premiumTrialUsed=true.
+  @Column({ name: 'premium_trial_used_seconds', type: 'int', default: 0 })
+  premiumTrialUsedSeconds: number;
 
   @Column({ name: 'native_language', type: 'varchar', length: 50, nullable: true })
   nativeLanguage?: string | null;
