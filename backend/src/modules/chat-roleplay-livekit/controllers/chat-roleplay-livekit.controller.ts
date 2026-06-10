@@ -15,6 +15,7 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { responseSuccess } from '@share/utils/response-schema';
 import {
   CharacterReplyDto,
@@ -44,6 +45,7 @@ export class ChatRoleplayLivekitController {
     private readonly promptService: PromptRoleplayLivekitService,
     private readonly chatRoleplayLivekitService: ChatRoleplayLivekitService,
     private readonly coinService: CoinService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   @Post('check-improve')
@@ -324,6 +326,13 @@ export class ChatRoleplayLivekitController {
   @ApiOperation({ summary: 'Reset progress Learning Roleplay with UserId and LessonId' })
   @ApiOkResponse({ description: 'Reset progress success' })
   async resetProgress(@Query() query: ResetProgressDTO) {
-    return await this.chatRoleplayLivekitService.resetProgress(query.userId, query.lessonId);
+    const result = await this.chatRoleplayLivekitService.resetProgress(
+      query.userId,
+      query.lessonId,
+    );
+    // Reset RolePlay xoá raw evaluation_histories ROLEPLAY nhưng KHÔNG đụng
+    // user_evaluation_summaries → Home stale. Phát event recompute điểm Home.
+    if (query.userId) this.eventEmitter.emit('user.summary.recompute', { userId: query.userId });
+    return result;
   }
 }

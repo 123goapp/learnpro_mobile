@@ -22,6 +22,7 @@ import { Speak } from '@modules/speaks/entities/speak.entity';
 import { SpeakProgressService } from '@modules/speaks/services/histories-speak.service';
 import { Step, StepType } from '@modules/step/entities/step.entity';
 import { HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { PronunciationAssessmentResult } from '@share/utils/evalution.utils';
 import { toIntDeep } from '@share/utils/format-int.utils';
@@ -63,6 +64,7 @@ export class LessonsService {
     private readonly cacheLockService: CacheLockService,
     private readonly coinService: CoinService,
     private readonly streakService: StreakService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   /**
@@ -178,6 +180,11 @@ export class LessonsService {
       } else {
         stepResult.learningCacheInvalidated = 'skip';
       }
+
+      // Reset xoá raw evaluation_histories nhưng KHÔNG đụng user_evaluation_summaries
+      // → Home đọc điểm cũ (stale). Phát event để EvaluationService recompute điểm
+      // Home từ raw còn lại → vocab/grammar (và pron/fluency/comm) tụt đúng.
+      this.eventEmitter.emit('user.summary.recompute', { userId });
 
       return {
         message: 'Delete Success',

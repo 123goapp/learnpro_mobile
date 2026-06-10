@@ -27,6 +27,7 @@ import { Speak, TypeSpeak } from '@modules/speaks/entities/speak.entity';
 import { SpeaksService } from '@modules/speaks/services/speaks.service';
 import { Step, StepType } from '@modules/step/entities/step.entity';
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
 import { downloadVoiceUrlToBuffer } from '@share/utils/download-wav.utils';
 import {
   calculateCommunicationScore,
@@ -826,85 +827,53 @@ Output: Markdown text only, no extra formatting beyond bold.
   }
 
   private async computeLearningMetricsByHistory(userId: string, lessonId?: number) {
-    const historyRepo = this.dataSource.getRepository(UserProgressLearningLessonHistory);
-    const progressRepo = this.dataSource.getRepository(UserProgressHistory);
-    const stepRepo = this.dataSource.getRepository(Step);
+    // PRD §7 (bảng 66): LearnPath Tab1 CHỈ feed Vocabulary + Grammar.
+    // Nguồn = evaluation_histories do agent ghi qua record_attempt: mỗi row 1
+    // lượt trả lời, step_type = vocabulary|blank, evaluation_result.correct =
+    // đúng/sai. (Row Azure pronunciation có evaluation_result NULL → loại trừ.)
+    //
+    // Trước đây countCorrect đọc user_progress_learning_lesson_history qua
+    // isCorrect=true + join Step s.id=h.step — nhưng agent KHÔNG ghi isCorrect
+    // (NULL) và h.step là số đếm chứ không phải step-FK → luôn ra 0 → Home skill=0.
+    //
+    // Chốt (B1): vocab_accuracy = correct/total (mọi lần đúng, KHÔNG cần first-try);
+    // grammar_tab1_score = CHỈ dựa trên fill_blank (step_type=blank); own-example
+    // chưa được agent ghi nên ownExampleScore=0.
+    const evalRepo = this.dataSource.getRepository(EvaluationHistory);
 
-    let lessonIds: number[] = [];
-    if (lessonId) {
-      lessonIds = [lessonId];
-    } else {
-      const rawLessons = await progressRepo
-        .createQueryBuilder('p')
-        .select('DISTINCT p.lessonId', 'lessonId')
-        .where('p.userId = :userId', { userId })
-        .andWhere('p.lessonId IS NOT NULL')
-        .getRawMany<{ lessonId: number }>();
-      lessonIds = rawLessons.map((r) => r.lessonId).filter((id) => typeof id === 'number');
-    }
-
-    if (lessonIds.length === 0) {
-      return {
-        vocabAccuracy: 0,
-        fillBlankScore: 0,
-        ownExampleScore: 0,
-        grammarTab1Score: 0,
-        completionRate: 0,
-        tab1Score: 0,
-        totals: { vocab: 0, grammar: 0, blank: 0 },
-        corrects: { vocab: 0, grammar: 0, blank: 0 },
-      };
-    }
-
-    const countTotal = async (type: StepType) => {
-      return stepRepo
-        .createQueryBuilder('s')
-        .where('s.lessonId IN (:...lessonIds)', { lessonIds })
-        .andWhere('s.type = :type', { type })
-        .getCount();
-    };
-
-    const countCorrect = async (type: StepType) => {
-      const qb = historyRepo
+    const countByStep = async (stepType: LearningStepTypeEnum) => {
+      const qb = evalRepo
         .createQueryBuilder('h')
-        .innerJoin(UserProgressHistory, 'p', 'p.id = h.userProgressHistoryId')
-        .innerJoin(Step, 's', 's.id = h.step')
-        .where('p.userId = :userId', { userId })
-        .andWhere('h.userType = :userType', { userType: UserType.AI })
-        .andWhere('h.isCorrect = :isCorrect', { isCorrect: true })
-        .andWhere('s.type = :type', { type })
-        .andWhere('h.step IS NOT NULL');
-
-      if (lessonId) {
-        qb.andWhere('s.lessonId = :lessonId', { lessonId });
-      } else {
-        qb.andWhere('s.lessonId IN (:...lessonIds)', { lessonIds });
-      }
-
-      const raw = await qb.select('COUNT(DISTINCT h.step)', 'cnt').getRawOne<{ cnt: string }>();
-      return Number(raw?.cnt ?? 0);
+        .where('h.userId = :userId', { userId })
+        .andWhere('h.evaluationType = :type', { type: EvaluationTypeEnum.LEARNING })
+        .andWhere('h.stepType = :stepType', { stepType })
+        // chỉ lấy row record_attempt (có cờ correct); bỏ row Azure pronunciation
+        .andWhere("h.evaluation_result ->> 'correct' IS NOT NULL");
+      if (lessonId) qb.andWhere('h.lessonId = :lessonId', { lessonId });
+      const raw = await qb
+        .select('COUNT(*)', 'total')
+        .addSelect(
+          "COUNT(*) FILTER (WHERE h.evaluation_result ->> 'correct' = 'true')",
+          'correct',
+        )
+        .getRawOne<{ total: string; correct: string }>();
+      return { total: Number(raw?.total ?? 0), correct: Number(raw?.correct ?? 0) };
     };
 
-    const [vocabTotal, grammarTotal, blankTotal, vocabCorrect, grammarCorrect, blankCorrect] =
-      await Promise.all([
-        countTotal(StepType.VOCABULARY),
-        countTotal(StepType.GRAMMAR),
-        countTotal(StepType.BLANK),
-        countCorrect(StepType.VOCABULARY),
-        countCorrect(StepType.GRAMMAR),
-        countCorrect(StepType.BLANK),
-      ]);
+    const [vocab, blank] = await Promise.all([
+      countByStep(LearningStepTypeEnum.VOCABULARY),
+      countByStep(LearningStepTypeEnum.BLANK),
+    ]);
 
-    const vocabAccuracy = calculateVocabAccuracy(vocabCorrect, vocabTotal);
-    const fillBlankScore = calculateVocabAccuracy(blankCorrect, blankTotal);
-    const ownExampleScore = calculateVocabAccuracy(grammarCorrect, grammarTotal);
-    const grammarTab1Score = calculateGrammarTab1Score(fillBlankScore, ownExampleScore);
+    const vocabAccuracy = calculateVocabAccuracy(vocab.correct, vocab.total);
+    const fillBlankScore = calculateVocabAccuracy(blank.correct, blank.total);
+    const ownExampleScore = 0; // own-example chưa ghi → grammar chỉ từ fill_blank
+    const grammarTab1Score = fillBlankScore; // grammar = chỉ fill_blank (chốt B1)
 
     const completedSteps =
-      (vocabTotal > 0 && vocabCorrect >= vocabTotal ? 1 : 0) +
-      (grammarTotal > 0 && grammarCorrect >= grammarTotal ? 1 : 0) +
-      (blankTotal > 0 && blankCorrect >= blankTotal ? 1 : 0);
-    const completionRate = calculateCompletionRate(completedSteps, 3);
+      (vocab.total > 0 && vocab.correct >= vocab.total ? 1 : 0) +
+      (blank.total > 0 && blank.correct >= blank.total ? 1 : 0);
+    const completionRate = calculateCompletionRate(completedSteps, 2);
 
     const tab1Score = calculateTab1Score(vocabAccuracy, grammarTab1Score, completionRate);
 
@@ -915,8 +884,8 @@ Output: Markdown text only, no extra formatting beyond bold.
       grammarTab1Score,
       completionRate,
       tab1Score,
-      totals: { vocab: vocabTotal, grammar: grammarTotal, blank: blankTotal },
-      corrects: { vocab: vocabCorrect, grammar: grammarCorrect, blank: blankCorrect },
+      totals: { vocab: vocab.total, grammar: 0, blank: blank.total },
+      corrects: { vocab: vocab.correct, grammar: 0, blank: blank.correct },
     };
   }
 
@@ -1605,6 +1574,28 @@ Output: Markdown text only, no extra formatting beyond bold.
    */
   async refreshUserSummary(userId: string): Promise<void> {
     await this.updateOverallUserSummary(userId);
+  }
+
+  /**
+   * Tính lại điểm Home khi user RESET 1 phần (Learning/Speak/RolePlay) — các path
+   * reset xoá raw `evaluation_histories` nhưng KHÔNG đụng `user_evaluation_summaries`
+   * → Home đọc giá trị cũ (stale, vd vocab vẫn 100 dù đã xoá bài). Listener này
+   * recompute từ raw còn lại → điểm tụt đúng. Dùng event (thay vì inject trực tiếp)
+   * để tránh circular-dep giữa EvaluationModule ↔ Speaks/History/User.
+   * Best-effort: nuốt lỗi để không làm vỡ luồng reset.
+   */
+  @OnEvent('user.summary.recompute', { async: true })
+  async handleUserSummaryRecompute(payload: { userId?: string }): Promise<void> {
+    const userId = payload?.userId;
+    if (!userId) return;
+    try {
+      await this.refreshUserSummary(userId);
+    } catch (err) {
+      this.logger.error(
+        `handleUserSummaryRecompute failed for ${userId}: ${String(err)}`,
+        'EvaluationService',
+      );
+    }
   }
 
   private async updateLessonSummary(userId: string, lessonId: number) {

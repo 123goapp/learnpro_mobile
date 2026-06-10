@@ -10,6 +10,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { responseSuccess } from '@share/utils/response-schema';
 import { AuthGuard } from 'src/common/guards/auth.guard';
 import {
@@ -36,6 +37,7 @@ export class SpeaksController {
   constructor(
     private speaksService: SpeaksService,
     private readonly speakProgressService: SpeakProgressService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   // @Get()
@@ -181,6 +183,10 @@ export class SpeaksController {
   @Delete('/progress/:id')
   @ApiOperation({ summary: 'Reset progrese Speak by id' })
   async resetSpeak(@Param('id') id: number, @Query('userId') userId: string) {
-    return await this.speakProgressService.reset(id, userId);
+    const result = await this.speakProgressService.reset(id, userId);
+    // Reset Speak xoá raw evaluation_histories SPEAK nhưng KHÔNG đụng
+    // user_evaluation_summaries → Home stale. Phát event recompute điểm Home.
+    if (userId) this.eventEmitter.emit('user.summary.recompute', { userId });
+    return result;
   }
 }
