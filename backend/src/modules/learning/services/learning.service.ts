@@ -81,14 +81,19 @@ export class LearningService {
   async findAllLevel(query: LearningQueryDto): Promise<ILearningResponse[]> {
     const { userId, unitId } = query;
     const profile = await this.profileRepository.findOne({ where: { userId } });
-    const selectedLevel = Number(profile?.level ?? Level.A1);
-    const currentLevel = Number(profile?.currentLevel ?? selectedLevel);
-    const minLevel =
-      Number.isFinite(selectedLevel) && selectedLevel > 0 ? selectedLevel : Number(Level.A1);
-    const maxLevel =
-      Number.isFinite(currentLevel) && currentLevel > 0
-        ? Math.max(minLevel, currentLevel)
-        : minLevel;
+    // Bug 2026-06-12: danh sách lesson theo ĐÚNG level user CHỌN ở Profile =
+    // cột `profile.level` (= thanh tiến trình trên Home). iOS picker "Điều chỉnh"
+    // chỉ ghi `level`, KHÔNG ghi `currentLevel` → 2 field LỆCH (vd level=B1 nhưng
+    // current_level=A2). Trước dùng `currentLevel`/`Math.max(...)` → lessons kẹt
+    // theo current_level cũ, đổi level KHÔNG thấy đổi. Giờ drive thuần theo
+    // `level` (fallback currentLevel) → đổi level (tăng/giảm) lessons theo ngay.
+    const effectiveLevel = Number(profile?.level ?? profile?.currentLevel ?? Level.A1);
+    const lvl =
+      Number.isFinite(effectiveLevel) && effectiveLevel > 0
+        ? effectiveLevel
+        : Number(Level.A1);
+    const minLevel = lvl;
+    const maxLevel = lvl;
     const cacheKey = CacheKeyRegistry.learningList({ userId, unitId, userLevel: maxLevel });
     return this.cacheService.rememberWithLock(
       cacheKey,

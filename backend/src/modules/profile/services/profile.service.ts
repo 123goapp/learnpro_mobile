@@ -345,15 +345,18 @@ export class ProfileService {
       }
     }
 
+    // Bug 2026-06-11/12: level hiện tại = `profile.level` (level user CHỌN ở
+    // Profile = thanh tiến trình Home). Ưu tiên `level` hơn `currentLevel` vì
+    // iOS picker chỉ ghi `level`, `currentLevel` có thể LỆCH (stale) → điểm Skill
+    // + % phải theo level user chọn. KHÔNG dùng evaluation.currentLevel
+    // (=mappedLevel theo điểm global).
+    const currentLevel = ((profile as Profile).level ??
+      (profile as Profile).currentLevel ??
+      Level.A1) as Level;
     const [evaluation, streak] = await Promise.all([
-      this.evaluationService.getEvaluationSnapshot(userId),
+      this.evaluationService.getEvaluationSnapshot(userId, currentLevel),
       this.streakRepository.findOne({ where: { userId } }),
     ]);
-
-    const currentLevel = ((profile as Profile).currentLevel ??
-      evaluation.currentLevel ??
-      profile.level ??
-      Level.A1) as Level;
     const learningProgress = await this.getLearningCompletionProgressByLevel(userId, currentLevel);
 
     // Premium-trial (tươi, KHÔNG cache) để Home bật popup "hết trial". updateTime
@@ -639,6 +642,14 @@ Write the prediction in English. Be specific, warm, and motivating. Do NOT use b
     }
 
     Object.assign(profile, payload);
+    // Bug 2026-06-11: đổi `level` ở Profile phải đổi CẢ `currentLevel`. Home +
+    // đánh giá đọc theo `currentLevel` (ưu tiên hơn `level`); trước đây
+    // Object.assign chỉ set `level`, `currentLevel` giữ cũ → Home vẫn hiển thị
+    // điểm Skill + % của level CŨ. Đồng bộ currentLevel = level mới → điểm Skill
+    // + % tính per-level theo level mới (getEvaluationSnapshot(level)).
+    if (payload.level !== undefined && payload.level !== null) {
+      profile.currentLevel = payload.level;
+    }
     const data = await this.profileRepository.save(profile);
 
     await this.cacheInvalidation.invalidateProfile(data.id, userId);

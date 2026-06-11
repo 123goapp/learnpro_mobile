@@ -50,13 +50,42 @@ export class CoinService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 50;
 
-    // ✅ Lấy danh sách transactions (phân trang)
-    const [items, total] = await this.txRepo.findAndCount({
-      where: { userId },
-      order: { createdAt: 'DESC' },
-      skip: (page - 1) * limit,
-      take: limit,
-    });
+    // Bug 2026-06-11: mỗi dòng lịch sử cần "SỐ DƯ TÍCH LUỸ TẠI THỜI ĐIỂM giao
+    // dịch" (balanceAfter), KHÔNG phải tổng hiện tại (trước FE gán `balance`
+    // global cho mọi dòng → cả 3 dòng đều =12). Tính cumulative sum theo thứ tự
+    // thời gian bằng window function trong SUBQUERY (chạy trên TOÀN BỘ tx của
+    // user) rồi mới phân trang DESC bên ngoài → đúng kể cả khi phân trang
+    // (running balance không bị reset theo từng trang).
+    const offset = (page - 1) * limit;
+    const total = await this.txRepo.count({ where: { userId } });
+    const rawItems: Array<Record<string, unknown>> = await this.txRepo.manager.query(
+      `SELECT sub.id,
+              sub.amount,
+              sub.type,
+              sub.source,
+              sub.idempotency_key AS "idempotencyKey",
+              sub."createdAt",
+              sub.balance_after  AS "balanceAfter"
+       FROM (
+         SELECT t.*,
+                SUM(t.amount) OVER (ORDER BY t."createdAt" ASC, t.id ASC) AS balance_after
+         FROM coin_transactions t
+         WHERE t.user_id = $1
+       ) sub
+       ORDER BY sub."createdAt" DESC, sub.id DESC
+       LIMIT $2 OFFSET $3`,
+      [userId, limit, offset],
+    );
+    const items = rawItems.map((r) => ({
+      id: r.id,
+      amount: Number(r.amount),
+      type: r.type,
+      source: r.source,
+      idempotencyKey: r.idempotencyKey ?? null,
+      createdAt: r.createdAt,
+      // Số dư coin NGAY SAU giao dịch này (tích luỹ từ đầu theo thời gian).
+      balanceAfter: Number(r.balanceAfter),
+    }));
 
     // ✅ Gộp tổng coins theo từng source/type
     const summaryRaw = await this.txRepo

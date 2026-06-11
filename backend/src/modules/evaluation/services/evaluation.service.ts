@@ -903,7 +903,7 @@ Output: Markdown text only, no extra formatting beyond bold.
     userId: string,
   ): Promise<{ vocabAccuracy: number; grammarTab1Score: number }> {
     const profRows = await this.dataSource.query(
-      `SELECT COALESCE(current_level, level)::text AS lvl FROM profiles WHERE user_id = $1 LIMIT 1`,
+      `SELECT COALESCE(level, current_level)::text AS lvl FROM profiles WHERE user_id = $1 LIMIT 1`,
       [userId],
     );
     const lvl = profRows?.[0]?.lvl;
@@ -1493,7 +1493,18 @@ Output: Markdown text only, no extra formatting beyond bold.
     }
   }
 
-  async getEvaluationSnapshot(userId: string) {
+  async getEvaluationSnapshot(userId: string, level?: number | null) {
+    // Bug 2026-06-11: khi truyền `level` (màn Home), điểm Skill + totalScore phải
+    // theo ĐÚNG level hiện tại (đổi A1→B1 thì hiện điểm B1; level mới chưa học →
+    // 0). Trước đây luôn đọc summary GLOBAL (user_evaluation_summaries, gộp EMA
+    // mọi level) → đổi level không đổi điểm. Per-level: GỘP lesson-summary của
+    // các lesson thuộc level đó (đã có dimensions/điểm sẵn — KHÔNG đụng pipeline
+    // EMA, KHÔNG migration). Bỏ qua giá trị 0 (NULLIF) theo triết lý missingIfZero
+    // (tab chưa luyện = thiếu, không kéo điểm xuống). KHÔNG truyền level → giữ
+    // hành vi GLOBAL cũ (vd màn progress-path trend tuần/tháng).
+    if (level != null) {
+      return this.getLevelScopedSnapshot(userId, level);
+    }
     const overallUserEvaluation = await this.evalutionHistoryService.findOneUserSummary(userId);
 
     const dimensions = (overallUserEvaluation?.dimensions ?? {}) as {
@@ -1522,6 +1533,85 @@ Output: Markdown text only, no extra formatting beyond bold.
       averageSkillScores,
       totalScoreCurrent,
       totalScoreDelta,
+    };
+  }
+
+  /**
+   * Bug 2026-06-11 — snapshot điểm Skill + totalScore THEO LEVEL hiện tại.
+   * Gộp `lesson_evaluation_summaries` của các lesson thuộc `level` (join
+   * learning_lesson). AVG bỏ qua 0 (NULLIF) → tab chưa luyện không kéo điểm.
+   * Level chưa có dữ liệu → mọi điểm = 0 (đúng ngữ nghĩa "theo level mới").
+   */
+  private async getLevelScopedSnapshot(userId: string, level: number) {
+    // Level của mỗi lesson-summary nằm ở 3 bảng nội dung KHÁC nhau:
+    //   - LEARNING (vocab/grammar): learning_lesson.level
+    //   - SPEAK (pronunciation/fluency): speak."levelId"
+    //   - ROLEPLAY (communication): roleplay."levelId"
+    // id KHÔNG cùng id-space (1 lesson_id có thể trùng giữa speak & roleplay) →
+    // resolve level theo ƯU TIÊN: learning_lesson (LearnPath mọi tab) → speak nếu
+    // có speak_score → roleplay nếu có roleplay_score → fallback. (Bug 2026-06-11
+    // bản đầu chỉ join learning_lesson nên MẤT điểm Speak/RolePlay.)
+    const rows: Array<Record<string, unknown>> = await this.dataSource.query(
+      `WITH scoped AS (
+         SELECT les.dimensions, les.total_evaluation_score,
+           CASE
+             WHEN ll.id IS NOT NULL THEN ll.level
+             WHEN sp.id IS NOT NULL AND les.speak_score IS NOT NULL THEN sp."levelId"
+             WHEN rp.id IS NOT NULL AND les.roleplay_score IS NOT NULL THEN rp."levelId"
+             WHEN sp.id IS NOT NULL THEN sp."levelId"
+             WHEN rp.id IS NOT NULL THEN rp."levelId"
+           END AS lvl
+         FROM lesson_evaluation_summaries les
+         LEFT JOIN learning_lesson ll ON ll.id = les.lesson_id
+         LEFT JOIN speak sp ON sp.id = les.lesson_id
+         LEFT JOIN roleplay rp ON rp.id = les.lesson_id
+         WHERE les.user_id = $1
+       )
+       SELECT
+         COALESCE(ROUND(AVG(NULLIF((dimensions->>'pronunciation')::numeric, 0))), 0)  AS pronunciation,
+         COALESCE(ROUND(AVG(NULLIF((dimensions->>'fluency')::numeric, 0))), 0)        AS fluency,
+         COALESCE(ROUND(AVG(NULLIF((dimensions->>'vocabulary')::numeric, 0))), 0)     AS vocabulary,
+         COALESCE(ROUND(AVG(NULLIF((dimensions->>'grammar')::numeric, 0))), 0)        AS grammar,
+         COALESCE(ROUND(AVG(NULLIF((dimensions->>'communication')::numeric, 0))), 0)  AS communication,
+         COALESCE(ROUND(AVG(NULLIF(total_evaluation_score, 0))::numeric, 0), 0)       AS total_score,
+         COUNT(*)                                                                      AS n
+       FROM scoped WHERE lvl = $2`,
+      [userId, level],
+    );
+    const r = rows?.[0] ?? {};
+    const num = (v: unknown) => Number(v ?? 0);
+
+    // Bug 2026-06-11 (check công thức): VOCAB/GRAMMAR là điểm theo ITEM (đúng/sai)
+    // → phải dùng ĐỘ PHỦ level (computeLearningMetricsByLevel: DISTINCT item đúng /
+    // TỔNG item của level) — KHÔNG dùng avg per-lesson (1 bài làm đúng = 100% bài
+    // đó nhưng chỉ phủ vài % level → KHÔNG được 100). PRONUNCIATION/FLUENCY/
+    // COMMUNICATION là điểm CHẤT LƯỢNG (Speak/RolePlay) → avg per-level hợp lý.
+    const coverage = await this.computeLearningMetricsByLevel(userId);
+    const pronunciation = num(r.pronunciation);
+    const fluency = num(r.fluency);
+    const communication = num(r.communication);
+    const vocabulary = Number(coverage.vocabAccuracy ?? 0);
+    const grammar = Number(coverage.grammarTab1Score ?? 0);
+    const totalScoreCurrent = Math.round(
+      calculateOverallFromDimensions({
+        pronunciation,
+        fluency,
+        vocabulary,
+        grammar,
+        communication,
+      }),
+    );
+    return {
+      currentLevel: level,
+      averageSkillScores: [
+        { skill: 'pronunciation', score: pronunciation },
+        { skill: 'fluency', score: fluency },
+        { skill: 'vocabulary', score: vocabulary },
+        { skill: 'grammar', score: grammar },
+        { skill: 'communication', score: communication },
+      ],
+      totalScoreCurrent,
+      totalScoreDelta: null,
     };
   }
 
@@ -2121,8 +2211,14 @@ Output: Markdown text only, no extra formatting beyond bold.
         userId,
         CoinTransactionSource.PRONUNCIATION_MILESTONE_80,
       );
-      rewardUser.isPronunciationMilestoneRewarded = true;
-      await userRepo.save(rewardUser);
+      // Bug 2026-06-11: trước đây `userRepo.save(rewardUser)` GHI ĐÈ CẢ entity
+      // bằng `rewardUser` đã load TỪ TRƯỚC applyBySource (balance cũ) → xoá mất
+      // +80 mà applyBySource vừa cộng (balance lệch SUM(tx) đúng 80). Chỉ update
+      // ĐÚNG cột cờ, KHÔNG đụng balance.
+      await userRepo.update(
+        { id: userId },
+        { isPronunciationMilestoneRewarded: true },
+      );
     }
 
     const existingProfile = await this.dataSource

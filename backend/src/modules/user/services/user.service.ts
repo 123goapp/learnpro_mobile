@@ -306,8 +306,6 @@ export class UserService {
     // Premium trial theo THỜI LƯỢNG học: trong lúc đang trial (FREE + active +
     // chưa tiêu), cộng dồn delta vào premiumTrialUsedSeconds; đủ ngưỡng
     // (PREMIUM_TRIAL_SECONDS, mặc định 1200s = 20') → tiêu trial (used=true).
-    // → Premium duy trì qua mọi phiên AI trong 20' đầu; hết 20' → revert (lần
-    // fetch context/đăng nhập sau về Free). FE-impact=0.
     if (
       user.paymentStatus === PaymentStatus.FREE &&
       user.premiumTrialActive === true &&
@@ -319,6 +317,24 @@ export class UserService {
       user.premiumTrialUsedSeconds = usedSec;
       if (usedSec >= limit) {
         user.premiumTrialUsed = true;
+        // Bug 2026-06-11: revert NGAY về character FREE khi hết trial. Trước đây
+        // chỉ revert ở login (applyPremiumTrialOnAppOpen) → user còn ở app vẫn
+        // dùng character PREMIUM tới khi đăng nhập lại. Giờ ngay khi tiêu hết:
+        // tắt active + nếu đang chọn character PREMIUM thì đổi về FREE mặc định
+        // (cũ nhất). Read-time (Home/getPremiumTrialState + login) vẫn là backstop.
+        user.premiumTrialActive = false;
+        if (user.selectedCharacterId) {
+          const sel = await this.userRepository.manager.query(
+            `SELECT unlock_type FROM characters WHERE id = $1 LIMIT 1`,
+            [user.selectedCharacterId],
+          );
+          if (sel?.[0]?.unlock_type === 'PREMIUM') {
+            const free = await this.userRepository.manager.query(
+              `SELECT id FROM characters WHERE unlock_type = 'FREE' ORDER BY created_at ASC LIMIT 1`,
+            );
+            if (free?.[0]?.id) user.selectedCharacterId = free[0].id;
+          }
+        }
       }
     }
 
