@@ -402,6 +402,33 @@ export class ProfileService {
     };
   }
 
+  /**
+   * "Số bài hoàn thành" trên màn Process = tổng bài hoàn thành 3 nguồn, TRÁNH
+   * trùng (loại speak/roleplay nhúng trong LearnPath):
+   *   - LearnPath lesson:   user_progress_history (distinct lessonId)
+   *   - Speak STANDALONE:   progress_speak ⋈ speak.typeLearning='SPEAK'
+   *   - RolePlay STANDALONE: history_roleplay_livekit ⋈ roleplay.typeLearning='ROLEPLAY'
+   * (Trước đây chỉ đếm lesson_history_summary → thường = 0.)
+   */
+  private async countFinishedLessons(userId: string): Promise<number> {
+    const rows = await this.userProgressHistoryRepository.manager.query(
+      `SELECT
+         (SELECT count(DISTINCT "lessonId") FROM user_progress_history
+            WHERE "userId" = $1 AND "completionStatus" = true) AS learnpath,
+         (SELECT count(DISTINCT ps."lessonId") FROM progress_speak ps
+            JOIN speak s ON s.id = ps."lessonId"
+            WHERE ps."userId" = $1 AND ps."completionStatus" = true
+              AND s."typeLearning" = 'SPEAK') AS speak,
+         (SELECT count(DISTINCT h."roleplayId") FROM history_roleplay_livekit h
+            JOIN roleplay r ON r.id = h."roleplayId"
+            WHERE h."userId" = $1 AND h."completionStatus" = true
+              AND r."typeLearning" = 'ROLEPLAY') AS roleplay`,
+      [userId],
+    );
+    const r = rows?.[0] ?? {};
+    return Number(r.learnpath ?? 0) + Number(r.speak ?? 0) + Number(r.roleplay ?? 0);
+  }
+
   async execute(query: GetProgressPathQuery): Promise<any> {
     const { userId } = query;
     const cacheKey = CacheKeyRegistry.progressEvaluation(userId);
@@ -413,7 +440,7 @@ export class ProfileService {
         this.progressEvaluation.getSixMonthsProgress(userId),
         this.streakService.getStreakInfo(userId),
         this.rankService.getRankInfo(userId).catch(() => null),
-        this.lessonHistorySummaryRepository.count({ where: { userId, completionStatus: true } }),
+        this.countFinishedLessons(userId),
       ]);
 
       const profile = scores.data.profile;
@@ -426,7 +453,8 @@ export class ProfileService {
         profile,
         overview: { coins: profile.balance ?? 0, streakDays: streak.streakDays, rank: ranks },
         stats: [
-          { key: 'time', label: 'Time', value: Math.round(Number(profile.time ?? 0)), unit: 'h' },
+          // user.time lưu GIÂY → đổi ra GIỜ
+          { key: 'time', label: 'Time', value: Math.round(Number(profile.time ?? 0) / 3600), unit: 'h' },
           { key: 'finishedLessons', label: 'Finished lesson', value: finishedLessons, unit: '' },
           {
             key: 'levelProgress',
@@ -479,7 +507,7 @@ export class ProfileService {
             {
               key: 'time',
               label: 'Time',
-              value: Math.round(Number(profile.time ?? 0)),
+              value: Math.round(Number(profile.time ?? 0) / 3600), // user.time lưu GIÂY → đổi ra GIỜ
               unit: 'h',
             },
             {

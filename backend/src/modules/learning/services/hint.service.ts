@@ -34,10 +34,24 @@ export class HintLearningService {
     return this.openAiService.callPrompt(promtpHint);
   }
 
-  async hintDemo(userId: string, aiMessage: string) {
-    const userProfile = await this.userService.findProfile(userId);
-    const prompt = this.buildSuggestPrompt(aiMessage, userProfile.data.nativeLanguage);
+  // Bug 2026-06-11 [Demo Learning hint]: FE (LearningTrialViewModel) tự dịch
+  // hintText sang nativeLanguage cho DÒNG DƯỚI (TranslateService). Nên backend
+  // CHỈ cần trả 1 CÂU GỢI Ý TIẾNG ANH (dòng trên) — KHÔNG phải hướng dẫn bằng
+  // tiếng mẹ đẻ như buildSuggestPrompt (gây "Bắt đầu bằng cụm từ...").
+  async hintDemo(_userId: string, aiMessage: string) {
+    const prompt = this.buildEnglishAnswerHintPrompt(aiMessage);
     return this.openAiService.callPrompt(prompt);
+  }
+
+  /** Gợi ý 1 câu trả lời TIẾNG ANH ngắn cho lượt nói của AI (Demo Learning). */
+  private buildEnglishAnswerHintPrompt(aiMessage: string): string {
+    return `You are a friendly English tutor helping a beginner learner.
+The AI tutor just said: "${aiMessage}".
+Suggest ONE short, natural ENGLISH sentence the learner could say in reply.
+RULES:
+- Output ONLY the suggested English sentence in plain text.
+- No quotes, no labels, no numbering, no explanation, no translation, no markdown, no emoji.
+- Keep it simple and under 15 words.`;
   }
 
   private buildSuggestPrompt(content: string, motherTongue?: string | 'English'): string {

@@ -6,7 +6,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import moment from 'moment';
 import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
 import { Level } from 'src/common/enums/level.enum';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { RankHistory } from '../entities/rank-history.entity';
 
 const DEFAULT_TIMEZONE = process.env.DEFAULT_TIMEZONE || 'Asia/Bangkok';
@@ -155,8 +155,20 @@ export class RankService {
       .limit(limit)
       .getMany();
 
+    // Bug 2 (2026-06-11): leaderboard thiếu tên → FE hiện "Người dùng @ID".
+    // Resolve display name từ profiles theo userId.
+    const userIds = rows.map((r) => r.userId);
+    const profiles = userIds.length
+      ? await this.profileRepo.find({
+          where: { userId: In(userIds) },
+          select: ['userId', 'name'],
+        })
+      : [];
+    const nameMap = new Map(profiles.map((p) => [p.userId, p.name]));
+
     return rows.map((r) => ({
       userId: r.userId,
+      name: nameMap.get(r.userId) ?? null,
       cefrLevel: r.cefrLevel,
       position: r.rankPosition,
       totalUsers: r.totalUsers,
