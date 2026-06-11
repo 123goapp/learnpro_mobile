@@ -87,7 +87,7 @@ from progress_persist import DbConfig, insert_evaluation_history
 from prompt_builder import build_system_prompt
 from audio_capture import UserAudioCapture
 from pronunciation import assess_pronunciation, is_english_utterance
-from stt_hallucination import is_likely_stt_hallucination, is_prompt_echo
+from stt_hallucination import is_likely_stt_hallucination
 from tool_call_sanitizer import sanitize_text_stream
 
 
@@ -116,6 +116,31 @@ def _build_tts(ctx: dict, cfg):
     return openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice)
 
 
+def _build_stt(cfg):
+    """Build the OpenAI STT (ported from agent-freetalk, 2026-06-11).
+
+    BATCH (default, like the 1.4.3 Demo): bare gpt-4o-transcribe — the LOCAL
+    Silero VAD gates audio, so only speech is sent to OpenAI and room noise is
+    rejected at the device. No English `prompt=` anchor (bilingual global
+    learners) and no near_field (suppressed speech unless at the mic).
+    REALTIME (ENV STT_USE_REALTIME=true, fallback): WSS streaming with a raised
+    server_vad threshold."""
+    kwargs = dict(model="gpt-4o-transcribe", detect_language=True)
+    if cfg.stt_use_realtime:
+        log.info("[STT] mode=REALTIME (server VAD, threshold=%s)", cfg.stt_vad_threshold)
+        kwargs["use_realtime"] = True
+        kwargs["turn_detection"] = {
+            "type": "server_vad",
+            "threshold": cfg.stt_vad_threshold,
+            "prefix_padding_ms": 300,
+            "silence_duration_ms": cfg.stt_vad_silence_ms,
+        }
+    else:
+        log.info("[STT] mode=BATCH (local Silero VAD gate, like Demo)")
+        kwargs["use_realtime"] = False
+    return openai.STT(**kwargs)
+
+
 class _FilteredAgent(Agent):
     """Agent that drops Whisper STT prompt-echo hallucinations at `stt_node`
     and scrubs leaked tool-call syntax from the outbound text streams.
@@ -130,7 +155,6 @@ class _FilteredAgent(Agent):
         gen = Agent.default.stt_node(self, audio, model_settings)
         if gen is None:
             return
-        _prompt = getattr(self, "_stt_prompt", None)
         _drop_types = (
             stt.SpeechEventType.FINAL_TRANSCRIPT,
             stt.SpeechEventType.INTERIM_TRANSCRIPT,
@@ -141,11 +165,10 @@ class _FilteredAgent(Agent):
                 if getattr(ev, "type", None) in _drop_types:
                     alts = getattr(ev, "alternatives", None) or []
                     txt = (alts[0].text if alts else "") or ""
-                    if txt and (
-                        is_likely_stt_hallucination(txt)
-                        or is_prompt_echo(txt, _prompt)
-                    ):
-                        log.info("[STT] dropping prompt-echo at stt_node: %r", txt)
+                    # Đường A (2026-06-11): prompt anchor removed → only the
+                    # static instructional-phrase filter runs here.
+                    if txt and is_likely_stt_hallucination(txt):
+                        log.info("[STT] dropping hallucination at stt_node: %r", txt)
                         continue
             except Exception as e:  # noqa: BLE001
                 log.warning("[STT] stt_node filter error: %s", e)
@@ -341,43 +364,23 @@ async def entrypoint(ctx: JobContext) -> None:
 
     instructions = _build_instructions(response_language)
 
-    # English-anchor STT prompt (Option 2, identical rationale to LearnPath):
-    # a NON-CONVERSATIONAL vocabulary list anchors gpt-4o-transcribe toward
-    # English so short utterances stop transliterating into random scripts;
-    # a learner never says it verbatim so is_prompt_echo can drop its echo.
-    stt_prompt = (
-        "English conversation practice vocabulary: hello, thanks, please, "
-        "yes, no, okay, today, tomorrow, morning, evening, music, travel, "
-        "weather, family, friend, food, coffee, water, work, school, "
-        "weekend, movie, book, study, practice, question, answer, happy, "
-        "tired, busy, money, time, city, country, language, English."
-    )
-
+    # STT: BATCH gpt-4o-transcribe gated by local Silero VAD (Đường A,
+    # 2026-06-11). Bilingual global learners → no English prompt anchor /
+    # near_field (they mis-detected short native-language speech). See
+    # _build_stt() for the realtime fallback.
     agent = _FilteredAgent(
         instructions=instructions,
-        stt=openai.STT(
-            model="gpt-4o-transcribe",
-            detect_language=True,
-            prompt=stt_prompt,
-            use_realtime=True,
-            noise_reduction_type=cfg.stt_noise_reduction,
-            turn_detection={
-                "type": "server_vad",
-                "threshold": cfg.stt_vad_threshold,
-                "prefix_padding_ms": 300,
-                "silence_duration_ms": cfg.stt_vad_silence_ms,
-            },
-        ),
+        stt=_build_stt(cfg),
         llm=openai.LLM(model=cfg.openai_model, temperature=0.8),
         tts=_build_tts(demo_ctx, cfg),
+        # Silero VAD — local noise gate, ENV-tunable (config.py).
         vad=silero.VAD.load(
-            activation_threshold=0.7,
-            min_speech_duration=0.4,
-            min_silence_duration=0.8,
+            activation_threshold=cfg.silero_activation_threshold,
+            min_speech_duration=cfg.silero_min_speech_duration,
+            min_silence_duration=cfg.silero_min_silence_duration,
         ),
         tools=[end_demo],
     )
-    agent._stt_prompt = stt_prompt  # type: ignore[attr-defined]
 
     tts_transforms: list[Any] = ["filter_markdown", "filter_emoji"]
     if _TEXT_REPLACE_OK:
@@ -417,7 +420,9 @@ async def entrypoint(ctx: JobContext) -> None:
             text_enabled=True,
             audio_enabled=True,
             text_input_cb=_on_text_input,
-            noise_cancellation=dtln.noise_suppression() if _DTLN_AVAILABLE else None,
+            # DTLN noise_cancellation REMOVED (Đường A, 2026-06-11): it
+            # distorted the speech signal; the local Silero VAD gate (batch STT)
+            # rejects room noise without touching the signal.
             close_on_disconnect=False,
         ),
         room_output_options=RoomOutputOptions(
@@ -560,8 +565,8 @@ async def entrypoint(ctx: JobContext) -> None:
         text = (getattr(ev, "transcript", "") or "").strip()
         if not text:
             return
-        if is_likely_stt_hallucination(text) or is_prompt_echo(text, stt_prompt):
-            log.info("[STT] dropping likely prompt-echo hallucination: %r", text)
+        if is_likely_stt_hallucination(text):
+            log.info("[STT] dropping likely hallucination: %r", text)
             return
         lang = (getattr(ev, "language", "") or "").lower()
         log.info("[STT] user said: %r (lang=%s)", text, lang or "?")

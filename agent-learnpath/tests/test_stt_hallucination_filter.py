@@ -126,27 +126,23 @@ def test_agent_main_imports_filter():
     assert "is_likely_stt_hallucination" in AGENT_MAIN
 
 
-def test_agent_main_sends_english_anchor_prompt():
-    """Option 2 (2026-06-01): the STT `prompt=` is an English VOCABULARY LIST
-    that anchors language detection toward English (global learners' target
-    language). Lock that prompt=stt_prompt IS passed to the constructor, and
-    that the OLD echo-prone greeting/instruction prompt stays OUT."""
-    assert "stt_prompt = (" in AGENT_MAIN, "English-anchor stt_prompt missing"
-    assert "English conversation practice vocabulary" in AGENT_MAIN
-    stt_idx = AGENT_MAIN.index("openai.STT(")
-    stt_region = AGENT_MAIN[stt_idx : stt_idx + 900]
-    assert "prompt=stt_prompt" in stt_region, "prompt= must be passed to STT"
-    # The old echo-prone instructional prompt must NOT come back.
+def test_agent_main_no_english_anchor_prompt():
+    """Đường A (2026-06-11): bilingual GLOBAL learners → the English vocab-list
+    prompt anchor was REMOVED (it mis-detected short native-language speech).
+    Lock it out + the older echo-prone prompts."""
+    assert "English conversation practice vocabulary" not in AGENT_MAIN
+    stt_idx = AGENT_MAIN.index("_build_stt(cfg)")
+    assert stt_idx > 0, "STT must be built via _build_stt(cfg)"
+    assert "prompt=stt_prompt" not in AGENT_MAIN
     assert "Keep the original language; do NOT translate" not in AGENT_MAIN
 
 
-def test_agent_main_wires_prompt_echo():
-    """Option 2: is_prompt_echo IS wired into the live pipeline to drop
-    Whisper's verbatim echo of the English-anchor vocab prompt. Safe because
-    a learner never utters a comma-separated word list verbatim (min_words=6)."""
-    assert "is_prompt_echo(" in AGENT_MAIN
-    assert "_stt_prompt" in AGENT_MAIN
-    assert "stt_prompt = (" in AGENT_MAIN
+def test_agent_main_does_not_wire_prompt_echo():
+    """Đường A: with no STT prompt, is_prompt_echo + _stt_prompt are unwired
+    from the live pipeline (the pure helper stays in stt_hallucination.py for
+    the unit tests above, but must NOT be called from agent_main)."""
+    assert "is_prompt_echo(" not in AGENT_MAIN
+    assert "_stt_prompt" not in AGENT_MAIN
 
 
 def test_agent_main_calls_filter_in_transcript_handler():
@@ -179,7 +175,7 @@ def test_agent_subclasses_agent_with_stt_node_override():
     # The override must consult the filter on transcript events.
     node = cls[cls.index("async def stt_node(self") :]
     assert "is_likely_stt_hallucination(" in node
-    assert "is_prompt_echo(" in node, "is_prompt_echo must be wired in stt_node"
+    assert "is_prompt_echo(" not in node, "is_prompt_echo must be unwired (Đường A)"
     assert "Agent.default.stt_node(self" in node, "must delegate to default node"
 
 

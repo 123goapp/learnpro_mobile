@@ -128,36 +128,29 @@ def test_keyboard_handler_does_not_republish_to_transcription(agent_main_source)
 
 
 def test_stt_language_pinned_for_consistency(agent_main_source):
-    """STT must use gpt-4o-transcribe (full, not mini) + detect_language —
-    the combo that keeps short utterances from transliterating to a wrong
-    script ('Hello' → 'Čia, točiau').
+    """STT must use gpt-4o-transcribe (full, not mini) + detect_language.
 
-    NOTE (2026-06-01, Option 2): Option B (no prompt) made detect_language
-    flail on SHORT audio → wrong-script transliteration for both English and
-    native speech. We now anchor language toward English with a vocab-list
-    `prompt=` (global learners' universal target language) + is_prompt_echo
-    to drop its echo. The OLD bilingual GREETING/instruction prompt must stay
-    out (it echoed as a phantom turn AND matched real speech)."""
+    Đường A (2026-06-11): bilingual GLOBAL learners → the English vocab-list
+    prompt anchor + is_prompt_echo were REMOVED (they mis-detected short
+    native-language speech, transliterating it to random scripts). STT mode is
+    config-driven, default BATCH gpt-4o-transcribe gated by the local Silero
+    VAD."""
     assert "gpt-4o-transcribe" in agent_main_source
     assert "detect_language=True" in agent_main_source
-    # English-anchor vocab prompt IS sent + its echo is filtered.
-    assert "prompt=stt_prompt" in agent_main_source
-    assert "English conversation practice vocabulary" in agent_main_source
-    assert "is_prompt_echo" in agent_main_source
-    # The OLD echo-prone instructional/greeting prompt must NOT come back.
-    assert "bilingual English lesson" not in agent_main_source
+    assert "cfg.stt_use_realtime" in agent_main_source
+    # English-anchor prompt + is_prompt_echo wiring must be GONE.
+    assert "prompt=stt_prompt" not in agent_main_source
+    assert "is_prompt_echo(" not in agent_main_source
     assert "Keep the original language; do NOT translate" not in agent_main_source
 
 
-def test_stt_pins_use_realtime_true(agent_main_source):
-    """livekit-plugins-openai 1.5.x defaults `use_realtime=False`, which yields
-    STTCapabilities(streaming=False, interim_results=False) for `gpt-4o-transcribe`.
-    Under our agent-level Silero VAD pipeline, that path silently drops audio →
-    NO `user_input_transcribed` events fire → user speaks but nothing happens.
-    Must pin `use_realtime=True` so the plugin opens the OpenAI Realtime WSS
-    endpoint with server-side VAD. Catches a future "tidy up" that removes
-    this kwarg."""
-    assert "use_realtime=True" in agent_main_source
+def test_stt_mode_config_driven_batch_default(agent_main_source):
+    """2026-06-11 (verified live on Demo/Freetalk): BATCH gpt-4o-transcribe
+    works on 1.5.x and rejects room noise far better than realtime (local
+    Silero VAD gates audio before OpenAI). Default BATCH; realtime stays
+    available via ENV STT_USE_REALTIME as a fallback."""
+    assert 'kwargs["use_realtime"] = False' in agent_main_source  # batch (default)
+    assert 'kwargs["use_realtime"] = True' in agent_main_source  # realtime fallback
 
 
 # ── Bug 4 — AI must auto-speak on lesson entry ─────────────────────────────

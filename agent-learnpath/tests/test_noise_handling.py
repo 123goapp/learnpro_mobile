@@ -33,53 +33,44 @@ def test_dtln_import_is_guarded():
     assert "_DTLN_AVAILABLE" in AGENT_MAIN
 
 
-def test_noise_cancellation_wired_into_room_input():
-    assert "noise_cancellation=dtln.noise_suppression()" in AGENT_MAIN
-    # Must appear after the RoomInputOptions( opener (i.e. as one of its
-    # kwargs in session.start), not somewhere unrelated.
-    rio_idx = AGENT_MAIN.index("room_input_options=RoomInputOptions(")
-    nc_idx = AGENT_MAIN.index("noise_cancellation=dtln.noise_suppression()")
-    assert nc_idx > rio_idx
+def test_noise_cancellation_removed_demo_parity():
+    """Đường A (2026-06-11): DTLN noise suppression REMOVED — it distorted the
+    speech signal. The local Silero VAD gate (batch STT) rejects room noise
+    without touching the signal. Lock it OUT."""
+    assert "noise_cancellation=dtln.noise_suppression()" not in AGENT_MAIN
 
 
-# ── Layer B: VAD tightening ──────────────────────────────────────────
+# ── Đường A (2026-06-11): noise gate via BATCH STT + local Silero VAD ─
 
 
-def test_vad_activation_threshold_raised():
-    assert "activation_threshold=0.75" in AGENT_MAIN
-    assert "activation_threshold=0.7," not in AGENT_MAIN, "old 0.7 must be gone"
+def test_vad_is_env_tunable_noise_gate():
+    """Silero VAD reads from config (ENV-tunable). In BATCH mode it is THE
+    local gate that rejects room noise before audio is sent to OpenAI."""
+    assert "activation_threshold=cfg.silero_activation_threshold" in AGENT_MAIN
+    assert "min_speech_duration=cfg.silero_min_speech_duration" in AGENT_MAIN
+    assert "silero_activation_threshold: float = 0.6" in CONFIG
+    assert 'os.environ.get("SILERO_ACTIVATION_THRESHOLD"' in CONFIG
 
 
-def test_vad_min_speech_duration_raised():
-    assert "min_speech_duration=0.4" in AGENT_MAIN
-    assert "min_speech_duration=0.3" not in AGENT_MAIN, "old 0.3 must be gone"
+def test_stt_mode_batch_default_no_near_field():
+    """BATCH gpt-4o-transcribe by default (config-driven). near_field REMOVED
+    (it suppressed speech unless the mic was at the mouth). server_vad
+    turn_detection only exists in the realtime fallback branch."""
+    assert "_build_stt(cfg)" in AGENT_MAIN
+    assert "cfg.stt_use_realtime" in AGENT_MAIN
+    assert 'kwargs["use_realtime"] = False' in AGENT_MAIN  # batch (default)
+    assert 'kwargs["use_realtime"] = True' in AGENT_MAIN  # realtime fallback
+    assert "noise_reduction_type=cfg" not in AGENT_MAIN
+    assert "stt_use_realtime: bool = False" in CONFIG
 
 
-# ── Layer D: far-field / background-voice rejection at the STT itself ─
-# DTLN (layer A) only removes non-speech noise; a person talking far away
-# is still speech, so it slips through. The real lever is the OpenAI
-# Realtime server-side VAD + near_field noise reduction. These lock that
-# wiring so a refactor can't silently drop it.
-
-
-def test_stt_uses_near_field_noise_reduction():
-    assert "noise_reduction_type=cfg.stt_noise_reduction" in AGENT_MAIN
-    # default must be the aggressive far-speaker-suppressing mode
-    assert 'stt_noise_reduction: str = "near_field"' in CONFIG
-
-
-def test_stt_server_vad_threshold_raised():
-    assert 'turn_detection={' in AGENT_MAIN
-    assert '"type": "server_vad"' in AGENT_MAIN
-    assert '"threshold": cfg.stt_vad_threshold' in AGENT_MAIN
-    # default gate must be above the plugin's lax 0.5; baked to 0.8 after
-    # 2026-06-01 far-field on-device tuning confirmed 0.8 blocks far voice
-    # while keeping the near learner's own speech.
-    assert "stt_vad_threshold: float = 0.8" in CONFIG
+def test_multilingual_turn_detector_kept():
+    """KEEP MultilingualModel (unlike Freetalk) — LearnPath has an FSM +
+    Azure scoring that rely on turn-taking."""
+    assert 'session_kwargs["turn_detection"] = MultilingualModel()' in AGENT_MAIN
 
 
 def test_stt_vad_knobs_env_overridable():
-    """Must be tunable via .env (no rebuild) for on-device tuning."""
-    assert 'os.environ.get("STT_NOISE_REDUCTION"' in CONFIG
+    """Realtime-fallback server-VAD knobs stay env-tunable (no rebuild)."""
     assert 'os.environ.get("STT_VAD_THRESHOLD"' in CONFIG
-    assert 'os.environ.get("STT_VAD_SILENCE_MS"' in CONFIG
+    assert 'os.environ.get("STT_USE_REALTIME"' in CONFIG

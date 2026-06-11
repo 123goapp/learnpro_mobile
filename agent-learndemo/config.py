@@ -36,14 +36,24 @@ class AgentConfig:
     lang_detect_fail_open: bool = False
     max_attempts_per_item: int = 3
 
-    # STT far-field / background-voice rejection (OpenAI Realtime server-side).
-    # near_field tells the model the mic is held close to the mouth so it
-    # suppresses far-away speakers (the self-hosted stand-in for Cloud BVC).
-    # vad_threshold raises the server VAD gate (0.5 default) so quiet/far
-    # speech isn't committed; vad_silence_ms is the end-of-turn pause.
+    # STT mode (2026-06-11, ported from agent-freetalk). DemoLearning is a
+    # BILINGUAL lesson for GLOBAL users, so — like Freetalk — the English
+    # prompt anchor + near_field were removed (they mis-detected short
+    # native-language utterances) and STT defaults to BATCH gpt-4o-transcribe
+    # gated by the LOCAL Silero VAD: only VAD-detected speech is sent to
+    # OpenAI, so room noise is rejected at the device (far better than the
+    # realtime server VAD). ENV `STT_USE_REALTIME` (default False=batch); flip
+    # to "true" via .env+restart if a future plugin bump makes batch silent.
+    # near_field stays UNUSED (kept so old .env files don't break).
     stt_noise_reduction: str = "near_field"
-    stt_vad_threshold: float = 0.8
+    stt_vad_threshold: float = 0.7
     stt_vad_silence_ms: int = 600
+    stt_use_realtime: bool = False
+    # Silero VAD (local gate in batch mode), ENV-tunable for the noise/quiet
+    # balance without a rebuild.
+    silero_activation_threshold: float = 0.6
+    silero_min_speech_duration: float = 0.4
+    silero_min_silence_duration: float = 0.2
 
     # Live tutor-language switch (Bug 2026-06-05). iOS only PATCHes the backend
     # profile when the user changes "Ngôn ngữ của gia sư" mid-session (no live
@@ -82,7 +92,16 @@ def load_config() -> AgentConfig:
         lang_detect_fail_open=os.environ.get("LANG_DETECT_FAIL_OPEN", "false").lower() == "true",
         max_attempts_per_item=int(os.environ.get("MAX_ATTEMPTS_PER_ITEM", "3")),
         stt_noise_reduction=os.environ.get("STT_NOISE_REDUCTION", "near_field"),
-        stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.8")),
+        stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.7")),
         stt_vad_silence_ms=int(os.environ.get("STT_VAD_SILENCE_MS", "600")),
+        stt_use_realtime=os.environ.get("STT_USE_REALTIME", "false").strip().lower()
+        in ("1", "true", "yes", "on"),
+        silero_activation_threshold=float(
+            os.environ.get("SILERO_ACTIVATION_THRESHOLD", "0.6")
+        ),
+        silero_min_speech_duration=float(os.environ.get("SILERO_MIN_SPEECH_S", "0.4")),
+        silero_min_silence_duration=float(
+            os.environ.get("SILERO_MIN_SILENCE_S", "0.2")
+        ),
         lang_poll_interval_s=float(os.environ.get("LANG_POLL_INTERVAL_S", "5.0")),
     )

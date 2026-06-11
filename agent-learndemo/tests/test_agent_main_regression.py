@@ -117,10 +117,21 @@ def test_close_on_disconnect_false(agent_main_source):
     assert "close_on_disconnect=False" in agent_main_source
 
 
-def test_stt_pins_use_realtime_true(agent_main_source):
-    """livekit-plugins-openai 1.5.x defaults use_realtime=False → STT goes
-    silent with agent-level VAD. Demo MUST pin it True like LearnPath."""
-    assert "use_realtime=True" in agent_main_source
+def test_stt_mode_config_driven_batch_default(agent_main_source):
+    """2026-06-11 (ported from Freetalk): bilingual global learners → STT is
+    BATCH gpt-4o-transcribe gated by the LOCAL Silero VAD (rejects room noise
+    at the device, no English prompt anchor / near_field). Mode is config-
+    driven (cfg.stt_use_realtime), default BATCH; realtime stays available via
+    ENV STT_USE_REALTIME as a fallback. Both branches must exist."""
+    assert "_build_stt(cfg)" in agent_main_source
+    assert "cfg.stt_use_realtime" in agent_main_source
+    assert 'kwargs["use_realtime"] = False' in agent_main_source  # batch (default)
+    assert 'kwargs["use_realtime"] = True' in agent_main_source  # realtime fallback
+    # English prompt anchor + near_field removed (bilingual global).
+    assert "prompt=stt_prompt" not in agent_main_source
+    assert "noise_reduction_type=cfg" not in agent_main_source
+    # MultilingualModel KEPT (FSM + Azure scoring turn-taking).
+    assert 'session_kwargs["turn_detection"] = MultilingualModel()' in agent_main_source
 
 
 def test_subscribes_audio_only(agent_main_source):
