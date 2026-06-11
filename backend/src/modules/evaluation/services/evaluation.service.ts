@@ -889,6 +889,89 @@ Output: Markdown text only, no extra formatting beyond bold.
     };
   }
 
+  /**
+   * Vocab/Grammar Tab1 cho HOME = ĐỘ PHỦ toàn Level user đang học (user chốt
+   * 2026-06-10), KHÁC computeLearningMetricsByHistory (độ chính xác per-lesson,
+   * dùng cho màn Result per-lesson — giữ nguyên):
+   *   - vocab_accuracy   = (DISTINCT word_id trả lời ĐÚNG) / (tổng learning_word của Level) × 100
+   *   - grammar_tab1     = (DISTINCT (lesson_id,blank_index) ĐÚNG) / (tổng blank steps của Level) × 100
+   * Định danh item lấy từ evaluation_histories.evaluation_result (agent ghi
+   * word_id / lesson_id+blank_index). Level = profiles.current_level ?? level
+   * (= learning_level.name). Điểm là "tiến độ chinh phục level" (thấp lúc đầu).
+   */
+  private async computeLearningMetricsByLevel(
+    userId: string,
+  ): Promise<{ vocabAccuracy: number; grammarTab1Score: number }> {
+    const profRows = await this.dataSource.query(
+      `SELECT COALESCE(current_level, level)::text AS lvl FROM profiles WHERE user_id = $1 LIMIT 1`,
+      [userId],
+    );
+    const lvl = profRows?.[0]?.lvl;
+    if (!lvl) return { vocabAccuracy: 0, grammarTab1Score: 0 };
+
+    const totalRows = await this.dataSource.query(
+      `SELECT
+         (SELECT count(*) FROM learning_word w
+            JOIN learning_content c ON c.id = w."contentId"
+            JOIN learning_lesson l ON l.id = c."lessonId"
+            JOIN learning_unit u ON u.id = l."unitId"
+            JOIN learning_level lv ON lv.id = u."levelId"
+          WHERE lv.name = $1) AS total_words,
+         (SELECT count(*) FROM steps s
+            JOIN learning_lesson l ON l.id = s."lessonId"
+            JOIN learning_unit u ON u.id = l."unitId"
+            JOIN learning_level lv ON lv.id = u."levelId"
+          WHERE lv.name = $1 AND s.type = 'blank') AS total_blanks`,
+      [lvl],
+    );
+    const totalWords = Number(totalRows?.[0]?.total_words ?? 0);
+    const totalBlanks = Number(totalRows?.[0]?.total_blanks ?? 0);
+
+    const vocabRows = await this.dataSource.query(
+      `SELECT count(DISTINCT (eh.evaluation_result->>'word_id')) AS correct_words
+       FROM evaluation_histories eh
+       WHERE eh.user_id = $1
+         AND eh.evaluation_type = 'LEARNING'
+         AND eh.step_type = 'vocabulary'
+         AND (eh.evaluation_result->>'correct') = 'true'
+         AND eh.evaluation_result->>'word_id' IS NOT NULL
+         AND (eh.evaluation_result->>'word_id') IN (
+           SELECT w.id::text FROM learning_word w
+             JOIN learning_content c ON c.id = w."contentId"
+             JOIN learning_lesson l ON l.id = c."lessonId"
+             JOIN learning_unit u ON u.id = l."unitId"
+             JOIN learning_level lv ON lv.id = u."levelId"
+           WHERE lv.name = $2)`,
+      [userId, lvl],
+    );
+    const correctWords = Number(vocabRows?.[0]?.correct_words ?? 0);
+
+    const blankRows = await this.dataSource.query(
+      `SELECT count(DISTINCT (
+           (eh.evaluation_result->>'lesson_id') || ':' || (eh.evaluation_result->>'blank_index')
+         )) AS correct_blanks
+       FROM evaluation_histories eh
+       WHERE eh.user_id = $1
+         AND eh.evaluation_type = 'LEARNING'
+         AND eh.step_type = 'blank'
+         AND (eh.evaluation_result->>'correct') = 'true'
+         AND eh.evaluation_result->>'blank_index' IS NOT NULL
+         AND (eh.evaluation_result->>'lesson_id') IN (
+           SELECT l.id::text FROM learning_lesson l
+             JOIN learning_unit u ON u.id = l."unitId"
+             JOIN learning_level lv ON lv.id = u."levelId"
+           WHERE lv.name = $2)`,
+      [userId, lvl],
+    );
+    const correctBlanks = Number(blankRows?.[0]?.correct_blanks ?? 0);
+
+    const vocabAccuracy =
+      totalWords > 0 ? Math.min(100, Math.round((correctWords / totalWords) * 100)) : 0;
+    const grammarTab1Score =
+      totalBlanks > 0 ? Math.min(100, Math.round((correctBlanks / totalBlanks) * 100)) : 0;
+    return { vocabAccuracy, grammarTab1Score };
+  }
+
   // async assessSpeak(dto: SpeakEvaluationDto, file: Express.Multer.File) {
   //   if (!file) throw new BadRequestException('Audio file is required');
   //   if (!dto.referenceText)
@@ -1878,7 +1961,9 @@ Output: Markdown text only, no extra formatting beyond bold.
     // folded into any score dimension (2026-06-03 rule).
     const demo = otherMap.get(EvaluationTypeEnum.DEMO);
 
-    const learningMetrics = await this.computeLearningMetricsByHistory(userId);
+    // HOME: vocab/grammar = độ phủ toàn Level (user chốt 2026-06-10), KHÔNG dùng
+    // độ-chính-xác-per-lesson như updateLessonSummary.
+    const learningMetrics = await this.computeLearningMetricsByLevel(userId);
     const vocabAccuracy = learningMetrics.vocabAccuracy;
     const grammarScore = learningMetrics.grammarTab1Score;
     // ── D2: per-skill EMA (PRD §6.1, alpha=0.3) over the user's full history ──
