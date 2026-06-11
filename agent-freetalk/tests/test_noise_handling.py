@@ -72,16 +72,34 @@ def test_stt_no_near_field_noise_reduction():
     assert "noise_reduction_type=cfg" not in AGENT_MAIN
 
 
-def test_stt_no_custom_server_vad_override():
-    """The custom server_vad turn_detection override is gone; the plugin
-    default decides commits (matches the Demo's bare STT)."""
-    assert '"type": "server_vad"' not in AGENT_MAIN
+def test_stt_server_vad_threshold_gate():
+    """#1 noise gate (2026-06-11): server_vad turn_detection is re-added with a
+    RAISED, ENV-tunable threshold ONLY (NOT near_field) to reject quiet room
+    noise without distorting the speech signal."""
+    assert '"type": "server_vad"' in AGENT_MAIN
+    assert '"threshold": cfg.stt_vad_threshold' in AGENT_MAIN
+    assert '"silence_duration_ms": cfg.stt_vad_silence_ms' in AGENT_MAIN
+    # Default raised above the plugin's lax 0.5, env-overridable.
+    assert "stt_vad_threshold: float = 0.7" in CONFIG
+    assert 'os.environ.get("STT_VAD_THRESHOLD"' in CONFIG
+    # near_field must STILL be out (it was the accuracy killer, not the gate).
+    assert "noise_reduction_type=cfg" not in AGENT_MAIN
 
 
-def test_stt_keeps_use_realtime_true():
-    """use_realtime=True is the ONE thing we cannot drop from the 1.4.3 Demo
-    — without it the 1.5.x plugin silently drops audio for gpt-4o-transcribe."""
-    assert "use_realtime=True" in AGENT_MAIN
+def test_stt_mode_is_config_driven_batch_default():
+    """2026-06-11 batch test (verified live): gpt-4o-transcribe BATCH works on
+    1.5.x and rejects room noise much better than realtime (the local Silero
+    VAD gates audio before it's sent to OpenAI — like the 1.4.3 Demo). STT mode
+    is now config-driven, default BATCH; realtime stays available via ENV as a
+    fallback. Both branches must exist."""
+    assert "_build_stt(cfg)" in AGENT_MAIN
+    assert "cfg.stt_use_realtime" in AGENT_MAIN
+    # batch branch (default) + realtime branch (fallback) both present
+    assert 'kwargs["use_realtime"] = False' in AGENT_MAIN
+    assert 'kwargs["use_realtime"] = True' in AGENT_MAIN
+    # config default batch + env override
+    assert "stt_use_realtime: bool = False" in CONFIG
+    assert 'os.environ.get("STT_USE_REALTIME"' in CONFIG
 
 
 def test_no_multilingual_turn_detector():

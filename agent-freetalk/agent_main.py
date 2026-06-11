@@ -126,6 +126,39 @@ def _build_tts(ctx: dict, cfg):
     return openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice)
 
 
+def _build_stt(cfg):
+    """Build the OpenAI STT.
+
+    Two modes, switched by `cfg.stt_use_realtime` (ENV STT_USE_REALTIME):
+
+      - BATCH (False, default 2026-06-11, like the 1.4.3 Demo): bare
+        gpt-4o-transcribe. The local Silero VAD segments speech and ONLY
+        VAD-detected segments are sent to OpenAI → room noise is rejected at
+        the device before transcription. No `turn_detection` (that's a
+        Realtime-only concept). Risk: 1.5.x once dropped audio in this mode —
+        if STT goes silent, flip STT_USE_REALTIME=true via .env + restart.
+      - REALTIME (True): WSS streaming. The OpenAI server VAD decides commits;
+        it picks up more background noise, so a raised `turn_detection`
+        threshold (ENV STT_VAD_THRESHOLD) gates it.
+
+    In BOTH modes the English-anchor `prompt=` and `near_field` stay REMOVED
+    (they degraded recognition — Đường A)."""
+    kwargs = dict(model="gpt-4o-transcribe", detect_language=True)
+    if cfg.stt_use_realtime:
+        log.info("[STT] mode=REALTIME (server VAD, threshold=%s)", cfg.stt_vad_threshold)
+        kwargs["use_realtime"] = True
+        kwargs["turn_detection"] = {
+            "type": "server_vad",
+            "threshold": cfg.stt_vad_threshold,
+            "prefix_padding_ms": 300,
+            "silence_duration_ms": cfg.stt_vad_silence_ms,
+        }
+    else:
+        log.info("[STT] mode=BATCH (local Silero VAD gate, like Demo)")
+        kwargs["use_realtime"] = False
+    return openai.STT(**kwargs)
+
+
 # ─── Metadata parsing ────────────────────────────────────────────────────
 
 
@@ -481,22 +514,7 @@ async def entrypoint(ctx: JobContext) -> None:
     #   VAD: Silero with the tuned thresholds
     agent = _FilteredAgent(
         instructions=system_prompt,
-        stt=openai.STT(
-            model="gpt-4o-transcribe",
-            detect_language=True,
-            # CRITICAL — livekit-plugins-openai 1.5.x defaults
-            # `use_realtime=False` which silently drops audio for
-            # gpt-4o-transcribe under our VAD pipeline. Pin True to use the
-            # WSS Realtime endpoint. (This is the one thing we cannot match
-            # from the 1.4.3 Demo, which uses bare batch STT.)
-            use_realtime=True,
-            # NOTE (2026-06-11, Đường A — Demo parity): REMOVED the
-            # `prompt=` English anchor (mis-detected short Vietnamese),
-            # `noise_reduction_type=near_field` (suppressed speech unless the
-            # mic was at the mouth — Demo recognises at a distance without it),
-            # and the custom server_vad `turn_detection` override (let the
-            # plugin default decide so quiet/distant speech still commits).
-        ),
+        stt=_build_stt(cfg),
         llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
         tts=_build_tts(context, cfg),
         # Silero VAD — noise/sensitivity gate, ENV-tunable (see config.py).

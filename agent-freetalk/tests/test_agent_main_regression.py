@@ -21,7 +21,8 @@ import re
 def test_stt_uses_gpt4o_transcribe_with_detect_language(agent_main_source):
     assert "gpt-4o-transcribe" in agent_main_source
     assert "detect_language=True" in agent_main_source
-    assert "use_realtime=True" in agent_main_source
+    # STT mode is config-driven (cfg.stt_use_realtime); default BATCH.
+    assert "cfg.stt_use_realtime" in agent_main_source
     # Đường A (2026-06-11, Demo parity): the Whisper `prompt=` English vocab
     # anchor + its is_prompt_echo filter were REMOVED — they mis-detected
     # SHORT Vietnamese utterances (transliterated to Khmer/Portuguese/etc).
@@ -31,11 +32,14 @@ def test_stt_uses_gpt4o_transcribe_with_detect_language(agent_main_source):
     assert "Xin chào, bạn khỏe không?" not in agent_main_source
 
 
-def test_stt_pins_use_realtime_true(agent_main_source):
-    """The same fix we applied across agent-roleplay/learnpath. If this
-    drops, the Freetalk session emits zero STT events and the user
-    feels the app is dead."""
-    assert "use_realtime=True" in agent_main_source
+def test_stt_mode_config_driven_with_realtime_fallback(agent_main_source):
+    """2026-06-11 (verified live): BATCH gpt-4o-transcribe works on 1.5.x and
+    rejects room noise far better than realtime (local Silero VAD gates audio
+    before OpenAI — like the 1.4.3 Demo). Default is BATCH; realtime stays
+    available via ENV STT_USE_REALTIME as a fallback in case a future plugin
+    bump re-breaks batch (the old "STT silent" regression)."""
+    assert 'kwargs["use_realtime"] = False' in agent_main_source  # batch (default)
+    assert 'kwargs["use_realtime"] = True' in agent_main_source  # realtime fallback
 
 
 def test_sync_transcription_enabled(agent_main_source):

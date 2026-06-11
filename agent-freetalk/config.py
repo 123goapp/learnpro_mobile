@@ -44,11 +44,16 @@ class AgentConfig:
     # spend tokens.
     summary_every_n_turns: int = 5
 
-    # Legacy server-VAD / noise-reduction knobs (UNUSED since Đường A
-    # 2026-06-11 — near_field + custom server_vad were removed because they
-    # degraded recognition). Kept only so old .env files don't break.
+    # near_field noise reduction stays UNUSED (it degraded recognition by
+    # suppressing speech that wasn't right at the mic). Kept only so old .env
+    # files don't break.
     stt_noise_reduction: str = "near_field"
-    stt_vad_threshold: float = 0.8
+    # #1 noise gate (2026-06-11): server_vad threshold + end-of-turn silence
+    # for the OpenAI Realtime STT. RAISED above the plugin default (0.5) so
+    # quiet room noise isn't committed as a fragment turn. This gates commits
+    # WITHOUT distorting the signal (unlike near_field), so real-speech
+    # accuracy is unchanged. ENV-tunable to balance noise vs quiet speech.
+    stt_vad_threshold: float = 0.7
     stt_vad_silence_ms: int = 600
 
     # ── Silero VAD (agent-side) — the noise/sensitivity gate ─────────────
@@ -61,6 +66,16 @@ class AgentConfig:
     silero_activation_threshold: float = 0.6
     silero_min_speech_duration: float = 0.4
     silero_min_silence_duration: float = 0.2
+
+    # STT transcription mode (2026-06-11 test). The Demo (pro_free_talk, 1.4.3)
+    # uses BATCH gpt-4o-transcribe gated by the local Silero VAD — only
+    # VAD-detected speech is ever sent to OpenAI, so room noise is rejected at
+    # the device before transcription. use_realtime=True streams ALL audio to
+    # the OpenAI Realtime server VAD, which picks up far more background noise.
+    # ENV `STT_USE_REALTIME` (default False = batch like Demo). If batch goes
+    # silent on 1.5.x (the documented regression), flip it back to "true" via
+    # .env + restart — no rebuild needed.
+    stt_use_realtime: bool = False
 
 
 def load_config() -> AgentConfig:
@@ -86,7 +101,7 @@ def load_config() -> AgentConfig:
             os.environ.get("FREETALK_SUMMARY_EVERY_N_TURNS", "5")
         ),
         stt_noise_reduction=os.environ.get("STT_NOISE_REDUCTION", "near_field"),
-        stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.8")),
+        stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.7")),
         stt_vad_silence_ms=int(os.environ.get("STT_VAD_SILENCE_MS", "600")),
         silero_activation_threshold=float(
             os.environ.get("SILERO_ACTIVATION_THRESHOLD", "0.6")
@@ -97,4 +112,6 @@ def load_config() -> AgentConfig:
         silero_min_silence_duration=float(
             os.environ.get("SILERO_MIN_SILENCE_S", "0.2")
         ),
+        stt_use_realtime=os.environ.get("STT_USE_REALTIME", "false").strip().lower()
+        in ("1", "true", "yes", "on"),
     )
