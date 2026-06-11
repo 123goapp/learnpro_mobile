@@ -33,6 +33,9 @@ type LessonSummaryRow = {
   learningCompletionPercentage: number;
   speakCompletionPercentage: number;
   roleplayCompletionPercentage: number;
+  // Bug 2026-06-11: high-water-mark "đã từng hoàn thành" (sticky). Tách khỏi
+  // completionPercentage (giá trị thật) để FE: icon theo pct, unlock theo cờ này.
+  everCompleted: boolean;
   updatedAt: Date | null;
 };
 
@@ -163,6 +166,7 @@ export class LearningService {
                       learningCompletionPercentage: progress?.learningCompletionPercentage ?? 0,
                       speakCompletionPercentage: progress?.speakCompletionPercentage ?? 0,
                       roleplayCompletionPercentage: progress?.roleplayCompletionPercentage ?? 0,
+                      everCompleted: progress?.everCompleted ?? false,
                       lastPracticedAt: progress?.updatedAt ?? null,
                       contents: (lesson.contents || [])
                         .sort((a, b) => a.id - b.id)
@@ -260,6 +264,7 @@ export class LearningService {
                         learningCompletionPercentage: progress?.learningCompletionPercentage ?? 0,
                         speakCompletionPercentage: progress?.speakCompletionPercentage ?? 0,
                         roleplayCompletionPercentage: progress?.roleplayCompletionPercentage ?? 0,
+                        everCompleted: progress?.everCompleted ?? false,
                         lastPracticedAt: progress?.updatedAt ?? null,
                         contents: (lesson.contents || [])
                           .sort((a, b) => a.id - b.id)
@@ -512,11 +517,17 @@ export class LearningService {
         lessonIdsToMarkUnlocked.push(lessonId);
       }
 
-      // Sticky high-water-mark for the lock-driving field ONLY: a lesson the
-      // user already completed (or completes now) must never report < 100 to the
-      // FE, otherwise resetting an earlier lesson steals the single "current"
-      // slot and re-locks later unlocked lessons. Sub-bars below stay real so
-      // the user still sees which tab needs redoing after a reset.
+      // Bug #99 (sticky-unlock, FE-impact=0): completionPercentage VẪN ép 100 khi
+      // đã-từng-hoàn-thành để FE (khóa thuần theo completionPercentage==0) KHÔNG
+      // khóa lại lesson sau khi reset lesson sớm. KHÔNG đổi field này → tránh
+      // regress #99.
+      //
+      // Bug 2026-06-11 (reset icon vẫn "done"): để FE vẽ icon "đang học lại" sau
+      // reset thì FE phải lấy % THẬT — đã có sẵn qua 3 sub-field
+      // (learning/speak/roleplayCompletionPercentage = giá trị THẬT). FE: icon
+      // theo avg(3 sub-field) thật; unlock giữ theo completionPercentage==100
+      // (hoặc field `everCompleted` mới thêm bên dưới). Backend-only KHÔNG thể
+      // vừa icon-học-lại vừa giữ-unlock vì FE chỉ đọc 1 field completionPercentage.
       const completionPercentage =
         realCompletionPercentage >= 100 || everCompleted ? 100 : realCompletionPercentage;
 
@@ -555,6 +566,7 @@ export class LearningService {
         learningCompletionPercentage,
         speakCompletionPercentage,
         roleplayCompletionPercentage,
+        everCompleted,
 
         updatedAt: row.updatedAt ? new Date(String(row.updatedAt)) : null,
       };

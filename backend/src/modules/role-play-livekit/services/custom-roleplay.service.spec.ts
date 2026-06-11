@@ -11,6 +11,8 @@ describe('CustomRoleplayService', () => {
       {} as any,
       {} as any,
       {} as any,
+      {} as any, // characterRepo
+      {} as any, // userRepo
     );
 
   it('parses valid GPT response with exactly 3 tasks', () => {

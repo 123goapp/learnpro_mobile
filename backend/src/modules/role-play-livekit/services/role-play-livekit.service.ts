@@ -113,7 +113,6 @@ export class RoleplayLivekitService {
           completedRoleplayIds.add(history.roleplayId);
           attemptByRoleplayId.set(history.roleplayId, history.attempt ?? 1);
         }
-        if (progressByRoleplayId.has(history.roleplayId)) continue;
         // A genuinely completed roleplay ALWAYS leaves progress_roleplay_livekit
         // child rows behind (every user/AI turn the agent persisted), so
         // `hasChatProgress` is true for completed sessions too. Treating any
@@ -125,15 +124,33 @@ export class RoleplayLivekitService {
         // the "in progress → false" signal when the row is NOT completed.
         const isCompleted = history.completionStatus === true;
         const hasChatProgress = (history.progressRoleplay?.length ?? 0) > 0;
-        progressByRoleplayId.set(history.roleplayId, {
-          completionStatus: isCompleted
+        const incoming = {
+          completionStatus: (isCompleted
             ? true
             : hasChatProgress
               ? false
-              : (history.completionStatus ?? null),
+              : (history.completionStatus ?? null)) as boolean | null,
           completionPercentage: history.completionPercentage ?? 0,
-          completedTaskOrders: new Set(history.tasks ?? []),
-        });
+          completedTaskOrders: new Set<number>(history.tasks ?? []),
+        };
+
+        // Bug 2026-06-11: HIGH-WATER-MARK cho display. histories newest-first;
+        // SAU khi hoàn thành (row completed), vào lại tạo row IN-PROGRESS mới
+        // (get_or_create chỉ tái dùng row chưa-completed) → row mới (0%, có
+        // chat) là NEWEST → "first-wins" cũ ghi đè completionStatus=false, %=0
+        // → Home hiện 0% dù đã hoàn thành. Fix: một roleplay ĐÃ TỪNG hoàn thành
+        // phải GIỮ trạng thái completed + % cao nhất, KHÔNG để re-attempt mới
+        // che. (Đồng bộ triết lý sticky-unlock của Learning.) Reset xoá hẳn
+        // history row (CASCADE) nên không "kẹt" completed sai sau reset.
+        const existing = progressByRoleplayId.get(history.roleplayId);
+        const overrides =
+          !existing ||
+          (isCompleted &&
+            (existing.completionStatus !== true ||
+              incoming.completionPercentage > existing.completionPercentage));
+        if (overrides) {
+          progressByRoleplayId.set(history.roleplayId, incoming);
+        }
       }
     }
 

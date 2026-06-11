@@ -22,7 +22,8 @@ describe('RoleplayLivekitService.getAllDataRoleplay — completion precedence', 
   const ROLEPLAY_ID = 31;
   const CATEGORY_ID = 7;
 
-  function buildService(history: any) {
+  function buildService(history: any | any[]) {
+    const histories = Array.isArray(history) ? history : [history];
     const categories = [{ id: CATEGORY_ID, name: 'Daily Conversation' }];
     const roleplays = [
       {
@@ -43,8 +44,11 @@ describe('RoleplayLivekitService.getAllDataRoleplay — completion precedence', 
     } as any;
 
     const historyService = {
-      getHistoryManyIds: jest.fn().mockResolvedValue([history]),
+      getHistoryManyIds: jest.fn().mockResolvedValue(histories),
     } as any;
+
+    // grantRoleplayCompletionCoins → coinService.applyBySourceOnce (no-op grant).
+    const coinService = { applyBySourceOnce: jest.fn().mockResolvedValue(0) } as any;
 
     // profileRepo().findOne → level 1 user
     const dataSource = {
@@ -59,6 +63,7 @@ describe('RoleplayLivekitService.getAllDataRoleplay — completion precedence', 
       { log: jest.fn() } as any, // logger
       cacheLivekitRoleplayService,
       historyService,
+      coinService,
     );
     return service;
   }
@@ -103,6 +108,38 @@ describe('RoleplayLivekitService.getAllDataRoleplay — completion precedence', 
 
     expect(rp.completionStatus).toBe(false);
     expect(rp.tasks.map((t: any) => t.statusTask)).toEqual([true, false, false]);
+  });
+
+  it('HIGH-WATER-MARK (bug 2026-06-11): a newer IN-PROGRESS re-attempt row must NOT shadow an earlier COMPLETED row', async () => {
+    // getHistoryManyIds trả NEWEST-FIRST. Sau khi hoàn thành (row completed),
+    // vào lại tạo row in-progress mới (0%, có chat) → NEWEST. "First-wins" cũ sẽ
+    // lấy row mới (0%) → Home hiện 0% dù đã hoàn thành. Phải giữ completed/100%.
+    const histories = [
+      // newest: re-attempt đang dở (0%, có chat) — KHÔNG được che row completed
+      {
+        roleplayId: ROLEPLAY_ID,
+        completionStatus: false,
+        completionPercentage: 0,
+        tasks: [],
+        progressRoleplay: [{ id: 301 }, { id: 302 }, { id: 303 }],
+      },
+      // older: phiên đã hoàn thành 3/3
+      {
+        roleplayId: ROLEPLAY_ID,
+        completionStatus: true,
+        completionPercentage: 100,
+        tasks: [1, 2, 3],
+        progressRoleplay: [{ id: 201 }, { id: 202 }],
+      },
+    ];
+
+    const service = buildService(histories);
+    const result = await service.getAllDataRoleplay({ userId: 'u1' });
+    const rp = getRoleplay(result);
+
+    expect(rp.completionStatus).toBe(true);
+    expect(rp.completionPercentage).toBe(100);
+    expect(rp.tasks.map((t: any) => t.statusTask)).toEqual([true, true, true]);
   });
 
   it('defaults to false (visible, not started) for a fresh in-scope roleplay with no history', async () => {

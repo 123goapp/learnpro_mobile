@@ -240,8 +240,18 @@ Character personality: ${(character.personality ?? []).join(', ')}`;
     if (query.userId && roleplayIds.length) {
       const histories = await this.historyService.getHistoryManyIds(query.userId, roleplayIds);
 
+      // Bug 2026-06-11: HIGH-WATER-MARK. histories newest-first; sau khi hoàn
+      // thành, vào lại tạo row in-progress mới (0%) là NEWEST → "first-wins" cũ
+      // che mất row đã completed → Home hiện 0% dù đã xong. Fix: roleplay đã TỪNG
+      // hoàn thành giữ completed + % cao nhất, không để re-attempt mới che.
       for (const h of histories) {
-        if (!completionMap.has(h.roleplayId)) {
+        const isCompleted = h.completionStatus === true;
+        const curPct = completionPercentageMap.get(h.roleplayId) ?? -1;
+        const curCompleted = completionMap.get(h.roleplayId) === true;
+        const overrides =
+          !completionMap.has(h.roleplayId) ||
+          (isCompleted && (!curCompleted || (h.completionPercentage ?? 0) > curPct));
+        if (overrides) {
           completionMap.set(h.roleplayId, h.completionStatus ?? null);
           completionPercentageMap.set(h.roleplayId, h.completionPercentage ?? null);
           completedTaskOrdersMap.set(h.roleplayId, new Set(h.tasks ?? []));

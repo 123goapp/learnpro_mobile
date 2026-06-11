@@ -157,6 +157,52 @@ describe('LearningService — Bug 3 sticky unlock high-water-mark', () => {
     expect(insert!.params[1]).toEqual([9]);
   });
 
+  // Bug 2026-06-11 (reset icon vẫn hiển thị "done"): backend phơi thêm field
+  // `everCompleted` (sticky) TÁCH KHỎI completionPercentage. FE dùng:
+  //   - icon: avg(3 sub-field THẬT) → reset → 0 → "đang học lại"
+  //   - unlock: everCompleted (hoặc completionPercentage==100) → vẫn mở khoá.
+  // Field này additive → FE-impact=0 cho tới khi FE chủ động đọc.
+  it('exposes everCompleted (sticky) SEPARATELY from completionPercentage', async () => {
+    const { getLessonSummaries } = buildService([
+      {
+        lessonId: 1,
+        learningCompletionPercentage: 0,
+        speakCompletionPercentage: 0,
+        roleplayCompletionPercentage: 0,
+        completionStatus: null,
+        everCompleted: true, // đã từng hoàn thành rồi reset
+      },
+    ]);
+
+    const [row] = await getLessonSummaries(USER, [1]);
+
+    // unlock-driving sticky flag = true …
+    expect((row as unknown as { everCompleted: boolean }).everCompleted).toBe(true);
+    // … trong khi % THẬT (qua sub-field) = 0 → FE vẽ icon "đang học lại".
+    const realOverall = Math.round(
+      (row.learningCompletionPercentage +
+        row.speakCompletionPercentage +
+        row.roleplayCompletionPercentage) /
+        3,
+    );
+    expect(realOverall).toBe(0);
+  });
+
+  it('everCompleted=false cho lesson chưa từng hoàn thành', async () => {
+    const { getLessonSummaries } = buildService([
+      {
+        lessonId: 4,
+        learningCompletionPercentage: 0,
+        speakCompletionPercentage: 0,
+        roleplayCompletionPercentage: 0,
+        everCompleted: false,
+      },
+    ]);
+
+    const [row] = await getLessonSummaries(USER, [4]);
+    expect((row as unknown as { everCompleted: boolean }).everCompleted).toBe(false);
+  });
+
   it('does NOT re-persist the sticky flag when already set', async () => {
     const { getLessonSummaries, queryCalls } = buildService([
       {

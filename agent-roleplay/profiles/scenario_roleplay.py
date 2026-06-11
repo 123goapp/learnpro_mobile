@@ -32,11 +32,15 @@ def build_prompt(
     context: dict[str, Any],
     *,
     learner_name: str = "",
+    completed_task_orders: list[int] | None = None,
 ) -> str:
     rp = context["roleplay"]
     curated = context.get("curated") or {}
     user = context.get("user") or {}
     native_language = user.get("nativeLanguage", "Vietnamese") or "Vietnamese"
+    # RESUME (2026-06-11): các task đã hoàn thành ở phiên trước → đánh dấu trong
+    # prompt + section RESUMING để LLM KHÔNG học lại từ task 1.
+    completed = {int(o) for o in (completed_task_orders or [])}
 
     # ── Tasks block ──────────────────────────────────────────────────
     # Demo prints:  Task N: <description>\n    Example response: "<example>"
@@ -49,11 +53,12 @@ def build_prompt(
         desc = t.get("content") or t.get("title") or ""
         title = t.get("title") or ""
         example = t.get("example", "")
+        mark = " [ALREADY COMPLETED ✓]" if int(order) in completed else ""
         # Keep demo's 2-line shape; tuck title onto desc line if present.
         if title and title != desc:
-            tasks_block += f"  Task {order}: {title} — {desc}\n"
+            tasks_block += f"  Task {order}: {title} — {desc}{mark}\n"
         else:
-            tasks_block += f"  Task {order}: {desc}\n"
+            tasks_block += f"  Task {order}: {desc}{mark}\n"
         tasks_block += f"    Example response: \"{example}\"\n"
 
         hint_list = hints.get(str(order)) or hints.get(order) or []
@@ -102,6 +107,27 @@ def build_prompt(
     if sub_theme:
         extra_scenario_lines += f"Sub-theme: {sub_theme}\n"
 
+    # ── RESUMING section (chỉ khi có task đã hoàn thành) ──────────────
+    resume_block = ""
+    if completed:
+        all_orders = [int(t["taskOrder"]) for t in (rp.get("tasks", []) or [])]
+        remaining = [o for o in all_orders if o not in completed]
+        done_str = ", ".join(f"Task {o}" for o in sorted(completed))
+        next_line = (
+            f"Continue the conversation naturally toward Task {remaining[0]} next."
+            if remaining
+            else "All tasks are already done — wrap up warmly and end soon."
+        )
+        resume_block = (
+            "\n=== RESUMING — CONTINUE, DO NOT RESTART (IMPORTANT) ===\n"
+            f"The learner is CONTINUING a previous session. ALREADY COMPLETED: {done_str}.\n"
+            "Do NOT restart the scenario, do NOT re-introduce yourself, and do NOT re-ask "
+            "the completed task(s). Briefly acknowledge you're picking up where you left off, "
+            "then keep going.\n"
+            f"{next_line}\n"
+            "When you call check_tasks, ALWAYS include the already-completed task orders too.\n"
+        )
+
     return f"""You are role-playing as: {ai_persona}.
 
 === SCENARIO ===
@@ -121,7 +147,7 @@ Level: {level}
 5. React naturally to what the learner says. Don't be robotic.
 
 === 3 TASKS THE LEARNER MUST COMPLETE ===
-{tasks_block}
+{tasks_block}{resume_block}
 === TASK DETECTION ===
 After EACH learner response, you MUST call the `check_tasks` tool to evaluate which tasks
 the learner has completed so far. Pass `completed_task_orders=[...]` — a list of task order

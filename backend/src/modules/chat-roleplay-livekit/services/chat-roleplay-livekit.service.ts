@@ -121,9 +121,27 @@ export class ChatRoleplayLivekitService {
   async getProgress(userId: string, lessonId: number, page: number, limit: number) {
     const historyRepo = this.dataSource.getRepository(HistoryRoleplayLivekit);
     const progressRepo = this.dataSource.getRepository(ProgressRoleplayLivekit);
-    const history = await historyRepo.findOne({
-      where: { userId, roleplayId: lessonId },
-    });
+
+    // Bug 2026-06-11: một (userId, roleplayId) có thể có NHIỀU history row
+    // (vd 1 attempt rỗng bị bỏ dở + 1 phiên thật có chat — có thể đã
+    // completed). `findOne` cũ KHÔNG order/không lọc → trả NGẪU NHIÊN → hay
+    // trúng row RỖNG → FE chat TRỐNG khi vào lại.
+    //
+    // Cách chọn ĐÚNG + ROBUST: lấy history row có HOẠT ĐỘNG CHAT mới nhất
+    // (MAX(progress.createdAt) lớn nhất). Row rỗng (không có progress) bị đẩy
+    // xuống cuối (NULLS LAST); nếu KHÔNG row nào có chat thì fallback theo
+    // history.createdAt mới nhất (phiên mới bắt đầu, chưa có message). Bất kể
+    // completionStatus → luôn trả về thread thật mà user đang xem/tiếp tục.
+    const history = await historyRepo
+      .createQueryBuilder('h')
+      .leftJoin(ProgressRoleplayLivekit, 'p', 'p."historyRoleplayId" = h.id')
+      .where('h."userId" = :userId', { userId })
+      .andWhere('h."roleplayId" = :lessonId', { lessonId })
+      .groupBy('h.id')
+      .orderBy('MAX(p."createdAt")', 'DESC', 'NULLS LAST')
+      .addOrderBy('h."createdAt"', 'DESC')
+      .addOrderBy('h.id', 'DESC')
+      .getOne();
 
     if (!history) return { data: [], meta: { total: 0, page, limit, totalPages: 0 } };
 

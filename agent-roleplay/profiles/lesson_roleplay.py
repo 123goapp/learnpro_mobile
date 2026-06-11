@@ -13,12 +13,14 @@ def build_prompt(
     context: dict[str, Any],
     *,
     learner_name: str = "",
+    completed_task_orders: list[int] | None = None,
 ) -> str:
     rp = context["roleplay"]
     parent = context.get("parentLesson") or {}
     parent_lesson = parent.get("lesson") or {}
     user = context.get("user") or {}
     native_language = user.get("nativeLanguage", "vi")
+    completed = {int(o) for o in (completed_task_orders or [])}  # RESUME 2026-06-11
 
     # Vocab/grammar from parent lesson
     vocab_lines = []
@@ -31,10 +33,31 @@ def build_prompt(
 
     tasks_block = ""
     for t in rp.get("tasks", []):
+        mark = " [ALREADY COMPLETED ✓]" if int(t["taskOrder"]) in completed else ""
         tasks_block += (
-            f"  Task {t['taskOrder']}: {t.get('title', '')}\n"
+            f"  Task {t['taskOrder']}: {t.get('title', '')}{mark}\n"
             f"    What: {t.get('content', '')}\n"
             f"    Example: \"{t.get('example', '')}\"\n"
+        )
+
+    # RESUMING — pick up where the learner left off (don't restart at Task 1).
+    resume_block = ""
+    if completed:
+        all_orders = [int(t["taskOrder"]) for t in (rp.get("tasks", []) or [])]
+        remaining = [o for o in all_orders if o not in completed]
+        done_str = ", ".join(f"Task {o}" for o in sorted(completed))
+        next_line = (
+            f"Continue naturally toward Task {remaining[0]} next."
+            if remaining
+            else "All tasks are done — wrap up warmly and end soon."
+        )
+        resume_block = (
+            "\n=== RESUMING — CONTINUE, DO NOT RESTART (IMPORTANT) ===\n"
+            f"The learner is CONTINUING a previous session. ALREADY COMPLETED: {done_str}.\n"
+            "Do NOT restart, do NOT re-introduce the scenario, do NOT re-ask completed tasks. "
+            "Briefly acknowledge picking up where you left off, then keep going.\n"
+            f"{next_line}\n"
+            "When you call check_tasks, ALWAYS include the already-completed task orders too.\n"
         )
 
     learner_block = (
@@ -76,7 +99,7 @@ Learner's role: {rp.get('roleLearner', '')}
 6. Keep responses SHORT (1-3 sentences).
 
 === TASKS THE LEARNER MUST COMPLETE ===
-{tasks_block}
+{tasks_block}{resume_block}
 
 === TASK DETECTION ===
 After EACH learner response, call `check_tasks(completed_task_orders=[...])`.

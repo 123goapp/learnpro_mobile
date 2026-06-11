@@ -664,8 +664,13 @@ async def entrypoint(ctx: JobContext) -> None:
     # has the ROLEPLAY profile; we preserve all three because iOS UI
     # routes to LEARNING and CUSTOM as well.
     profile = sess_state.profile
+    # RESUME (2026-06-11): khi vào lại topic học dở, báo LLM task nào đã xong để
+    # KHÔNG học lại từ task 1 (state khôi phục từ agentState ở SessionState.__init__).
+    _completed_orders = sess_state.state.completed_task_orders
     if profile == RoleplayProfileType.LEARNING:
-        system_prompt = lesson_roleplay.build_prompt(rp_ctx, learner_name=learner_name)
+        system_prompt = lesson_roleplay.build_prompt(
+            rp_ctx, learner_name=learner_name, completed_task_orders=_completed_orders
+        )
     elif profile == RoleplayProfileType.CUSTOM:
         oa_client = OpenAIClient(api_key=cfg.openai_api_key)
         system_prompt = custom_roleplay.build_prompt(
@@ -686,7 +691,9 @@ async def entrypoint(ctx: JobContext) -> None:
             ]
             sess_state.persist()
     else:
-        system_prompt = scenario_roleplay.build_prompt(rp_ctx, learner_name=learner_name)
+        system_prompt = scenario_roleplay.build_prompt(
+            rp_ctx, learner_name=learner_name, completed_task_orders=_completed_orders
+        )
 
     log.info("Profile=%s, %d tasks", profile.value, len(sess_state.state.tasks))
 
@@ -1083,12 +1090,22 @@ async def entrypoint(ctx: JobContext) -> None:
     # ── Kickoff: AI speaks the opening line ──────────────────────────
     opening = sess_state.state.opening_line or "Hello!"
     if sess_state.resuming:
+        _done = sorted(sess_state.state.completed_task_orders)
+        _all = [t.task_order for t in sess_state.state.tasks]
+        _remaining = [o for o in _all if o not in set(_done)]
+        _done_str = ", ".join(f"Task {o}" for o in _done) if _done else "none yet"
+        _next_str = (
+            f"continue naturally toward Task {_remaining[0]}"
+            if _remaining
+            else "all tasks are done — wrap up warmly"
+        )
         kickoff_instructions = (
             f"The learner is RESUMING this roleplay. Stay in character as "
-            f"{sess_state.state.ai_persona!r}. Give a brief 1-sentence "
-            f"'welcome back' line and naturally continue the conversation. "
-            f"Do NOT re-introduce the scenario."
+            f"{sess_state.state.ai_persona!r}. Already completed: {_done_str}. "
+            f"Give a brief 1-sentence 'welcome back' line, then {_next_str}. "
+            f"Do NOT re-introduce the scenario and do NOT re-ask completed tasks."
         )
+        log.info("[kickoff] resume completed=%s remaining=%s", _done, _remaining)
     else:
         kickoff_instructions = (
             f"Start the roleplay NOW. Speak this opening line in character "

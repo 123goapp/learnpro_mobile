@@ -259,7 +259,13 @@ export class UserService {
       throw new InternalServerErrorException('Failed to upload avatar');
     }
 
-    const avatarUrl = `https://${this.bucket}.${this.configService.get<string>('DNS_RECORD_NAME')}/${key}`;
+    // Public URL: DNS_RECORD_NAME là CUSTOM DOMAIN ĐẦY ĐỦ đã bind vào bucket R2
+    // (vd `ai-learn-pro-r2.linaoi.com`) → object phục vụ tại
+    // `https://{DNS_RECORD_NAME}/{key}`. (Trước ghép `{bucket}.{DNS}` → sai khi
+    // DNS_RECORD_NAME đã là host đầy đủ; verify 2026-06-11: scheme {bucket}.{DNS}
+    // không resolve, scheme {DNS} trả 200.) ⚠️ PROD .env phải đặt DNS_RECORD_NAME
+    // = custom domain đầy đủ của bucket PROD.
+    const avatarUrl = `https://${this.configService.get<string>('DNS_RECORD_NAME')}/${key}`;
 
     // Update DB — chỉ update field cần thiết, không load toàn bộ entity
     try {
