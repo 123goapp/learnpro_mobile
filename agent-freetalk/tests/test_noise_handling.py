@@ -37,40 +37,54 @@ def test_dtln_import_is_guarded():
     assert "_DTLN_AVAILABLE" in AGENT_MAIN
 
 
-def test_noise_cancellation_wired_into_room_input():
-    assert "noise_cancellation=dtln.noise_suppression()" in AGENT_MAIN
-    rio_idx = AGENT_MAIN.index("room_input_options=RoomInputOptions(")
-    nc_idx = AGENT_MAIN.index("noise_cancellation=dtln.noise_suppression()")
-    assert nc_idx > rio_idx
+def test_noise_cancellation_removed_for_demo_parity():
+    """Đường A (2026-06-11): DTLN noise suppression REMOVED — it distorted the
+    speech signal → transcription errors. The Demo (pro_free_talk) runs with
+    NO noise cancellation. Lock it out so it doesn't get re-wired."""
+    assert "noise_cancellation=dtln.noise_suppression()" not in AGENT_MAIN
 
 
-# ── Layer B: VAD tightening ──────────────────────────────────────────
+# ── Đường A: VAD matches the Demo exactly ────────────────────────────
 
 
-def test_vad_activation_threshold_raised():
-    assert "activation_threshold=0.75" in AGENT_MAIN
-    assert "activation_threshold=0.7," not in AGENT_MAIN, "old 0.7 must be gone"
+def test_vad_is_env_tunable_noise_gate():
+    """Silero VAD reads from config (ENV-tunable) so the noise/accuracy
+    balance can be tuned with a restart (no rebuild). Demo's 0.42 was too
+    sensitive in noisy rooms; default raised to 0.6, min_speech 0.4."""
+    assert "activation_threshold=cfg.silero_activation_threshold" in AGENT_MAIN
+    assert "min_speech_duration=cfg.silero_min_speech_duration" in AGENT_MAIN
+    assert "min_silence_duration=cfg.silero_min_silence_duration" in AGENT_MAIN
+    # Hard-coded Demo value must be gone (now env-driven).
+    assert "activation_threshold=0.42" not in AGENT_MAIN
+    # Config defaults + env overrides present.
+    assert "silero_activation_threshold: float = 0.6" in CONFIG
+    assert 'os.environ.get("SILERO_ACTIVATION_THRESHOLD"' in CONFIG
+    assert 'os.environ.get("SILERO_MIN_SPEECH_S"' in CONFIG
+    assert 'os.environ.get("SILERO_MIN_SILENCE_S"' in CONFIG
 
 
-# ── Layer D: far-field / background-voice rejection at the STT itself ─
+# ── Đường A: STT stripped back toward the Demo's bare gpt-4o-transcribe ─
 
 
-def test_stt_uses_near_field_noise_reduction():
-    assert "noise_reduction_type=cfg.stt_noise_reduction" in AGENT_MAIN
-    assert 'stt_noise_reduction: str = "near_field"' in CONFIG
+def test_stt_no_near_field_noise_reduction():
+    """near_field made OpenAI suppress anything not at the mouth — the Demo
+    recognises at a distance precisely because it does NOT set this."""
+    assert "noise_reduction_type=cfg" not in AGENT_MAIN
 
 
-def test_stt_server_vad_threshold_raised():
-    assert 'turn_detection={' in AGENT_MAIN
-    assert '"type": "server_vad"' in AGENT_MAIN
-    assert '"threshold": cfg.stt_vad_threshold' in AGENT_MAIN
-    # default gate must be above the plugin's lax 0.5; 0.8 matches the
-    # value confirmed by 2026-06-01 far-field on-device tuning.
-    assert "stt_vad_threshold: float = 0.8" in CONFIG
+def test_stt_no_custom_server_vad_override():
+    """The custom server_vad turn_detection override is gone; the plugin
+    default decides commits (matches the Demo's bare STT)."""
+    assert '"type": "server_vad"' not in AGENT_MAIN
 
 
-def test_stt_vad_knobs_env_overridable():
-    """Must be tunable via .env (no rebuild) for on-device tuning."""
-    assert 'os.environ.get("STT_NOISE_REDUCTION"' in CONFIG
-    assert 'os.environ.get("STT_VAD_THRESHOLD"' in CONFIG
-    assert 'os.environ.get("STT_VAD_SILENCE_MS"' in CONFIG
+def test_stt_keeps_use_realtime_true():
+    """use_realtime=True is the ONE thing we cannot drop from the 1.4.3 Demo
+    — without it the 1.5.x plugin silently drops audio for gpt-4o-transcribe."""
+    assert "use_realtime=True" in AGENT_MAIN
+
+
+def test_no_multilingual_turn_detector():
+    """MultilingualModel EOU detector REMOVED — it clipped sentence tails.
+    The Demo uses plain VAD endpointing."""
+    assert 'session_kwargs["turn_detection"] = MultilingualModel()' not in AGENT_MAIN

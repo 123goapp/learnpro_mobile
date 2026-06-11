@@ -44,17 +44,23 @@ class AgentConfig:
     # spend tokens.
     summary_every_n_turns: int = 5
 
-    # Far-field / background-voice rejection (2026-06-01 hardening, ported
-    # from agent-learnpath / agent-roleplay). Under use_realtime=True the
-    # OpenAI Realtime server VAD — not agent-side Silero — decides what gets
-    # committed, so these knobs gate distant/quiet human speech.
-    #   near_field tells the model the mic is held close to the mouth so it
-    #   suppresses far-away speakers (the self-hosted stand-in for Cloud BVC).
-    #   vad_threshold raises the server VAD gate (0.5 default) so quiet/far
-    #   speech isn't committed; vad_silence_ms is the end-of-turn pause.
+    # Legacy server-VAD / noise-reduction knobs (UNUSED since Đường A
+    # 2026-06-11 — near_field + custom server_vad were removed because they
+    # degraded recognition). Kept only so old .env files don't break.
     stt_noise_reduction: str = "near_field"
     stt_vad_threshold: float = 0.8
     stt_vad_silence_ms: int = 600
+
+    # ── Silero VAD (agent-side) — the noise/sensitivity gate ─────────────
+    # Đường A matched the Demo (0.42 / 0.2 / 0.2) but that was TOO sensitive
+    # in noisy rooms (background taps/voices leaked in as fragment turns).
+    # Raise the activation threshold + min speech duration to reject noise
+    # without re-adding the accuracy-harmful near_field/DTLN. ENV-overridable
+    # (SILERO_ACTIVATION_THRESHOLD / SILERO_MIN_SPEECH_S / SILERO_MIN_SILENCE_S)
+    # so the noise/accuracy balance can be tuned with a restart, no rebuild.
+    silero_activation_threshold: float = 0.6
+    silero_min_speech_duration: float = 0.4
+    silero_min_silence_duration: float = 0.2
 
 
 def load_config() -> AgentConfig:
@@ -82,4 +88,13 @@ def load_config() -> AgentConfig:
         stt_noise_reduction=os.environ.get("STT_NOISE_REDUCTION", "near_field"),
         stt_vad_threshold=float(os.environ.get("STT_VAD_THRESHOLD", "0.8")),
         stt_vad_silence_ms=int(os.environ.get("STT_VAD_SILENCE_MS", "600")),
+        silero_activation_threshold=float(
+            os.environ.get("SILERO_ACTIVATION_THRESHOLD", "0.6")
+        ),
+        silero_min_speech_duration=float(
+            os.environ.get("SILERO_MIN_SPEECH_S", "0.4")
+        ),
+        silero_min_silence_duration=float(
+            os.environ.get("SILERO_MIN_SILENCE_S", "0.2")
+        ),
     )

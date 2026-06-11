@@ -21,16 +21,13 @@ import re
 def test_stt_uses_gpt4o_transcribe_with_detect_language(agent_main_source):
     assert "gpt-4o-transcribe" in agent_main_source
     assert "detect_language=True" in agent_main_source
-    # NOTE (2026-06-01, Option 2): a Whisper `prompt=` is sent again, but as a
-    # NON-CONVERSATIONAL English VOCABULARY LIST that anchors language toward
-    # English (global learners' target language) so short utterances stop
-    # transliterating to random scripts. The OLD bilingual GREETING prompt
-    # must stay out (it echoed as a phantom turn + matched real speech), but
-    # the new vocab-list prompt is paired with is_prompt_echo so its echo is
-    # dropped without false-dropping real speech.
-    assert "stt_prompt" in agent_main_source
-    assert "prompt=stt_prompt" in agent_main_source
-    assert "is_prompt_echo" in agent_main_source
+    assert "use_realtime=True" in agent_main_source
+    # Đường A (2026-06-11, Demo parity): the Whisper `prompt=` English vocab
+    # anchor + its is_prompt_echo filter were REMOVED — they mis-detected
+    # SHORT Vietnamese utterances (transliterated to Khmer/Portuguese/etc).
+    # Lock them out so they cannot return.
+    assert "prompt=stt_prompt" not in agent_main_source
+    assert "is_prompt_echo(" not in agent_main_source
     assert "Xin chào, bạn khỏe không?" not in agent_main_source
 
 

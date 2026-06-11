@@ -148,7 +148,6 @@ def _parse_metadata(raw: str | None) -> dict[str, Any]:
 from stt_hallucination import (  # noqa: E402
     _STT_HALLUCINATION_PATTERNS,
     is_likely_stt_hallucination,
-    is_prompt_echo,
 )
 
 
@@ -164,21 +163,18 @@ class _FilteredAgent(Agent):
     `stt_node` removes the echoed SpeechEvent *before* it reaches either
     path, so no bubble, no LLM reply, no persisted turn.
 
-    NOTE (2026-06-01, Option 2): a Whisper `prompt=` is sent again — but it
-    is now a NON-CONVERSATIONAL English VOCABULARY LIST (see entrypoint),
-    NOT the old greeting. It anchors language detection toward English so
-    short utterances stop transliterating into random scripts. Because a
-    learner never utters a comma-separated word list verbatim, `is_prompt_echo`
-    (min_words=6) safely drops Whisper's echo of that prompt without
-    false-dropping real speech. Both that and the static instructional-phrase
-    filter run here.
+    NOTE (2026-06-11, Đường A — Demo parity): the Whisper `prompt=` English
+    vocab anchor was REMOVED (it pulled SHORT Vietnamese utterances toward
+    English → transliterated to random scripts). With no prompt to echo, the
+    `is_prompt_echo` filter is no longer needed and was removed. Only the
+    static instructional-phrase filter (`is_likely_stt_hallucination`) runs
+    here as defence-in-depth.
     """
 
     async def stt_node(self, audio, model_settings):  # type: ignore[override]
         gen = Agent.default.stt_node(self, audio, model_settings)
         if gen is None:
             return
-        _prompt = getattr(self, "_stt_prompt", None)
         _drop_types = (
             stt.SpeechEventType.FINAL_TRANSCRIPT,
             stt.SpeechEventType.INTERIM_TRANSCRIPT,
@@ -189,13 +185,9 @@ class _FilteredAgent(Agent):
                 if getattr(ev, "type", None) in _drop_types:
                     alts = getattr(ev, "alternatives", None) or []
                     txt = (alts[0].text if alts else "") or ""
-                    # Drop static instructional-phrase echoes AND verbatim
-                    # echoes of the English-anchor vocab prompt (>=6 words).
-                    if txt and (
-                        is_likely_stt_hallucination(txt)
-                        or is_prompt_echo(txt, _prompt)
-                    ):
-                        log.info("[STT] dropping prompt-echo at stt_node: %r", txt)
+                    # Drop static instructional-phrase echoes only.
+                    if txt and is_likely_stt_hallucination(txt):
+                        log.info("[STT] dropping hallucination at stt_node: %r", txt)
                         continue
             except Exception as e:  # noqa: BLE001
                 log.warning("[STT] stt_node filter error: %s", e)
@@ -481,34 +473,6 @@ async def entrypoint(ctx: JobContext) -> None:
         context=context,
     )
 
-    # ── STT prompt — English language anchor ─────────────────────────
-    # NOTE (2026-06-01, Option 2): a Whisper `prompt=` is sent again, but it
-    # is now a NON-CONVERSATIONAL English VOCABULARY LIST, not a greeting.
-    #
-    # Why it came back: with NO prompt at all, gpt-4o-transcribe lost its
-    # language anchor and transliterated SHORT utterances into random
-    # scripts/languages ("I love music" → "Alaibub muzik"; Welsh/Japanese
-    # gibberish) for BOTH English and the learner's native speech. LINAOI
-    # serves GLOBAL learners so we cannot pin a single native language — but
-    # English is the universal TARGET language everyone is practising, so we
-    # anchor detection toward English. `detect_language=True` still lets a
-    # clear, long native-language sentence be detected correctly.
-    #
-    # Why a vocab list and not the old greeting: the old phantom-bubble bug
-    # came from the prompt being a natural phrase ("Hello, how are you
-    # today?") a real learner actually says — so is_prompt_echo could not
-    # tell a real turn from Whisper's echo. A comma-separated vocabulary
-    # list is something NO learner utters verbatim, so is_prompt_echo
-    # (min_words=6, wired in _FilteredAgent.stt_node + the observer below)
-    # drops the echo without false-dropping real speech.
-    stt_prompt = (
-        "English conversation practice vocabulary: hello, thanks, please, "
-        "yes, no, okay, today, tomorrow, morning, evening, music, travel, "
-        "weather, family, friend, food, coffee, water, work, school, "
-        "weekend, movie, book, study, practice, question, answer, happy, "
-        "tired, busy, money, time, city, country, language, English."
-    )
-
     # ── Build Agent ───────────────────────────────────────────────────
     # Same plugin stack as agent-roleplay (avoid drift):
     #   STT: gpt-4o-transcribe + detect_language + use_realtime=True
@@ -520,42 +484,30 @@ async def entrypoint(ctx: JobContext) -> None:
         stt=openai.STT(
             model="gpt-4o-transcribe",
             detect_language=True,
-            # English language anchor (see the stt_prompt note above) — a
-            # vocab list, NOT a greeting, so is_prompt_echo can drop its echo.
-            prompt=stt_prompt,
-            # CRITICAL — see the matching note in agent-roleplay/agent_main.py.
-            # livekit-plugins-openai 1.5.x defaults `use_realtime=False`
-            # which silently drops audio for gpt-4o-transcribe under our
-            # VAD pipeline. Pin True to use the WSS Realtime endpoint.
+            # CRITICAL — livekit-plugins-openai 1.5.x defaults
+            # `use_realtime=False` which silently drops audio for
+            # gpt-4o-transcribe under our VAD pipeline. Pin True to use the
+            # WSS Realtime endpoint. (This is the one thing we cannot match
+            # from the 1.4.3 Demo, which uses bare batch STT.)
             use_realtime=True,
-            # Far-field / background-voice rejection (self-hosted stand-in for
-            # LiveKit Cloud BVC, which we can't use on a self-hosted server).
-            # near_field => OpenAI assumes the mic is close to the mouth and
-            # suppresses far-away speakers. The server VAD threshold is raised
-            # from the 0.5 default + a longer end-of-turn silence so quiet /
-            # distant speech isn't committed as a learner turn. ENV-overridable
-            # (STT_NOISE_REDUCTION / STT_VAD_THRESHOLD / STT_VAD_SILENCE_MS) so
-            # we can tune without a rebuild.
-            noise_reduction_type=cfg.stt_noise_reduction,
-            turn_detection={
-                "type": "server_vad",
-                "threshold": cfg.stt_vad_threshold,
-                "prefix_padding_ms": 300,
-                "silence_duration_ms": cfg.stt_vad_silence_ms,
-            },
+            # NOTE (2026-06-11, Đường A — Demo parity): REMOVED the
+            # `prompt=` English anchor (mis-detected short Vietnamese),
+            # `noise_reduction_type=near_field` (suppressed speech unless the
+            # mic was at the mouth — Demo recognises at a distance without it),
+            # and the custom server_vad `turn_detection` override (let the
+            # plugin default decide so quiet/distant speech still commits).
         ),
         llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
         tts=_build_tts(context, cfg),
+        # Silero VAD — noise/sensitivity gate, ENV-tunable (see config.py).
+        # Demo used 0.42/0.2/0.2 (very sensitive); raised to reject room noise
+        # leaking in as fragment turns, without re-adding near_field/DTLN.
         vad=silero.VAD.load(
-            activation_threshold=0.7,
-            min_speech_duration=0.3,
-            min_silence_duration=0.8,
+            activation_threshold=cfg.silero_activation_threshold,
+            min_speech_duration=cfg.silero_min_speech_duration,
+            min_silence_duration=cfg.silero_min_silence_duration,
         ),
     )
-    # Expose the English-anchor prompt to _FilteredAgent.stt_node so it can
-    # drop Whisper's verbatim echo of it (is_prompt_echo) before it reaches
-    # the room / LLM.
-    agent._stt_prompt = stt_prompt  # type: ignore[attr-defined]
 
     # ── Session knobs ─────────────────────────────────────────────────
     tts_transforms: list[Any] = ["filter_markdown", "filter_emoji"]
@@ -570,13 +522,11 @@ async def entrypoint(ctx: JobContext) -> None:
         user_away_timeout=1800.0,
         tts_text_transforms=tts_transforms,
     )
-    if _TURN_DETECTOR_AVAILABLE:
-        try:
-            session_kwargs["turn_detection"] = MultilingualModel()
-            log.info("Turn detector enabled (MultilingualModel)")
-        except Exception as e:  # noqa: BLE001
-            log.warning("Turn detector init failed: %s", e)
-
+    # NOTE (2026-06-11, Đường A — Demo parity): the MultilingualModel turn
+    # detector was REMOVED. The Demo (pro_free_talk) uses plain Silero-VAD
+    # endpointing with no turn-detector model; the EOU model could end a turn
+    # early and clip the tail of a sentence (→ garbled transcript). Falling
+    # back to VAD endpointing (min_endpointing_delay below) matches the Demo.
     session = AgentSession(**session_kwargs)
 
     # ── Keyboard input via built-in `text_input_cb` ──────────────────
@@ -615,11 +565,10 @@ async def entrypoint(ctx: JobContext) -> None:
             audio_enabled=True,
             text_input_cb=_on_text_input,
             close_on_disconnect=False,
-            # DTLN in-process noise suppression (self-hosted stand-in for
-            # LiveKit Cloud BVC). Removes non-speech background noise before
-            # STT; far HUMAN speech is still gated by the near_field +
-            # server-VAD knobs on openai.STT above.
-            noise_cancellation=dtln.noise_suppression() if _DTLN_AVAILABLE else None,
+            # NOTE (2026-06-11, Đường A — Demo parity): DTLN noise suppression
+            # REMOVED. It can distort the speech signal (→ transcription
+            # errors); the Demo runs with no noise cancellation and the user
+            # accepts a little background noise in exchange for accuracy.
         ),
         room_output_options=RoomOutputOptions(
             transcription_enabled=True,
@@ -714,11 +663,11 @@ async def entrypoint(ctx: JobContext) -> None:
         lang = (getattr(ev, "language", "") or "").lower()
 
         # Defense-in-depth observer (stt_node already drops upstream): static
-        # instructional-phrase echoes + verbatim echoes of the English-anchor
-        # vocab prompt (is_prompt_echo, >=6 words — real speech never matches).
-        if is_likely_stt_hallucination(text) or is_prompt_echo(text, stt_prompt):
+        # instructional-phrase echoes only (the English-anchor prompt + its
+        # is_prompt_echo filter were removed in Đường A — 2026-06-11).
+        if is_likely_stt_hallucination(text):
             log.warning(
-                "[STT] dropping likely prompt-echo hallucination: %r",
+                "[STT] dropping likely hallucination: %r",
                 text[:80],
             )
             return
