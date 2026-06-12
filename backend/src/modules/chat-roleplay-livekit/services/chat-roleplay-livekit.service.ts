@@ -107,8 +107,47 @@ export class ChatRoleplayLivekitService {
       take: limit,
     });
 
+    // FE đọc `data.first` để suy trạng thái HOÀN THÀNH TASK của roleplay
+    // (RoleplayDetailViewModel + LessonDetailViewModel: `data.first.tasks` /
+    // `.completionStatus`). Một (userId, roleplayId) có thể có NHIỀU history row:
+    // 1 row in-progress rỗng bị bỏ dở (tasks=[], cs=false) + 1 row đã hoàn thành
+    // (tasks={1,2,3}, cs=true) — và data cũ còn bị CHIA task qua nhiều row. Code
+    // cũ `order createdAt DESC` rồi `.reverse()` → `.first` = row CŨ NHẤT (hay
+    // trúng row rỗng) → tile hiện 0%/chưa-Done dù row hoàn thành tồn tại.
+    // Áp HIGH-WATER-MARK (cùng triết lý getProgress/getAllDataRoleplay §6
+    // 2026-06-11): đưa snapshot tiến độ CAO NHẤT lên `.first`.
+    const ordered = [...data].sort((a, b) => {
+      const sa = a.completionStatus === true ? 1 : 0;
+      const sb = b.completionStatus === true ? 1 : 0;
+      if (sa !== sb) return sb - sa;
+      const pa = a.completionPercentage ?? 0;
+      const pb = b.completionPercentage ?? 0;
+      if (pa !== pb) return pb - pa;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+
+    // Gộp UNION các task-order đã hoàn thành qua MỌI row (trong trang) vào row
+    // dẫn đầu để legacy split-task (task rải nhiều row) vẫn báo đủ; non-destructive
+    // cho trường hợp 1 row thường (đã giữ id/createdAt qua spread).
+    if (lessonId && ordered.length > 0) {
+      const unionTasks = Array.from(
+        new Set(ordered.flatMap((h) => h.tasks ?? [])),
+      ).sort((x, y) => x - y);
+      const anyCompleted = ordered.some((h) => h.completionStatus === true);
+      const maxPct = ordered.reduce(
+        (m, h) => Math.max(m, h.completionPercentage ?? 0),
+        0,
+      );
+      ordered[0] = {
+        ...ordered[0],
+        tasks: unionTasks,
+        completionStatus: anyCompleted ? true : ordered[0].completionStatus,
+        completionPercentage: maxPct,
+      } as HistoryRoleplayLivekit;
+    }
+
     return {
-      data: data.reverse(),
+      data: ordered,
       meta: {
         total,
         page,

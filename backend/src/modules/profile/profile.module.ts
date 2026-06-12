@@ -17,6 +17,7 @@ import { LearningLesson } from '@modules/learning/entities/lesson.entity';
 import { ProgressSpeak } from '@modules/speaks/entities/progress-speak.entity';
 import { HistoryRoleplayLivekit } from '@modules/role-play-livekit/entities/history-roleplay-livekit.entity';
 import { SupportChatModule } from '@modules/support-chat/support-chat.module';
+import { Survey } from '@modules/survey/entities/survey.entity';
 
 @Module({
   imports: [
@@ -30,6 +31,7 @@ import { SupportChatModule } from '@modules/support-chat/support-chat.module';
       UserProgressHistory,
       ProgressSpeak,
       HistoryRoleplayLivekit,
+      Survey,
     ]),
     EvaluationModule,
     RankModule,

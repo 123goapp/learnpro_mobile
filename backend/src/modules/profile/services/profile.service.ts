@@ -44,10 +44,12 @@ import { QueryProfileDto } from '../dtos/query-profile.dto';
 import { UpdateProfilePreferencesDto } from '../dtos/update-profile-preferences.dto';
 import { UpdateProfileDto } from '../dtos/update-profile.dto';
 import { Profile } from '../entities/profile.entity';
+import { Survey } from '@modules/survey/entities/survey.entity';
 @Injectable()
 export class ProfileService {
   constructor(
     @InjectRepository(Profile) private readonly profileRepository: Repository<Profile>,
+    @InjectRepository(Survey) private readonly surveyRepository: Repository<Survey>,
     @InjectRepository(User) private readonly userRepository: Repository<User>,
     @InjectRepository(UserStreak) private readonly streakRepository: Repository<UserStreak>,
     @InjectRepository(LessonHistorySummary)
@@ -436,27 +438,49 @@ export class ProfileService {
     const { userId } = query;
     const cacheKey = CacheKeyRegistry.progressEvaluation(userId);
     return this.cacheService.remember(cacheKey, CacheTtlRegistry.evaluationHistory(), async () => {
-      const [scores, week, month, sixMonths, streak, ranks, finishedLessons] = await Promise.all([
-        this.findByUserId(userId),
-        this.progressEvaluation.getWeeklyProgress(userId),
-        this.progressEvaluation.getMonthlyProgress(userId),
-        this.progressEvaluation.getSixMonthsProgress(userId),
-        this.streakService.getStreakInfo(userId),
-        this.rankService.getRankInfo(userId).catch(() => null),
-        this.countFinishedLessons(userId),
-      ]);
+      const [scores, week, month, sixMonths, streak, ranks, finishedLessons, survey, userRow] =
+        await Promise.all([
+          this.findByUserId(userId),
+          this.progressEvaluation.getWeeklyProgress(userId),
+          this.progressEvaluation.getMonthlyProgress(userId),
+          this.progressEvaluation.getSixMonthsProgress(userId),
+          this.streakService.getStreakInfo(userId),
+          this.rankService.getRankInfo(userId).catch(() => null),
+          this.countFinishedLessons(userId),
+          // Bug 2026-06-12: mục tiêu THỜI GIAN học trong survey để coach so nhịp.
+          this.surveyRepository.findOne({ where: { userId } }).catch(() => null),
+          // Bug 2026-06-12: nativeLanguage để viết prediction bằng tiếng mẹ đẻ.
+          this.userRepository.findOne({ where: { id: userId } }).catch(() => null),
+        ]);
 
       const profile = scores.data.profile;
       const evaluation = scores.data.evaluation;
+      // Bug 2026-06-12: tiếng mẹ đẻ nằm trên PROFILE (`profiles.native_language`,
+      // vd "Vietnamese (Tiếng Việt)") — KHÔNG phải `users.native_language` (thường
+      // RỖNG → trước đây fallback English). Ưu tiên profile, fallback user.
+      const nativeLanguage =
+        (profile as { nativeLanguage?: string | null })?.nativeLanguage ??
+        userRow?.nativeLanguage ??
+        null;
       const currentLevel =
         (profile as Profile).currentLevel ?? evaluation.currentLevel ?? profile.level;
       const nextLevel = this.getNextLevel(currentLevel);
 
-      const prompt = this.buildPredictionPrompt({
+      const skills = Array.isArray(evaluation.averageSkillScores)
+        ? (evaluation.averageSkillScores as Array<{ skill: string; score: number }>)
+        : [];
+      // Yêu cầu 2026-06-12 (3): "chưa học gì" → KHÔNG nhận xét, chỉ định hướng bài học.
+      const hasLearned =
+        Number(finishedLessons ?? 0) > 0 ||
+        Number(evaluation.totalScoreCurrent ?? 0) > 0 ||
+        Number(evaluation.progresLevel ?? 0) > 0;
+      // Yêu cầu (2): bài LearnPath CỤ THỂ tiếp theo để giữ lịch trình.
+      const nextLesson = await this.getNextLearnPathLesson(userId, currentLevel).catch(() => null);
+
+      const promptArgs = {
         profile,
         overview: { coins: profile.balance ?? 0, streakDays: streak.streakDays, rank: ranks },
         stats: [
-          // user.time lưu GIÂY → đổi ra GIỜ
           { key: 'time', label: 'Time', value: Math.round(Number(profile.time ?? 0) / 3600), unit: 'h' },
           { key: 'finishedLessons', label: 'Finished lesson', value: finishedLessons, unit: '' },
           {
@@ -466,6 +490,17 @@ export class ProfileService {
             unit: '%',
           },
         ],
+        currentLevelLabel: mapLevelToDescription(currentLevel),
+        levelProgressPercent: Number(evaluation.progresLevel ?? 0),
+        levelSkills: skills,
+        surveyGoal: {
+          timePractice: survey?.timePractice ?? null,
+          practiceDaily: survey?.practiceDaily ?? null,
+          achievement: survey?.achievement ?? [],
+        },
+        nativeLanguage,
+        hasLearned,
+        nextLesson: nextLesson ? { title: nextLesson.title } : null,
         progressPath: {
           goal: 90,
           evaluations: [
@@ -479,12 +514,40 @@ export class ProfileService {
           longestStreak: streak.longestStreak,
           streakFreezeRemaining: streak.streakFreezeRemaining,
         },
-      });
+      };
 
-      const prediction = await this.openAIService.callPrompt(prompt);
-      if (prediction) {
+      // Yêu cầu (4): nếu DỮ LIỆU HỌC chưa đổi → KHÔNG gọi LLM, giữ nhận xét cũ.
+      // Signature gói mọi input ảnh hưởng nội dung; lưu Redis (không cần migration).
+      const signature = JSON.stringify({
+        fl: Number(finishedLessons ?? 0),
+        ts: Math.round(Number(evaluation.totalScoreCurrent ?? 0)),
+        lp: Math.round(Number(evaluation.progresLevel ?? 0)),
+        sk: skills.map((s) => Math.round(Number(s.score ?? 0))),
+        lv: Number(currentLevel),
+        st: Number(streak.streakDays ?? 0),
+        hl: hasLearned,
+        nl: nextLesson?.id ?? null,
+        ng: nativeLanguage ?? '',
+        tp: survey?.timePractice ?? '',
+        pd: survey?.practiceDaily ?? '',
+      });
+      const sigKey = `prediction_sig:${userId}`;
+      const prevSig = await this.cacheService.get<string>(sigKey).catch(() => null);
+
+      let prediction = profile.prediction ?? null;
+      if (!prediction || prevSig !== signature) {
+        const generated = await this.openAIService.callPrompt(
+          this.buildPredictionPrompt(promptArgs),
+        );
+        if (generated) {
+          prediction = generated;
+          profile.prediction = generated;
+          await this.profileRepository.update({ userId }, { prediction: generated });
+          await this.cacheService.set(sigKey, signature, 60 * 60 * 24 * 30).catch(() => undefined);
+        }
+      } else {
+        // Data học không đổi → tái dùng nhận xét đã lưu, tiết kiệm LLM.
         profile.prediction = prediction;
-        await this.profileRepository.update({ userId }, { prediction });
       }
       return {
         success: true,
@@ -578,6 +641,34 @@ export class ProfileService {
     };
   }
 
+  /**
+   * Yêu cầu 2026-06-12: bài LearnPath CỤ THỂ tiếp theo của user trong level hiện
+   * tại (để prediction gợi ý "hôm nay học bài X"). = bài đầu tiên theo `order`
+   * mà tab Học tập (user_progress_history) CHƯA hoàn thành. Hết bài → null.
+   */
+  private async getNextLearnPathLesson(
+    userId: string,
+    level: Level,
+  ): Promise<{ id: number; title: string } | null> {
+    const lessons = await this.learningLessonRepository.find({
+      where: { level: Number(level) },
+      order: { order: 'ASC' },
+      select: ['id', 'title', 'order'],
+    });
+    if (!lessons.length) return null;
+
+    const doneRows = await this.userProgressHistoryRepository
+      .createQueryBuilder('uph')
+      .select('DISTINCT uph.lessonId', 'lessonId')
+      .where('uph.userId = :userId', { userId })
+      .andWhere('uph.completionStatus = :status', { status: true })
+      .getRawMany<{ lessonId: number }>();
+    const done = new Set(doneRows.map((r) => Number(r.lessonId)));
+
+    const next = lessons.find((l) => !done.has(l.id));
+    return next ? { id: next.id, title: next.title } : null;
+  }
+
   buildPredictionPrompt(data: {
     profile: { name: string; level: Level };
     overview: { coins: number; streakDays: number; rank: any };
@@ -588,45 +679,122 @@ export class ProfileService {
       longestStreak: number;
       streakFreezeRemaining: number;
     };
+    // Bug 2026-06-12: coach theo LEVEL hiện tại + mục tiêu thời gian survey.
+    currentLevelLabel?: string;
+    levelProgressPercent?: number;
+    levelSkills?: Array<{ skill: string; score: number }>;
+    surveyGoal?: {
+      timePractice?: string | null;
+      practiceDaily?: string | null;
+      achievement?: string[];
+    };
+    nativeLanguage?: string | null;
+    // Yêu cầu 2026-06-12: chưa học gì → chỉ định hướng; gợi ý bài CỤ THỂ hôm nay.
+    hasLearned?: boolean;
+    nextLesson?: { title: string } | null;
   }): string {
-    const { profile, overview, stats, progressPath, streak } = data;
+    const { profile, overview, stats, streak } = data;
 
     const timeStat = stats.find((s) => s.key === 'time');
     const lessonStat = stats.find((s) => s.key === 'finishedLessons');
     const levelStat = stats.find((s) => s.key === 'levelProgress');
 
-    const progressLines = progressPath.evaluations
-      .map((e) => `- ${e.type}: ${JSON.stringify(e.progress)}`)
-      .join('\n');
+    const levelLabel = data.currentLevelLabel ?? String(profile.level);
+    const levelPct = Math.round(Number(data.levelProgressPercent ?? levelStat?.value ?? 0));
+
+    // Điểm skill per-level → mạnh/yếu nhất.
+    const skills = (data.levelSkills ?? []).filter((s) => s && typeof s.score === 'number');
+    const skillLines = skills.length
+      ? skills.map((s) => `- ${s.skill}: ${Math.round(s.score)}/100`).join('\n')
+      : '- (no skill data yet)';
+    const sorted = [...skills].sort((a, b) => a.score - b.score);
+    const weakest = sorted[0]?.skill ?? null;
+    const strongest = sorted[sorted.length - 1]?.skill ?? null;
+
+    // Map kỹ năng yếu → TÍNH NĂNG nên luyện hôm nay.
+    const featureBySkill: Record<string, string> = {
+      vocabulary: 'LearnPath (Học tập)',
+      grammar: 'LearnPath (Học tập)',
+      pronunciation: 'Speak (Nói)',
+      fluency: 'Speak (Nói) or RolePlay (Nhập vai)',
+      communication: 'RolePlay (Nhập vai) or Freetalk',
+    };
+    const suggestedFeature = weakest ? (featureBySkill[weakest] ?? 'RolePlay (Nhập vai)') : null;
+
+    // Mục tiêu THỜI GIAN từ survey.
+    const g = data.surveyGoal ?? {};
+    const goalLine =
+      g.timePractice || g.practiceDaily
+        ? `- Time goal: ${[g.practiceDaily, g.timePractice].filter(Boolean).join(', ')}`
+        : '- Time goal: not provided';
+
+    const langLine = data.nativeLanguage
+      ? `Write the ENTIRE note in the learner's native language: ${data.nativeLanguage}. Do NOT use English (feature names like LearnPath/RolePlay/Speak/Freetalk and level codes like A1 may stay as-is).`
+      : `Write the note in English.`;
+
+    const nextLessonName = data.nextLesson?.title ?? null;
+
+    // NHÁNH 1 — chưa học gì: KHÔNG nhận xét, chỉ định hướng bài học hôm nay.
+    if (data.hasLearned === false) {
+      const todayLine = nextLessonName
+        ? `Tell them to start TODAY with this specific lesson: "${nextLessonName}" in LearnPath (Học tập).`
+        : `Tell them to start TODAY with the first lesson in LearnPath (Học tập).`;
+      return `
+You are an English learning coach AI. This learner has NOT completed any lesson yet.
+
+HARD CONSTRAINTS:
+- ${langLine}
+- DO NOT evaluate, critique, or comment on performance/skills (there is no data yet).
+- ONLY give a warm, motivating nudge with a concrete action for TODAY. ${todayLine}
+- At most 100 words. One short paragraph. No bullet points, no markdown.
+
+Learner:
+- Name: ${profile.name}
+- Current Level: ${levelLabel}
+- Time goal: ${[g.practiceDaily, g.timePractice].filter(Boolean).join(', ') || 'not provided'}
+
+Write a 1–3 sentence encouraging note that points them to today's lesson. ${data.nativeLanguage ? `Write in ${data.nativeLanguage}.` : ''}
+`.trim();
+    }
+
+    // NHÁNH 2 — đã học: nhận xét + GỢI Ý BÀI CỤ THỂ HÔM NAY.
+    const todayAction = nextLessonName
+      ? `do the next LearnPath lesson "${nextLessonName}" (stay on schedule), OR practice ${suggestedFeature ?? 'RolePlay (Nhập vai)'} to improve their weakest skill (${weakest ?? 'n/a'})`
+      : `practice ${suggestedFeature ?? 'RolePlay (Nhập vai)'} to improve their weakest skill (${weakest ?? 'n/a'})`;
 
     return `
-You are an English learning coach AI. Based on the learner's data below, write a SHORT, PERSONALIZED, and ENCOURAGING prediction (2–4 sentences) about their learning trajectory.
+You are an English learning coach AI. Write a PERSONALIZED, ENCOURAGING progress note addressed to the learner by name.
 
-Focus on:
-1. Their strongest and weakest skills
-2. Streak consistency and habit
-3. Level progress momentum
-4. One concrete actionable suggestion
+HARD CONSTRAINTS:
+- ${langLine}
+- At most 100 words. One short paragraph (or two). No bullet points, no markdown.
+- MUST end with a clear "today" recommendation naming a SPECIFIC lesson or feature.
+
+Cover, concisely:
+1. CURRENT LEVEL completion progress (${levelLabel}: ${levelPct}% complete).
+2. Strongest skill (${strongest ?? 'n/a'}) and the weakest to prioritize (${weakest ?? 'n/a'}).
+3. Whether their pace/streak is on track for their time goal to finish ${levelLabel}.
+4. TODAY'S ACTION — recommend they ${todayAction}.
 
 Learner Profile:
 - Name: ${profile.name}
-- Current Level: ${profile.level}
-- Rank: ${overview.rank ? `${overview.rank.title}, position #${overview.rank.position}/${overview.rank.totalUsers} (top ${overview.rank.percentile}%)` : 'Not ranked'}
+- Current Level: ${levelLabel} (${levelPct}% complete)
+- Rank: ${overview.rank ? `#${overview.rank.position}/${overview.rank.totalUsers}` : 'Not ranked'}
 
-Activity Stats:
+Per-skill scores at this level (0–100):
+${skillLines}
+
+Activity:
 - Total study time: ${timeStat?.value ?? 0}h
 - Lessons completed: ${lessonStat?.value ?? 0}
-- Level progress: ${levelStat?.label} — ${levelStat?.value ?? 0}%
+- Current streak: ${streak.currentStreak} days (longest ${streak.longestStreak})
 
-Streak:
-- Current streak: ${streak.currentStreak} days
-- Longest streak: ${streak.longestStreak} days
-- Freeze tokens remaining: ${streak.streakFreezeRemaining}
+Goal & next lesson:
+${goalLine}
+- Next LearnPath lesson: ${nextLessonName ?? '(level complete or none)'}
+- Weakest skill → practice in: ${suggestedFeature ?? 'n/a'}
 
-Progress Trends:
-${progressLines}
-
-Write the prediction in English. Be specific, warm, and motivating. Do NOT use bullet points — write in natural paragraph form.
+Tone: warm, specific, motivating. ${data.nativeLanguage ? `Write in ${data.nativeLanguage}.` : ''} STRICT: at most 100 words.
 `.trim();
   }
 

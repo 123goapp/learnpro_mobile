@@ -132,6 +132,13 @@ export class Roleplay {
   @Column({ name: 'time_silient_learn', type: 'varchar', nullable: true })
   timeSilientLearn: string;
 
+  // Thời lượng dự kiến của phiên roleplay (PHÚT) — khớp cột "Duration (min)" trong
+  // file học liệu. Cột DB `duration` đã có data đúng nhưng entity TRƯỚC ĐÂY không
+  // map → `...roleplay` spread không kèm → API không trả → FE không hiển thị được.
+  // Thêm mapping (additive) để getAllDataRoleplay/getLessonDetail expose ra app.
+  @Column({ nullable: true })
+  duration: number;
+
   // ---------- RELATIONS ----------
 
   @Column({ nullable: true })
