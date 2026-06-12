@@ -917,23 +917,31 @@ Tone: warm, specific, motivating. ${data.nativeLanguage ? `Write in ${data.nativ
     }
 
     const previousLevel = profile.level;
-    const previousCurrentLevel = profile.currentLevel ?? profile.level;
-    let changed = false;
 
-    if (profile.currentLevel !== level) {
-      profile.currentLevel = level;
-      changed = true;
+    // 2026-06-12: ĐỒNG BỘ level ↔ currentLevel khi AUTO qua level.
+    // Hàm này chỉ được gọi SAU gate điều kiện (progresLevel>=100 && %bài>=100)
+    // trong evaluation.service → set CẢ `level` LẪN `currentLevel` = mappedLevel
+    // để lộ trình bài học + Home tự nâng theo (không chỉ currentLevel như cũ).
+    // CHỈ NÂNG LÊN (không tự tụt): bỏ qua nếu level đạt được không cao hơn hiện tại.
+    const baseLevel = Number(profile.level ?? profile.currentLevel ?? Level.A1);
+    const target = Number(level);
+    if (!Number.isFinite(target) || target <= baseLevel) {
+      return {
+        levelChanged: false,
+        currentLevel: profile.currentLevel ?? profile.level,
+        previousLevel,
+      };
     }
 
-    if (changed) {
-      const data = await this.profileRepository.save(profile);
-      await this.cacheInvalidation.invalidateProfile(data.id, userId);
-      await this.cacheInvalidation.invalidateUserAggregates(userId);
-    }
+    profile.level = level;
+    profile.currentLevel = level;
+    const data = await this.profileRepository.save(profile);
+    await this.cacheInvalidation.invalidateProfile(data.id, userId);
+    await this.cacheInvalidation.invalidateUserAggregates(userId);
 
     return {
-      levelChanged: previousCurrentLevel !== profile.currentLevel,
-      currentLevel: profile.currentLevel ?? profile.level,
+      levelChanged: true,
+      currentLevel: profile.level,
       previousLevel,
     };
   }
