@@ -745,19 +745,28 @@ export function calculateOverallScore(input: {
 //đồng bộ với tinh thần §6.2 ("không tính 0 cho nguồn thiếu") và §9.2 ("skill = 0
 //do chưa có nguồn"). Nhờ vậy user mới chỉ luyện 1 phần không bị tổng điểm tụt
 //oan. Khi đủ cả 5 dimension > 0, công thức rút về đúng §6.5.
-export function calculateOverallFromDimensions(dims: {
-  pronunciation?: number;
-  fluency?: number;
-  vocabulary?: number;
-  grammar?: number;
-  communication?: number;
-}): number {
+export function calculateOverallFromDimensions(
+  dims: {
+    pronunciation?: number;
+    fluency?: number;
+    vocabulary?: number;
+    grammar?: number;
+    communication?: number;
+  },
+  opts?: { countZeroAsScore?: boolean },
+): number {
+  // 2026-06-12: `countZeroAsScore=true` → skill = 0 ĐƯỢC TÍNH (không loại như
+  // missing) → kỹ năng CHƯA HỌC kéo tổng XUỐNG (phản ánh thật). Dùng cho điểm
+  // tổng PER-LEVEL hiển thị ở Home: vd vocab/grammar coverage = 0 (chưa học) thì
+  // tổng phải thấp, KHÔNG để pron/flu cao làm "điểm tổng ảo". Mặc định giữ
+  // missingIfZero (hành vi cũ) cho các nơi khác.
+  const missingIfZero = !opts?.countZeroAsScore;
   return normalizeWeighted([
-    { value: dims.pronunciation, weight: 0.25, missingIfZero: true },
-    { value: dims.fluency, weight: 0.25, missingIfZero: true },
-    { value: dims.vocabulary, weight: 0.2, missingIfZero: true },
-    { value: dims.grammar, weight: 0.2, missingIfZero: true },
-    { value: dims.communication, weight: 0.1, missingIfZero: true },
+    { value: dims.pronunciation, weight: 0.25, missingIfZero },
+    { value: dims.fluency, weight: 0.25, missingIfZero },
+    { value: dims.vocabulary, weight: 0.2, missingIfZero },
+    { value: dims.grammar, weight: 0.2, missingIfZero },
+    { value: dims.communication, weight: 0.1, missingIfZero },
   ]);
 }
 

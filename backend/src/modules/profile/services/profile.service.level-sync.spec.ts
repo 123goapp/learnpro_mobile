@@ -26,15 +26,19 @@ describe('ProfileService — đồng bộ level ↔ currentLevel', () => {
   describe('AUTO qua level (updateProfileLevelIfNeeded)', () => {
     const fn = block('async updateProfileLevelIfNeeded');
 
-    it('set CẢ level LẪN currentLevel = mappedLevel (không chỉ currentLevel)', () => {
-      expect(fn).toContain('profile.level = level;');
-      expect(fn).toContain('profile.currentLevel = level;');
+    it('set CẢ level LẪN currentLevel (không chỉ currentLevel)', () => {
+      expect(fn).toContain('profile.level = nextLevel;');
+      expect(fn).toContain('profile.currentLevel = nextLevel;');
     });
 
     it('CHỈ nâng LÊN — bỏ qua khi level đạt được <= level hiện tại', () => {
       expect(fn).toContain('target <= baseLevel');
       // base lấy từ level hiện tại (ưu tiên level, fallback currentLevel)
       expect(fn).toMatch(/baseLevel\s*=\s*Number\(profile\.level\s*\?\?\s*profile\.currentLevel/);
+    });
+
+    it('giới hạn +1 level/lần (không nhảy cóc): target = min(level, baseLevel + 1)', () => {
+      expect(fn).toMatch(/Math\.min\(\s*Number\(level\)\s*,\s*baseLevel\s*\+\s*1\s*\)/);
     });
 
     it('có invalidate cache profile + user aggregates khi đổi', () => {

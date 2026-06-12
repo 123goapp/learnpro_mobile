@@ -1592,14 +1592,20 @@ Output: Markdown text only, no extra formatting beyond bold.
     const communication = num(r.communication);
     const vocabulary = Number(coverage.vocabAccuracy ?? 0);
     const grammar = Number(coverage.grammarTab1Score ?? 0);
+    // 2026-06-12: total PER-LEVEL (hiển thị Home) TÍNH CẢ skill=0 (countZeroAsScore)
+    // → kỹ năng CHƯA HỌC (vd vocab/grammar coverage=0) KÉO tổng xuống, phản ánh thật
+    // (tránh "điểm tổng ảo" cao do pron/flu cao mà vocab/grammar=0 bị loại).
     const totalScoreCurrent = Math.round(
-      calculateOverallFromDimensions({
-        pronunciation,
-        fluency,
-        vocabulary,
-        grammar,
-        communication,
-      }),
+      calculateOverallFromDimensions(
+        {
+          pronunciation,
+          fluency,
+          vocabulary,
+          grammar,
+          communication,
+        },
+        { countZeroAsScore: true },
+      ),
     );
     return {
       currentLevel: level,
@@ -1661,7 +1667,8 @@ Output: Markdown text only, no extra formatting beyond bold.
     const scorePercent = this.clampPercent(
       (params.totalScoreCurrent / this.getLevelMaxScore(params.currentLevel)) * 100,
     );
-    return this.clampPercent(scorePercent * 0.5 + params.learningCompletionPercent * 0.5);
+    // 2026-06-12: 80% bài (tịnh tiến) + 20% điểm (đồng bộ display progresLevel).
+    return this.clampPercent(params.learningCompletionPercent * 0.8 + scorePercent * 0.2);
   }
 
   /**
@@ -2199,6 +2206,13 @@ Output: Markdown text only, no extra formatting beyond bold.
 
     const saved = await this.evalutionHistoryService.saveUserSummary(summary);
 
+    // 2026-06-12: ĐIỂM vừa recompute → PHẢI invalidate cache Home (`profileByUser`,
+    // điểm Skill đọc qua findByUserId) + Tiến trình (`progressEvaluation`). TRƯỚC ĐÂY
+    // chỉ invalidate khi ĐỔI LEVEL (updateProfileLevelIfNeeded) → học bài mới điểm
+    // tăng trong DB nhưng Home đọc cache cũ → "điểm không đổi". Giờ invalidate MỖI
+    // lần điểm đổi. (invalidateUserAggregates xoá cả profileByUser + progressEvaluation.)
+    await this.cacheInvalidation.invalidateUserAggregates(userId).catch(() => undefined);
+
     const userRepo = this.dataSource.getRepository(User);
     const rewardUser = await userRepo.findOne({ where: { id: userId } });
     if (
@@ -2232,32 +2246,56 @@ Output: Markdown text only, no extra formatting beyond bold.
       userId,
       activeLearningLevel,
     );
-    const progressLevel = this.calculateLevelProgressPercent({
-      totalScoreCurrent: overallScore,
-      currentLevel: activeLearningLevel,
-      learningCompletionPercent: learningProgress.percent,
-    });
+    // 2026-06-12: GATE auto qua level — dùng ĐÚNG điểm PER-LEVEL (getLevelScopedSnapshot,
+    // qua getEvaluationSnapshot(userId, level)) = ĐÚNG cái App Home hiển thị (vocab/grammar
+    // = ĐỘ PHỦ của level; pron/flu/comm = avg chất lượng per-level). KHÔNG dùng dims GLOBAL
+    // (user_evaluation_summaries) nữa — nếu không "sàn kỹ năng" check sai nguồn (vd BachSky
+    // global vocab=74 nhưng per-level coverage=0 vì chưa học bài A1 nào).
+    //  (#1+#2) SÀN TỪNG KỸ NĂNG per-level: mọi skill >= ratio×levelMax → chưa học vocab →
+    //          coverage 0 → bị chặn (không skip kỹ năng; skill mạnh không gánh skill yếu).
+    //  (#4) bài mềm: %bài >= LEVEL_UP_LESSON_PERCENT (default 90).
+    //  (#5) điểm sang band kế: mappingLevel(per-level total) > currentLevel (bỏ vùng-chết biên).
+    //  (#3) +1 level/lần nằm trong updateProfileLevelIfNeeded.
+    const LEVEL_UP_LESSON_PERCENT = Number(process.env.LEVEL_UP_LESSON_PERCENT ?? 90);
+    const LEVEL_UP_MIN_SKILL_RATIO = Number(process.env.LEVEL_UP_MIN_SKILL_RATIO ?? 0.6);
+    const levelSnapshot: any = await this.getEvaluationSnapshot(userId, activeLearningLevel);
+    const perLevelSkills: Array<{ skill: string; score: number }> = Array.isArray(
+      levelSnapshot?.averageSkillScores,
+    )
+      ? levelSnapshot.averageSkillScores
+      : [];
+    const perLevelTotal = Number(levelSnapshot?.totalScoreCurrent ?? 0);
+    const perLevelMapped = mappingLevel(perLevelTotal);
+    const minSkillFloor = this.getLevelMaxScore(activeLearningLevel) * LEVEL_UP_MIN_SKILL_RATIO;
+    const skillsAtFloor =
+      perLevelSkills.length >= 5 &&
+      perLevelSkills.every((s) => Number(s?.score ?? 0) >= minSkillFloor);
+    const scoreReachesNextBand = Number(perLevelMapped) > Number(activeLearningLevel);
 
-    if (progressLevel < 100 || learningProgress.percent < 100) {
+    if (
+      !scoreReachesNextBand ||
+      learningProgress.percent < LEVEL_UP_LESSON_PERCENT ||
+      !skillsAtFloor
+    ) {
       return { summary: saved, levelChanged: false };
     }
 
     const levelUpdate = await this.profileLevelService.updateProfileLevelIfNeeded(
       userId,
-      mappedLevel,
+      perLevelMapped,
     );
 
     if (!levelUpdate.levelChanged) {
       return { summary: saved, levelChanged: false };
     }
 
-    const updatedActiveLearningLevel = levelUpdate.currentLevel ?? mappedLevel;
+    const updatedActiveLearningLevel = levelUpdate.currentLevel ?? perLevelMapped;
     const updatedLearningProgress = await this.getLearningCompletionProgressByLevel(
       userId,
       updatedActiveLearningLevel,
     );
 
-    if (updatedLearningProgress.percent < 100) {
+    if (updatedLearningProgress.percent < LEVEL_UP_LESSON_PERCENT) {
       return { summary: saved, levelChanged: true };
     }
 

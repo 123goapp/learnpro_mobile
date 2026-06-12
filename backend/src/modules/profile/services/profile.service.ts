@@ -388,14 +388,19 @@ export class ProfileService {
           // read 91 regardless of the user's real progress. Use the real
           // snapshot value from getEvaluationSnapshot (user_evaluation_summaries.total_score).
           totalScoreCurrent: Math.round(Number(evaluation?.totalScoreCurrent ?? 0)),
+          // 2026-06-12: % tiến trình level = 80% BÀI HỌC (tịnh tiến, phản ánh từng
+          // bước) + 20% ĐIỂM (chất lượng). Trước 50/50 → nửa điểm (avg pron/flu/comm
+          // biến động) làm bar tụt thất thường. 80/20 cho bar chủ yếu đi theo nội
+          // dung (mượt, biên độ tụt ≤20%); điểm vẫn ảnh hưởng nên 100% chỉ đạt khi
+          // cả bài + điểm cao (đủ điều kiện lên level).
           progresLevel: this.clampPercent(
-            this.clampPercent(
-              (Number(evaluation?.totalScoreCurrent ?? 0) /
-                (levelMaxScoreRange[currentLevel] || 1)) *
-                100,
-            ) *
-              0.5 +
-              learningProgress.percent * 0.5,
+            learningProgress.percent * 0.8 +
+              this.clampPercent(
+                (Number(evaluation?.totalScoreCurrent ?? 0) /
+                  (levelMaxScoreRange[currentLevel] || 1)) *
+                  100,
+              ) *
+                0.2,
           ),
         },
         streak: {
@@ -924,7 +929,8 @@ Tone: warm, specific, motivating. ${data.nativeLanguage ? `Write in ${data.nativ
     // để lộ trình bài học + Home tự nâng theo (không chỉ currentLevel như cũ).
     // CHỈ NÂNG LÊN (không tự tụt): bỏ qua nếu level đạt được không cao hơn hiện tại.
     const baseLevel = Number(profile.level ?? profile.currentLevel ?? Level.A1);
-    const target = Number(level);
+    // CHỈ nâng +1 level/lần (không nhảy cóc dù điểm map ra level cao hơn) + chỉ LÊN.
+    const target = Math.min(Number(level), baseLevel + 1);
     if (!Number.isFinite(target) || target <= baseLevel) {
       return {
         levelChanged: false,
@@ -933,8 +939,9 @@ Tone: warm, specific, motivating. ${data.nativeLanguage ? `Write in ${data.nativ
       };
     }
 
-    profile.level = level;
-    profile.currentLevel = level;
+    const nextLevel = target as Level;
+    profile.level = nextLevel;
+    profile.currentLevel = nextLevel;
     const data = await this.profileRepository.save(profile);
     await this.cacheInvalidation.invalidateProfile(data.id, userId);
     await this.cacheInvalidation.invalidateUserAggregates(userId);
