@@ -413,7 +413,14 @@ class SessionState:
                 self.db_cfg,
                 history_id=self.state.history_roleplay_id,  # type: ignore[arg-type]
                 tasks=self.state.completed_task_orders,
-                completion_status=self.state.is_finished or self.state.all_tasks_completed,
+                # Bug 2026-06-12: chỉ "completed" khi XONG HẾT task — KHÔNG dùng
+                # is_finished (kết thúc/hết giờ/disconnect ở 2/3 task vẫn cs=true).
+                # Trước đây phiên dở (vd 2/3) bị đánh cs=true → get_or_create_history
+                # bỏ qua row đó → resume tạo row MỚI → task chia rời nhiều row, KHÔNG
+                # row nào đủ 3 → backend (MAX 1 row) thấy 67% → lesson không Done.
+                # Giờ phiên dở giữ cs=false → resume TÁI DÙNG row + tích luỹ task →
+                # đủ 3 task mới cs=true/100% → lesson Done.
+                completion_status=self.state.all_tasks_completed,
                 completion_percentage=self.state.completion_percentage,
                 agent_state=self.state.to_dict(),
             )
@@ -527,6 +534,32 @@ async def end_roleplay(
         return json.dumps({"status": "already_ended"})
 
     s = sess.state
+
+    # Bug 2026-06-12: CHẶN KẾT THÚC SỚM. LLM hay gọi end_roleplay (nói "Goodbye")
+    # khi MỚI xong vài task (vd 2/3) trong khi còn thời gian → roleplay chỉ 67%
+    # → tab RolePlay của LearnPath lesson < 100% → lesson KHÔNG Done trên Home +
+    # vào lại bị tạo phiên mới (restart). Nếu CHƯA xong hết task VÀ còn thời gian
+    # (>60s, ngoài cửa sổ wrap-up cuối) → KHÔNG kết thúc; trả instruction đẩy LLM
+    # tiếp tục moi task còn lại. (Áp cho mọi profile.)
+    if not s.all_tasks_completed and s.time_remaining_seconds > 60:
+        nxt = next((t for t in s.tasks if not t.completed), None)
+        nxt_desc = (getattr(nxt, "title", "") or getattr(nxt, "content", "")) if nxt else ""
+        nxt_order = getattr(nxt, "task_order", "?") if nxt else "?"
+        log.info(
+            "[end_roleplay] BLOCKED early end — %d/%d tasks, %ds left (next=Task %s)",
+            s.completed_task_count, len(s.tasks), round(s.time_remaining_seconds), nxt_order,
+        )
+        return json.dumps({
+            "status": "not_finished",
+            "completed": sorted(s.completed_task_orders),
+            "remaining_count": len(s.tasks) - s.completed_task_count,
+            "instruction": (
+                f"DO NOT end yet — only {s.completed_task_count}/{len(s.tasks)} tasks done. "
+                f"Stay in character and naturally lead the learner to complete Task "
+                f"{nxt_order}: \"{nxt_desc}\". Do NOT say goodbye and do NOT call "
+                f"end_roleplay until ALL tasks are completed (or time runs out)."
+            ),
+        })
 
     # Compose the iOS-shape evaluation payload from the tool args so the Result
     # screen (and persisted summaryFeedback) has scores.
