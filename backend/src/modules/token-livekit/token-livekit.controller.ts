@@ -11,8 +11,26 @@ import {
   generateTokenTranslate,
 } from '@share/utils/aes-function';
 import { randomUUID } from 'crypto';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { Profile } from '@modules/profile/entities/profile.entity';
 import { AuthGuard } from 'src/common/guards/auth.guard';
 import { LivekitDTO, TokenLivekitTranslate } from './dto/token-livekit.dto';
+
+/**
+ * 2026-06-12 (tối ưu LiveTranslate #3): ngôn ngữ Tutor user setup ở Learning
+ * settings = `profile.responseLanguage` — FREE-FORM "Tên (NativeScript)",
+ * vd "Chinese (中文简体)", "Arabic (العربية)" (~50 ngôn ngữ FE picker).
+ *
+ * Y HỆT cơ chế Freetalk (agent-context.service + agent-freetalk dùng
+ * `responseLanguage` THẲNG, LLM hiểu mọi ngôn ngữ — KHÔNG cần map code):
+ * truyền nguyên chuỗi free-form làm `targetLanguage`; agent-livetranslate
+ * dùng `LANGS.get(tgt, tgt)` → fallback chính chuỗi đó vào prompt dịch.
+ */
+function resolveTutorTargetLang(responseLanguage?: string | null): string | undefined {
+  const v = String(responseLanguage ?? '').trim();
+  return v || undefined;
+}
 /**
  * Build a human-readable default name for an auto-created Freetalk
  * conversation. iOS hides any row with `name == null` from the
@@ -53,6 +71,7 @@ export class TokenLiveKitController {
   constructor(
     private readonly userService: UserService,
     private readonly freetalkService: FreetalkService,
+    @InjectRepository(Profile) private readonly profileRepository: Repository<Profile>,
   ) {}
 
   @Post('generate')
@@ -298,10 +317,19 @@ export class TokenLiveKitController {
       }
     }
 
+    // Tối ưu #3: nếu user đã setup ngôn ngữ Tutor (profile.responseLanguage,
+    // EN/ES/FR/DE/TH) → DỊCH THEO ngôn ngữ Tutor (ưu tiên hơn targetLanguage FE
+    // gửi). Chưa setup → giữ targetLanguage FE (vd tiếng mẹ đẻ user chọn).
+    const profile = await this.profileRepository
+      .findOne({ where: { userId: user.id }, select: ['id', 'responseLanguage'] })
+      .catch(() => null);
+    const tutorLang = resolveTutorTargetLang(profile?.responseLanguage);
+    const targetLanguage = tutorLang ?? data.targetLanguage;
+
     const token = await generateTokenTranslate({
       identity: user.id.toString(),
       sourceLanguage: data.sourceLanguage,
-      targetLanguage: data.targetLanguage,
+      targetLanguage,
       room: `translate_room_${user.id}_${randomUUID()}`,
       conversationType: FreetalkHistoryType.TRANSLATE,
       conversationId,

@@ -153,22 +153,31 @@ def _check(text: str, state: Dedupe, typed: bool = False):
 # ─── Streaming translation ───────────────────────────────────────────────
 
 
-async def translate_streaming(oai: AsyncOpenAI, model: str, text, src, tgt, context=""):
-    """STREAMING translate: yields text chunks as GPT generates them."""
+async def translate_streaming(oai: AsyncOpenAI, model: str, text, src, tgt, history=None):
+    """STREAMING translate: yields text chunks as GPT generates them.
+
+    `history`: list các cặp (source, translation) GẦN NHẤT → đưa làm NGỮ CẢNH
+    THẬT (không chỉ "style") để LLM hiểu mạch hội thoại, giữ thuật ngữ/đại từ nhất
+    quán và dịch SÁT NGHĨA hơn cho các đoạn ngắn rời rạc (tối ưu #2).
+    """
     src_name = LANGS.get(src, src)
     tgt_name = LANGS.get(tgt, tgt)
     system = (
         f"You are a simultaneous interpreter translating from {src_name} to {tgt_name}. "
-        f"Output ONLY the {tgt_name} translation. "
+        f"Output ONLY the {tgt_name} translation of the LAST {src_name} line. "
         f"No explanations, no quotes, no greeting. "
         f"Preserve technical terms, proper nouns and numbers. "
-        f"Keep concise and natural."
+        f"Use the prior conversation to resolve context, pronouns and continuation, "
+        f"but DO NOT re-translate earlier lines. Keep concise and natural."
     )
     messages = [{"role": "system", "content": system}]
-    if context:
+    if history:
+        hist = "\n".join(
+            f"{src_name}: {s}\n{tgt_name}: {t}" for s, t in list(history)[-5:]
+        )
         messages.append({
             "role": "system",
-            "content": f"Recent context (style only): {context[-200:]}",
+            "content": f"Conversation so far (context only, already translated):\n{hist}",
         })
     messages.append({"role": "user", "content": text})
 
@@ -212,9 +221,16 @@ class TranslateAgent(Agent):
 
 
 def prewarm(proc: JobProcess):
+    # 2026-06-12 (tối ưu LiveTranslate #1): VAD NHẠY hơn để nghe từ XA (tivi, hội
+    # trường). `activation_threshold` THẤP (0.5 → 0.35) → bắt cả giọng nhỏ/xa;
+    # `min_silence` CAO hơn (0.4 → 0.6) → chờ lâu hơn trước khi cắt → câu ĐẦY ĐỦ
+    # hơn (đỡ rời rạc, giúp dịch sát nghĩa — tối ưu #2). Tất cả env-tunable để
+    # retune theo môi trường (phòng ồn / hội trường) mà không cần rebuild.
     proc.userdata["vad"] = silero.VAD.load(
-        min_speech_duration=0.05,
-        min_silence_duration=0.4,
+        min_speech_duration=float(os.environ.get("TRANSLATE_VAD_MIN_SPEECH", "0.05")),
+        min_silence_duration=float(os.environ.get("TRANSLATE_VAD_MIN_SILENCE", "0.6")),
+        activation_threshold=float(os.environ.get("TRANSLATE_VAD_ACTIVATION", "0.35")),
+        prefix_padding_duration=float(os.environ.get("TRANSLATE_VAD_PREFIX_PAD", "0.3")),
     )
 
 
@@ -319,7 +335,9 @@ async def entrypoint(ctx: JobContext) -> None:
     )
 
     dd = Dedupe()
-    accum_translation = ""
+    # Lịch sử SONG NGỮ (source, translation) gần nhất → ngữ cảnh THẬT cho LLM dịch
+    # sát nghĩa + nhất quán (tối ưu #2). maxlen giới hạn để prompt gọn + rẻ.
+    history_pairs: deque = deque(maxlen=8)
 
     stt_queue: asyncio.Queue = asyncio.Queue()
     tts_queue: asyncio.Queue = asyncio.Queue()
@@ -342,7 +360,6 @@ async def entrypoint(ctx: JobContext) -> None:
         )
 
     async def translator_worker():
-        nonlocal accum_translation
         while True:
             try:
                 if session_closed.is_set():
@@ -356,7 +373,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 buffer = ""
                 try:
                     async for delta in translate_streaming(
-                        oai, cfg.llm_model, cleaned, src, tgt, accum_translation
+                        oai, cfg.llm_model, cleaned, src, tgt, history_pairs
                     ):
                         full_translation += delta
                         buffer += delta
@@ -381,7 +398,7 @@ async def entrypoint(ctx: JobContext) -> None:
                     stt_queue.task_done()
                     continue
 
-                accum_translation += " " + full_translation
+                history_pairs.append((cleaned, full_translation))
                 log.info("[T-DONE #%d] %s", seq, full_translation[:60])
 
                 await publish_data(ctx.room, {
