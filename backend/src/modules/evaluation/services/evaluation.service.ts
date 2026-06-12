@@ -1784,6 +1784,48 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
     }
   }
 
+  /**
+   * Public wrapper to (re)compute the per-lesson summary on demand. Best-effort.
+   * 2026-06-12 (Home communication = 0): the LiveKit RolePlay agent writes
+   * history_roleplay_livekit DIRECTLY (bypass backend) so `afterEvaluationHistorySaved`
+   * — the only caller of updateLessonSummary — never fires for roleplay sessions.
+   * Result: lesson_evaluation_summaries has NO roleplay row → getLevelScopedSnapshot
+   * (Home per-level) averages communication over learning/speak rows only = 0.
+   * The roleplay-result choke-point emits `lesson.summary.recompute` to populate it.
+   */
+  async refreshLessonSummary(userId: string, lessonId: number): Promise<void> {
+    if (!userId || !lessonId) return;
+    await this.updateLessonSummary(userId, lessonId);
+  }
+
+  /**
+   * Recompute a per-lesson summary off an event (avoids a circular dep between
+   * RolePlayLivekitModule ↔ EvaluationModule — mirror of user.summary.recompute).
+   * Fired when a RolePlay session completes through a backend choke-point
+   * (resultLesson). Best-effort: swallow errors so the result screen never breaks.
+   */
+  @OnEvent('lesson.summary.recompute', { async: true })
+  async handleLessonSummaryRecompute(payload: {
+    userId?: string;
+    lessonId?: number;
+  }): Promise<void> {
+    const userId = payload?.userId;
+    const lessonId = payload?.lessonId;
+    if (!userId || !lessonId) return;
+    try {
+      await this.refreshLessonSummary(userId, lessonId);
+      // Invalidate AFTER the row is written (not before, in resultLesson) so the
+      // next Home read repopulates profileByUser/progressEvaluation from the
+      // freshly-written roleplay summary instead of racing the async write.
+      await this.cacheInvalidation.invalidateUserAggregates(userId).catch(() => undefined);
+    } catch (err) {
+      this.logger.error(
+        `handleLessonSummaryRecompute failed for ${userId}/${lessonId}: ${String(err)}`,
+        'EvaluationService',
+      );
+    }
+  }
+
   private async updateLessonSummary(userId: string, lessonId: number) {
     const t0 = Date.now();
     const [learning, others] = await Promise.all([

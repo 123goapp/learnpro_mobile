@@ -1031,37 +1031,76 @@ Yêu cầu:
         [previousLearningAvg, previousSpeakAvg, previousRoleplayAvg],
         true,
       );
+      // 2026-06-12 fix (Overall result screen: grammar/comm/vocab = 0): the
+      // LiveKit RolePlay agent persists holistic comm/grammar/vocab scores into
+      // history_roleplay_livekit.summaryFeedback but NEVER writes a gpt_eval
+      // block on the per-utterance evaluation_histories rows it creates (same
+      // root cause already fixed for getRoleplayResult on 2026-06-03). So the
+      // getGptNumber('grammar_score'/'comm_score'/'vocab_score') path averages
+      // over all-zero rows → 0. Prefer the persisted summaryFeedback (latest
+      // roleplay session for this bundle), falling back to the gpt_eval average
+      // only for legacy sessions. Fluency/pronunciation stay as-is (Azure cols).
+      const overallRpHistory = bundle.roleplayId
+        ? await this.roleplayHistoryRepo.findOne({
+            where: { userId, roleplayId: bundle.roleplayId },
+            order: { updatedAt: 'DESC' },
+          })
+        : null;
+      const overallFeedback = (overallRpHistory?.summaryFeedback ?? null) as Record<
+        string,
+        unknown
+      > | null;
+      const feedbackGrammar = this.getFeedbackScore(overallFeedback, 'grammar_score');
+      const feedbackComm = this.getFeedbackScore(overallFeedback, 'comm_score');
+      const feedbackVocab = this.getFeedbackScore(overallFeedback, 'vocab_score');
+
       const averageFluency = this.avg(currentHistories.map((h) => h.fluencyScore));
       const averagePronunciation = this.avg(currentHistories.map((h) => h.pronunciationScore));
-      const averageGrammar = this.avg(
-        currentHistories.map((h) => this.getGptNumber(h, 'grammar_score')),
-        true,
-      );
-      const averageCom = this.avg(
-        currentHistories.map((h) => this.getGptNumber(h, 'comm_score')),
-        true,
-      );
-      const averageVocabulary = this.avg(
-        currentHistories.map((h) => this.getGptNumber(h, 'vocab_score')),
-        true,
-      );
+      const averageGrammar =
+        feedbackGrammar ??
+        this.avg(
+          currentHistories.map((h) => this.getGptNumber(h, 'grammar_score')),
+          true,
+        );
+      const averageCom =
+        feedbackComm ??
+        this.avg(
+          currentHistories.map((h) => this.getGptNumber(h, 'comm_score')),
+          true,
+        );
+      const averageVocabulary =
+        feedbackVocab ??
+        this.avg(
+          currentHistories.map((h) => this.getGptNumber(h, 'vocab_score')),
+          true,
+        );
 
       const previousAverageFluency = this.avg(previousHistories.map((h) => h.fluencyScore));
       const previousAveragePronunciation = this.avg(
         previousHistories.map((h) => h.pronunciationScore),
       );
-      const previousAverageGrammar = this.avg(
-        previousHistories.map((h) => this.getGptNumber(h, 'grammar_score')),
-        true,
-      );
-      const previousAverageCom = this.avg(
-        previousHistories.map((h) => this.getGptNumber(h, 'comm_score')),
-        true,
-      );
-      const previousAverageVocabulary = this.avg(
-        previousHistories.map((h) => this.getGptNumber(h, 'vocab_score')),
-        true,
-      );
+      // When the current value comes from summaryFeedback (single latest
+      // session, no reliable per-session-previous snapshot), mirror it into the
+      // previous value so delta = 0 instead of a misleading +score vs the
+      // all-zero gpt_eval baseline. Fluency/pronunciation keep real deltas.
+      const previousAverageGrammar =
+        feedbackGrammar ??
+        this.avg(
+          previousHistories.map((h) => this.getGptNumber(h, 'grammar_score')),
+          true,
+        );
+      const previousAverageCom =
+        feedbackComm ??
+        this.avg(
+          previousHistories.map((h) => this.getGptNumber(h, 'comm_score')),
+          true,
+        );
+      const previousAverageVocabulary =
+        feedbackVocab ??
+        this.avg(
+          previousHistories.map((h) => this.getGptNumber(h, 'vocab_score')),
+          true,
+        );
 
       const hasPrevious = previousHistories.length > 0;
 

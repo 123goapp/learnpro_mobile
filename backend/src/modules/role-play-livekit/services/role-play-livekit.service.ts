@@ -14,6 +14,7 @@ import { CacheLivekitRoleplayService } from 'src/common/cache/cache-livekit-role
 import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
 import { CoinService } from '@modules/coin/services/coin.service';
 import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 
 @Injectable()
 export class RoleplayLivekitService {
@@ -25,6 +26,7 @@ export class RoleplayLivekitService {
     private historyService: HistoryService,
     private readonly coinService: CoinService,
     private readonly cacheInvalidation: CacheInvalidationService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   private profileRepo(): Repository<Profile> {
@@ -342,6 +344,12 @@ export class RoleplayLivekitService {
     // invalidate). FE GỌI endpoint result NGAY khi hiện màn Kết quả → invalidate
     // tại đây để thoát ra LearnPath thấy Done LIỀN (không cần vào lại).
     await this.cacheInvalidation.invalidateLearning(userId).catch(() => undefined);
+    // Bug 2026-06-12 (Home Giao tiếp = 0): agent ghi history_roleplay_livekit.summaryFeedback
+    // (comm/grammar/vocab) TRỰC TIẾP → afterEvaluationHistorySaved KHÔNG chạy → KHÔNG có dòng
+    // RolePlay trong lesson_evaluation_summaries → getLevelScopedSnapshot avg communication = 0.
+    // FE gọi result NGAY khi hiện màn Kết quả → recompute per-lesson summary tại đây (qua event
+    // để tránh circular-dep EvaluationModule ↔ RolePlayLivekitModule). Best-effort.
+    this.eventEmitter.emit('lesson.summary.recompute', { userId, lessonId: roleplayId });
     const roleplayRepo = this.dataSource.getRepository(Roleplay);
     const NUMBER_OF_TASKS = 3;
     const nextLesson = await this.getNextLesson(roleplayRepo, userId, roleplayId);
