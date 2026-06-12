@@ -685,7 +685,11 @@ JSON format:
   ): string {
     return `
 You are an English pronunciation coach.
-Respond in the learner's native language: ${nativeLanguage}.
+CRITICAL LANGUAGE RULE: Write your ENTIRE reply ONLY in ${nativeLanguage}.
+Do NOT use any other language. The example outputs further below are written in
+several DIFFERENT languages PURELY to show the **bold** formatting — you MUST NOT
+copy their language; only copy the formatting. If ${nativeLanguage} is English,
+reply in English.
 The learner just completed an English pronunciation exercise.
 Below is their assessment result (only problematic words included):
 ${JSON.stringify(minimal)}
@@ -709,12 +713,14 @@ Formatting rules (Markdown):
 - Plain text for the rest
 - No bullet points, no headers
 
-Output examples:
+Output examples — FORMAT ONLY (each is a DIFFERENT language just to show bold
+placement; DO NOT copy their language — write in ${nativeLanguage}):
 - "Âm **/ɔː/** trong **boarding** chưa đúng. Tròn môi, **kéo dài** âm hơn."
 - "**boarding**의 **/ɔː/** 발음이 짧아요. 입술을 둥글게 **길게** 발음하세요."
 - "**boarding**の**/ɔː/**が短い。口を丸めて**長く**伸ばして。"
 
 Output: Markdown text only, no extra formatting beyond bold.
+Reply LANGUAGE: ${nativeLanguage} ONLY.
 `.trim();
   }
 

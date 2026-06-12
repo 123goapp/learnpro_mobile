@@ -32,3 +32,26 @@ class TestEndRoleplayGuard:
     def test_guard_pushes_next_task(self):
         assert "DO NOT end yet" in AGENT_MAIN
         assert "until ALL tasks are completed" in AGENT_MAIN
+
+
+class TestSafetyNetNoEarlyEnd:
+    """Regression lock (2026-06-12 #1a) — safety-net `_force_end_from_text`
+    (khi LLM viết JSON end-as-text thay vì tool call) PHẢI có CÙNG guard
+    all_tasks_completed như `end_roleplay`, nếu không sẽ emit lesson.completed
+    ở 2/3 task → pop màn Kết quả sớm. QUY TẮC: mọi đường kết thúc dùng chung guard.
+    """
+
+    def test_safety_net_has_all_tasks_guard(self):
+        idx_fn = AGENT_MAIN.index("async def _force_end_from_text")
+        idx_emit = AGENT_MAIN.index("emit_lesson_completed", idx_fn)
+        body = AGENT_MAIN[idx_fn:idx_emit]
+        # Guard all_tasks_completed + time>60 phải nằm TRƯỚC khi emit lesson.completed.
+        assert "not s.all_tasks_completed and s.time_remaining_seconds > 60" in body
+        assert "suppressed early end" in body
+
+    def test_safety_net_guard_before_setting_triggered(self):
+        idx_fn = AGENT_MAIN.index("async def _force_end_from_text")
+        idx_guard = AGENT_MAIN.index("suppressed early end", idx_fn)
+        idx_triggered = AGENT_MAIN.index("sess.roleplay_end_triggered = True", idx_fn)
+        # Guard return SỚM trước khi set roleplay_end_triggered → end thật sau vẫn chạy.
+        assert idx_guard < idx_triggered

@@ -223,8 +223,18 @@ async def _force_end_from_text(sess: Any, room: Any, text: str) -> None:
     message. Idempotent via `roleplay_end_triggered`."""
     if sess.roleplay_end_triggered:
         return
-    sess.roleplay_end_triggered = True
     s = sess.state
+    # Bug 2026-06-12: CHẶN kết thúc SỚM qua safety-net — mirror guard end_roleplay.
+    # Nếu LLM viết JSON end-as-text khi CHƯA xong HẾT task và CÒN thời gian (>60s)
+    # → KHÔNG emit lesson.completed (tránh pop màn Kết quả ở 2/3). KHÔNG set
+    # roleplay_end_triggered để lần end THẬT (đủ task) sau vẫn chạy. Phiên tiếp tục.
+    if not s.all_tasks_completed and s.time_remaining_seconds > 60:
+        log.info(
+            "[safety-net] suppressed early end at %d/%d tasks (%.0fs left)",
+            s.completed_task_count, len(s.tasks), s.time_remaining_seconds,
+        )
+        return
+    sess.roleplay_end_triggered = True
     s.is_finished = True
     try:
         sess.persist()

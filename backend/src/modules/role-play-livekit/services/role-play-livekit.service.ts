@@ -11,6 +11,7 @@ import { Roleplay, TypeRoleplayLearning } from '../entities/roleplay.entity';
 import { UserType } from '../entities/progress-roleplay-livekit.entity';
 import { HistoryService } from './history-roleplay-livekit.service';
 import { CacheLivekitRoleplayService } from 'src/common/cache/cache-livekit-roleplay.service';
+import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
 import { CoinService } from '@modules/coin/services/coin.service';
 import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
 
@@ -23,6 +24,7 @@ export class RoleplayLivekitService {
     private cacheLivekitRoleplayService: CacheLivekitRoleplayService,
     private historyService: HistoryService,
     private readonly coinService: CoinService,
+    private readonly cacheInvalidation: CacheInvalidationService,
   ) {}
 
   private profileRepo(): Repository<Profile> {
@@ -333,6 +335,13 @@ export class RoleplayLivekitService {
   }
 
   async resultLesson(userId: string, roleplayId: number) {
+    // Bug 2026-06-12 (1b): agent-roleplay ghi history_roleplay_livekit cs=true
+    // TRỰC TIẾP (không qua backend) → cache `learningList` (LearnPath list, gồm
+    // roleplay completion qua getLessonSummaries) KHÔNG bị xoá → LearnPath vẫn
+    // hiện CHƯA Done tới khi FE vào lại roleplay (getProgress/getHistory mới
+    // invalidate). FE GỌI endpoint result NGAY khi hiện màn Kết quả → invalidate
+    // tại đây để thoát ra LearnPath thấy Done LIỀN (không cần vào lại).
+    await this.cacheInvalidation.invalidateLearning(userId).catch(() => undefined);
     const roleplayRepo = this.dataSource.getRepository(Roleplay);
     const NUMBER_OF_TASKS = 3;
     const nextLesson = await this.getNextLesson(roleplayRepo, userId, roleplayId);
