@@ -70,7 +70,9 @@ export class User extends AppBaseEntity {
   @Column({ name: 'native_language', type: 'varchar', length: 50, nullable: true })
   nativeLanguage?: string | null;
 
-  @Column({ name: 'time_zone', type: 'varchar', length: 20, nullable: true })
+  // 2026-06-12: chứa IANA Time Zone Identifier (vd "America/Argentina/Buenos_Aires"
+  // = 30 ký tự) → nới length 20→64. FE chốt gửi IANA (xem docs/FE_BE_timezone_contract.md).
+  @Column({ name: 'time_zone', type: 'varchar', length: 64, nullable: true })
   timeZone?: string | null;
 
   @Column({ type: 'numeric', precision: 12, scale: 2, default: 0 })

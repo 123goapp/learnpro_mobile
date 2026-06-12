@@ -3,10 +3,9 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 
 const DAILY_LOGIN_REWARD = 2;
-const DEFAULT_TIMEZONE = 'GMT+7';
-const TIMEZONE_REGEX = /^GMT([+-])(\d{1,2})$/;
 import { User } from '@modules/user/entities/user.entity';
 import { UserStreak } from '@modules/streak/entities/user-streak.entity';
+import { DEFAULT_TIMEZONE, getLocalMoment } from 'src/common/utils/timezone.util';
 import {
   CoinTransaction,
   CoinTransactionSource,
@@ -316,40 +315,14 @@ export class CoinService {
     return this.applyBySource(userId, source);
   }
 
-  private getTimezoneOffsetMinutes(timeZone?: string | null) {
-    const fallback = 7 * 60;
-    if (!timeZone) return fallback;
-
-    const normalized = timeZone.replace(/\s+/g, '').toUpperCase();
-    const match = normalized.match(TIMEZONE_REGEX);
-    if (!match) return fallback;
-
-    const sign = match[1] === '+' ? 1 : -1;
-    const hours = Number(match[2]);
-    if (!Number.isFinite(hours) || hours > 14) return fallback;
-
-    return sign * hours * 60;
-  }
-
+  // 2026-06-12: timezone toàn cầu — dùng util chung (IANA DST-aware / offset /
+  // GMT / locale), bỏ regex GMT-giờ-nguyên + default GMT+7. Khoảng ngày [start,
+  // next-midnight) khớp truy vấn `createdAt >= startOfDay AND < endOfDay`.
   private getDayRangeByTimezone(now: Date, timeZone?: string | null) {
-    const offsetMinutes = this.getTimezoneOffsetMinutes(timeZone ?? DEFAULT_TIMEZONE);
-    const localMs = now.getTime() + offsetMinutes * 60 * 1000;
-    const localDate = new Date(localMs);
-
-    const startLocalMs = Date.UTC(
-      localDate.getUTCFullYear(),
-      localDate.getUTCMonth(),
-      localDate.getUTCDate(),
-      0,
-      0,
-      0,
-      0,
-    );
-    const endLocalMs = startLocalMs + 24 * 60 * 60 * 1000;
-
+    const start = getLocalMoment(now, timeZone).startOf('day');
     return {
-      startOfDay: new Date(startLocalMs - offsetMinutes * 60 * 1000),
-      endOfDay: new Date(endLocalMs - offsetMinutes * 60 * 1000),
+      startOfDay: start.toDate(),
+      endOfDay: start.clone().add(1, 'day').toDate(),
     };
   }
 

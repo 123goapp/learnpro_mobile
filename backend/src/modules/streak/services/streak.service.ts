@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import moment from 'moment-timezone';
+import { DEFAULT_TIMEZONE, getLocalMoment } from 'src/common/utils/timezone.util';
 import { Cron } from '@nestjs/schedule';
 import { User } from '@modules/user/entities/user.entity';
 import { UserStreak } from '../entities/user-streak.entity';
@@ -13,9 +14,7 @@ import {
 } from '@modules/coin/entities/coin-transaction.entity';
 import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
 
-const DEFAULT_TIMEZONE = 'GMT+7';
 const GRACE_HOUR = 2;
-const GMT_REGEX = /^GMT([+-])(\d{1,2})$/;
 
 @Injectable()
 export class StreakService {
@@ -31,33 +30,25 @@ export class StreakService {
     private readonly dataSource: DataSource,
   ) {}
 
-  private normalizeTimezone(input?: string | null) {
-    const normalized = (input ?? DEFAULT_TIMEZONE).replace(/\s+/g, '').toUpperCase();
-    return GMT_REGEX.test(normalized) ? normalized : DEFAULT_TIMEZONE;
-  }
-
-  private parseTimezoneOffsetHours(timeZone: string) {
-    const match = this.normalizeTimezone(timeZone).match(GMT_REGEX);
-    if (!match) return 7;
-    const sign = match[1] === '+' ? 1 : -1;
-    const hours = Number(match[2]);
-    if (!Number.isFinite(hours) || hours > 14) return 7;
-    return sign * hours;
-  }
-
+  // 2026-06-12: timezone toàn cầu — dùng util chung (nhận IANA/offset/GMT/locale),
+  // KHÔNG còn regex GMT-giờ-nguyên + default GMT+7. resolveUserTimezone trả chuỗi
+  // tz THÔ (override header → user.timeZone → DEFAULT util). Các phép tính lịch
+  // bên dưới chỉ so DATE (startOf week / isBetween 'day') nên offset không ảnh
+  // hưởng — chỉ getLocalDateKey (đổi instant NOW → ngày local) là tz-critical.
   private toMomentTimezone(timeZone?: string | null) {
-    const offsetHours = this.parseTimezoneOffsetHours(timeZone ?? DEFAULT_TIMEZONE);
-    return `Etc/GMT${offsetHours >= 0 ? '-' : '+'}${Math.abs(offsetHours)}`;
+    const s = (timeZone ?? '').trim();
+    // IANA → dùng tên (date-only math chính xác); còn lại UTC (offset-agnostic).
+    return s && moment.tz.zone(s) ? s : 'UTC';
   }
 
   private async resolveUserTimezone(userId: string, override?: string) {
-    if (override) return this.normalizeTimezone(override);
+    if (override && override.trim()) return override.trim();
     const user = await this.userRepo.findOne({ where: { id: userId }, select: ['id', 'timeZone'] });
-    return this.normalizeTimezone(user?.timeZone ?? DEFAULT_TIMEZONE);
+    return user?.timeZone?.trim() || DEFAULT_TIMEZONE;
   }
 
   private getLocalDateKey(date: Date, timeZone?: string) {
-    const local = moment(date).tz(this.toMomentTimezone(timeZone));
+    const local = getLocalMoment(date, timeZone);
     const adjusted = local.hour() < GRACE_HOUR ? local.subtract(1, 'day') : local;
     return adjusted.format('YYYY-MM-DD');
   }

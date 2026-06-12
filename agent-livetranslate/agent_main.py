@@ -109,10 +109,16 @@ class Dedupe:
     filtered: int = 0
 
 
-def _check(text: str, state: Dedupe):
+def _check(text: str, state: Dedupe, typed: bool = False):
+    """Lọc nhiễu + chống lặp cho luồng STT.
+
+    `typed=True` (input BÀN PHÍM): bỏ qua lọc độ-dài-tối-thiểu + BLACKLIST +
+    chống-lặp-chéo — vì user CỐ Ý gõ (vd "Hi", "Ok", "No" 2 ký tự là hợp lệ,
+    KHÔNG phải tạp âm Whisper). Chỉ giữ gộp câu lặp trong CÙNG message.
+    """
     t = text.strip()
     lo = t.lower()
-    if len(lo) < 3 or any(lo == b or lo.startswith(b + ".") for b in BLACKLIST):
+    if not typed and (len(lo) < 3 or any(lo == b or lo.startswith(b + ".") for b in BLACKLIST)):
         return False, ""
     sents = [s.lower().strip() for s in re.split(r"(?<=[.!?。！？])\s+", t) if s.strip()]
     counts: dict[str, int] = {}
@@ -127,6 +133,9 @@ def _check(text: str, state: Dedupe):
             seen.add(k)
             unique.append(s)
     cleaned = " ".join(unique)
+    # Input bàn phím: user cố ý gõ → KHÔNG chống-lặp-chéo (cho phép gõ lại "Hi").
+    if typed:
+        return True, cleaned
     tail = state.accum[-300:].lower()
     if tail and cleaned.lower() in tail:
         return False, ""
@@ -480,7 +489,8 @@ async def entrypoint(ctx: JobContext) -> None:
         text = (getattr(ev, "text", "") or "").strip()
         if not text:
             return
-        ok, cleaned = _check(text, dd)
+        # typed=True → bỏ lọc tạp âm/min-length/chống-lặp (user gõ "Hi" là hợp lệ).
+        ok, cleaned = _check(text, dd, typed=True)
         if not ok:
             dd.filtered += 1
             log.info("[DEDUPE] filtered (keyboard): %s", text[:50])
