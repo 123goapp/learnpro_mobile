@@ -51,11 +51,32 @@ _NAMESPACE_REF = re.compile(
     r"functions\.(?:%s)\b" % "|".join(re.escape(n) for n in TOOL_NAMES)
 )
 
+# Deterministic end-of-demo sentinel (2026-06-12). The demo LLM is unreliable at
+# emitting a SILENT `end_demo` tool call in the SAME turn as the spoken wrap-up —
+# it tends to speak the wrap-up, stop, and only call the tool one turn later
+# (after the learner speaks again), so iOS needs an extra user utterance before
+# the Result screen appears. Models ARE reliable at appending a fixed literal at
+# the END of a message, so the prompt now instructs the tutor to end the Step-5
+# wrap-up with this marker; the streaming sanitizer strips it from BOTH the
+# spoken audio and the iOS bubble, while the agent's conversation_item_added hook
+# sees it on the RAW assistant turn and fires `lesson.completed` immediately.
+DEMO_DONE_SENTINEL = "[[DEMO_DONE]]"
+
+
+def looks_like_demo_done(text: str) -> bool:
+    """True when an assistant turn carries the end-of-demo sentinel (raw text,
+    pre-sanitisation). Used by the agent to auto-end right after the wrap-up."""
+    return isinstance(text, str) and DEMO_DONE_SENTINEL in text
+
+
 # Guard tokens used to decide how much trailing text a streaming filter must
-# hold back in case a tool-call token straddles a chunk boundary.
-_GUARD_TOKENS: tuple[str, ...] = tuple(
-    "functions." + n + "(" for n in TOOL_NAMES
-) + tuple(n + "(" for n in TOOL_NAMES)
+# hold back in case a tool-call token (or the sentinel) straddles a chunk
+# boundary.
+_GUARD_TOKENS: tuple[str, ...] = (
+    tuple("functions." + n + "(" for n in TOOL_NAMES)
+    + tuple(n + "(" for n in TOOL_NAMES)
+    + (DEMO_DONE_SENTINEL,)
+)
 _MAX_GUARD = max(len(t) for t in _GUARD_TOKENS)
 
 
@@ -129,6 +150,7 @@ def strip_tool_call_leak(text: str) -> str:
     if inc >= 0:
         cleaned = cleaned[:inc]
     cleaned = _NAMESPACE_REF.sub("", cleaned)
+    cleaned = cleaned.replace(DEMO_DONE_SENTINEL, "")
     # Tidy whitespace orphaned by the removal (e.g. trailing newlines / spaces
     # that preceded the leaked call).
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
@@ -163,6 +185,7 @@ async def sanitize_text_stream(src: AsyncIterable[str]) -> AsyncIterator[str]:
             continue
         buf += chunk
         buf = _remove_complete_calls(buf)
+        buf = buf.replace(DEMO_DONE_SENTINEL, "")
         cut = _safe_emit_len(buf)
         if cut > 0:
             head, buf = buf[:cut], buf[cut:]

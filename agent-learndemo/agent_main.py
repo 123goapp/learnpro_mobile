@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from typing import Any
 
@@ -87,8 +88,9 @@ from progress_persist import DbConfig, insert_evaluation_history
 from prompt_builder import build_system_prompt
 from audio_capture import UserAudioCapture
 from pronunciation import assess_pronunciation, is_english_utterance
+from pron_detail import extract_weakest
 from stt_hallucination import is_likely_stt_hallucination
-from tool_call_sanitizer import sanitize_text_stream
+from tool_call_sanitizer import looks_like_demo_done, sanitize_text_stream
 
 
 load_dotenv()
@@ -186,6 +188,22 @@ class _FilteredAgent(Agent):
         ):
             yield chunk
 
+    async def on_user_turn_completed(self, turn_ctx, new_message):  # type: ignore[override]
+        """Runs after the learner finishes speaking, BEFORE the LLM replies (the
+        pipeline awaits this). 2026-06-12: this is where the REAL Azure
+        pronunciation score is measured and injected into the turn context, so
+        the tutor's Step-3 feedback quotes the learner's actual number instead of
+        inventing one. The entrypoint attaches the scoring closure as
+        `_on_user_turn_cb`; awaiting it here (race-free, unlike a parallel STT-event
+        task) guarantees the score is in context for THIS reply. Best-effort —
+        never block the reply on a scoring failure."""
+        cb = getattr(self, "_on_user_turn_cb", None)
+        if cb is not None:
+            try:
+                await cb(turn_ctx, new_message)
+            except Exception as e:  # noqa: BLE001
+                log.warning("on_user_turn_completed callback failed: %s", e)
+
 
 def _parse_metadata(raw: str | None) -> dict[str, Any]:
     if not raw:
@@ -215,6 +233,13 @@ def _looks_like_end_demo(text: str) -> bool:
     return bool(text) and bool(_END_DEMO_TEXT_RE.search(text))
 
 
+# Pronunciation "pass" threshold + max guided retries per practice item
+# (2026-06-12). Below the threshold the tutor keeps guiding the SAME item up to
+# _MAX_PRON_RETRIES times, then praises and moves on. Env-overridable.
+_PRON_PASS_THRESHOLD: int = int(os.environ.get("DEMO_PRON_PASS_THRESHOLD", "70"))
+_MAX_PRON_RETRIES: int = int(os.environ.get("DEMO_MAX_PRON_RETRIES", "3"))
+
+
 class DemoState:
     """Bundles what the `end_demo` tool + event handlers need. No FSM."""
 
@@ -238,6 +263,10 @@ class DemoState:
         self.native_language = native_language
         self.first_user_emitted: bool = False
         self.demo_end_triggered: bool = False
+        # Consecutive pronunciation attempts scoring below the pass threshold for
+        # the CURRENT practice item. Drives the "retry up to 3× then move on"
+        # rule (2026-06-12). Reset to 0 on a passing attempt (>= threshold).
+        self.low_score_streak: int = 0
 
 
 # ─── Tool: end the demo ─────────────────────────────────────────────────────
@@ -322,6 +351,15 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     # Selected tutor persona; default "Nova" (the DemoLearn prompt default).
     tutor_name = (tutor_block.get("name") or "").strip() or "Nova"
+    # Tutor personality traits (drives the human-like persona block). Mirror
+    # agent-learnpath: the Character.personality column is a list of trait words.
+    _tutor_personality_raw = tutor_block.get("personality") or []
+    if isinstance(_tutor_personality_raw, list):
+        tutor_personality = ", ".join(
+            str(p).strip() for p in _tutor_personality_raw if str(p).strip()
+        )
+    else:
+        tutor_personality = str(_tutor_personality_raw).strip()
 
     if not demo.get("phrase"):
         log.error("Demo context has no phrase for user %s; aborting.", user_id)
@@ -358,6 +396,7 @@ async def entrypoint(ctx: JobContext) -> None:
             demo,
             native_language,
             tutor_name=tutor_name,
+            tutor_personality=tutor_personality,
             learner_name=learner_name,
             response_language=resp_lang,
         )
@@ -488,9 +527,11 @@ async def entrypoint(ctx: JobContext) -> None:
             if w:
                 lesson_english_words.add(w)
 
-    async def _assess_and_broadcast(reference_text: str) -> None:
+    async def _assess_and_broadcast(reference_text: str):
         """Azure-assess the recent learner audio, persist a DEMO eval row, and
-        emit the score over the iOS data channel (`evaluation_message`)."""
+        emit the score over the iOS data channel (`evaluation_message`). Returns
+        the AzureScores (or None when skipped/failed) so the on_user_turn hook
+        can inject the REAL numbers into the LLM context before it replies."""
         try:
             if not cfg.azure_speech_key:
                 await emit_evaluation_skipped(ctx.room)
@@ -554,8 +595,10 @@ async def entrypoint(ctx: JobContext) -> None:
                 completeness_score=scores.completeness_score,
                 prosody_score=scores.prosody_score,
             )
+            return scores
         except Exception as e:  # noqa: BLE001
             log.exception("_assess_and_broadcast failed: %s", e)
+        return None
 
     # ── Hook STT user transcripts: first_user_message + Azure scoring ─
     @session.on("user_input_transcribed")
@@ -574,16 +617,101 @@ async def entrypoint(ctx: JobContext) -> None:
             sess_state.first_user_emitted = True
             asyncio.create_task(emit_first_user_message(ctx.room, text))
 
-        # Score any English utterance — the demo is a speaking trial, so every
-        # English turn (Steps 3 & 4) should produce a pronunciation score.
-        is_english = lang.startswith("en") if lang else is_english_utterance(
-            text, extra_english_words=lesson_english_words,
-        )
-        if not is_english:
-            log.info("Skipping Azure — utterance not English (lang=%r)", lang)
-            asyncio.create_task(emit_evaluation_skipped(ctx.room))
+        # NOTE: Azure pronunciation scoring is NO LONGER triggered here. It now
+        # runs in `on_user_turn_completed` (the closure below), which the pipeline
+        # AWAITS before the LLM replies — so the real score is injected into the
+        # turn context and the tutor quotes the learner's ACTUAL number instead of
+        # inventing one. Scoring off this fire-and-forget STT event raced the
+        # reply (the score arrived too late). first_user_message stays here
+        # (pure emit, no timing dependency).
+
+    # ── Real pronunciation score → injected into the reply turn (2026-06-12) ──
+    # The prompt's Step-3 "a pronunciation score may be provided by the system"
+    # was aspirational: nothing actually fed the score to the LLM, so it made up
+    # a number. This closure (invoked from _FilteredAgent.on_user_turn_completed,
+    # awaited BEFORE generation) measures the real Azure score and injects it as
+    # an authoritative system note the tutor must quote verbatim.
+    async def _score_and_inject_turn(turn_ctx, new_message):  # type: ignore[no-untyped-def]
+        text = (getattr(new_message, "text_content", "") or "").strip()
+        if not text or is_likely_stt_hallucination(text):
             return
-        asyncio.create_task(_assess_and_broadcast(text))
+        if not is_english_utterance(text, extra_english_words=lesson_english_words):
+            await emit_evaluation_skipped(ctx.room)
+            return
+        try:
+            scores = await asyncio.wait_for(_assess_and_broadcast(text), timeout=8.0)
+        except asyncio.TimeoutError:
+            log.warning("[turn] Azure scoring timed out — replying without a score note")
+            return
+        if not scores:
+            return
+        note = (
+            "[PRONUNCIATION TELEMETRY — system-measured, AUTHORITATIVE] "
+            f"The learner's last spoken attempt scored pronunciation "
+            f"{round(scores.pron_score)}/100 (accuracy {round(scores.accuracy_score)}, "
+            f"fluency {round(scores.fluency_score)}, prosody {round(scores.prosody_score)}). "
+            f'Recognised as: "{scores.recognized_text or text}". '
+            "Whenever you give feedback on this spoken attempt — Step 3 "
+            "pronunciation practice OR Step 4 roleplay — you MUST cite THIS exact "
+            "pronunciation number, never invent or substitute a different value. "
+            "Do NOT read this note aloud verbatim; weave the number naturally into "
+            "your encouraging feedback."
+        )
+        # Per-word / worst-phoneme detail so the tutor can correct the ONE sound
+        # the learner actually mispronounced (not just an aggregate number).
+        weak = extract_weakest(scores.raw)
+        if weak and weak.get("word"):
+            detail = f' WEAKEST: word "{weak["word"]}"'
+            if weak.get("word_score") is not None:
+                detail += f' ({weak["word_score"]}/100)'
+            if weak.get("phoneme"):
+                detail += f', worst sound the Azure phoneme code "{weak["phoneme"]}"'
+                if weak.get("phoneme_score") is not None:
+                    detail += f' ({weak["phoneme_score"]}/100)'
+            detail += (
+                ". If the score shows room to improve, correct ONLY this one "
+                "sound: convert the Azure phoneme code to clear IPA / a simple "
+                "spoken example, model it once, and have the learner retry. "
+                "Praise first; never overwhelm with multiple corrections."
+            )
+            note += detail
+
+        # "Persist guiding, retry up to 3× then move on" (2026-06-12). Count
+        # consecutive attempts below the pass threshold for the CURRENT item; a
+        # passing attempt resets the streak. The note tells the tutor how many
+        # attempts remain so it can keep guiding (≤3) or stop and advance.
+        if scores.pron_score < _PRON_PASS_THRESHOLD:
+            sess_state.low_score_streak += 1
+        else:
+            sess_state.low_score_streak = 0
+        streak = sess_state.low_score_streak
+        if streak >= _MAX_PRON_RETRIES:
+            note += (
+                f" [RETRY LIMIT] The learner has now scored below {_PRON_PASS_THRESHOLD} "
+                f"{streak} times in a row on this item. STOP drilling it: warmly "
+                "praise their effort, do NOT ask them to repeat again, and MOVE ON "
+                "to the next step."
+            )
+            # Reset so the NEXT practice item gets a fresh allowance of retries
+            # (otherwise its first sub-70 attempt would instantly hit the limit).
+            sess_state.low_score_streak = 0
+        elif streak >= 1:
+            note += (
+                f" [RETRY {streak}/{_MAX_PRON_RETRIES}] Score is below "
+                f"{_PRON_PASS_THRESHOLD}. Patiently guide ONE correction and invite "
+                f"the learner to try the SAME item again (up to {_MAX_PRON_RETRIES} "
+                "attempts total before you must move on)."
+            )
+        try:
+            turn_ctx.add_message(role="system", content=note)
+            log.info(
+                "[turn] injected real pronunciation score %d/100 into reply context",
+                round(scores.pron_score),
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("[turn] inject score note failed: %s", e)
+
+    agent._on_user_turn_cb = _score_and_inject_turn
 
     # ── Auto-end fallback (Bug 2026-06-05) ────────────────────────────
     # The demo's only end mechanism is the `end_demo` tool. When the LLM speaks
@@ -602,9 +730,14 @@ async def entrypoint(ctx: JobContext) -> None:
             text = getattr(item, "text_content", None) or getattr(item, "content", "") or ""
             if role != "assistant" or not isinstance(text, str) or not text.strip():
                 return
-            if _looks_like_end_demo(text) and not sess_state.demo_end_triggered:
+            if (
+                _looks_like_end_demo(text) or looks_like_demo_done(text)
+            ) and not sess_state.demo_end_triggered:
                 sess_state.demo_end_triggered = True
-                log.info("[auto-end] end_demo leaked as text → waiting for TTS playout")
+                log.info(
+                    "[auto-end] end-of-demo signal (sentinel / leaked end_demo) "
+                    "→ waiting for TTS playout"
+                )
 
                 async def _fire():
                     try:
