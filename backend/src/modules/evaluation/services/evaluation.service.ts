@@ -1559,7 +1559,7 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
     // bản đầu chỉ join learning_lesson nên MẤT điểm Speak/RolePlay.)
     const rows: Array<Record<string, unknown>> = await this.dataSource.query(
       `WITH scoped AS (
-         SELECT les.dimensions, les.total_evaluation_score,
+         SELECT les.dimensions, les.total_evaluation_score, les.updated_at,
            CASE
              WHEN ll.id IS NOT NULL THEN ll.level
              WHEN sp.id IS NOT NULL AND les.speak_score IS NOT NULL THEN sp."levelId"
@@ -1580,6 +1580,14 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
          COALESCE(ROUND(AVG(NULLIF((dimensions->>'grammar')::numeric, 0))), 0)        AS grammar,
          COALESCE(ROUND(AVG(NULLIF((dimensions->>'communication')::numeric, 0))), 0)  AS communication,
          COALESCE(ROUND(AVG(NULLIF(total_evaluation_score, 0))::numeric, 0), 0)       AS total_score,
+         -- Delta tổng điểm cho chip "↑N" trên Home: lấy trend.delta.totalEvaluationScore
+         -- của lesson MỚI CẬP NHẬT NHẤT trong level (= phiên user vừa luyện) → "lần
+         -- này tăng bao nhiêu". NULL khi chưa có phiên trước (lần đầu → FE ẩn chip).
+         (ARRAY_AGG(
+            (dimensions->'trend'->'delta'->>'totalEvaluationScore')::numeric
+            ORDER BY updated_at DESC NULLS LAST
+          ) FILTER (WHERE (dimensions->'trend'->'delta'->>'totalEvaluationScore') IS NOT NULL)
+         )[1]                                                                          AS total_delta,
          COUNT(*)                                                                      AS n
        FROM scoped WHERE lvl = $2`,
       [userId, level],
@@ -1623,7 +1631,10 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
         { skill: 'communication', score: communication },
       ],
       totalScoreCurrent,
-      totalScoreDelta: null,
+      // 2026-06-13 (Home: chip ↑delta biến mất sau khi chuyển per-level): khôi
+      // phục field `totalScoreDelta`. Lấy delta của lesson vừa cập nhật trong
+      // level (real data từ trend.delta), null khi chưa có phiên trước → FE ẩn chip.
+      totalScoreDelta: r.total_delta != null ? Math.round(num(r.total_delta)) : null,
     };
   }
 
