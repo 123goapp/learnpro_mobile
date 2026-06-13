@@ -1567,10 +1567,14 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
            -- roleplay_score) trước đây bị gán nhầm LEARN:2 → Home communication
            -- của level 1 = 0. Giờ: có learning_score → learning; có roleplay_score
            -- → roleplay; có speak_score → speak; rồi mới fallback theo bảng tồn tại.
+           -- Dùng > 0 (KHÔNG phải IS NOT NULL): updateLessonSummary ghi MỌI dòng
+           -- với speak_score & roleplay_score MẶC ĐỊNH = 0 (chỉ 1 cái là điểm
+           -- thật). IS NOT NULL → dòng SPEAK (rp_score=0) bị gán nhầm sang level
+           -- của roleplay trùng id. Loại của dòng = score THỰC > 0.
            CASE
-             WHEN les.learning_score IS NOT NULL AND ll.id IS NOT NULL THEN ll.level
-             WHEN les.roleplay_score IS NOT NULL AND rp.id IS NOT NULL THEN rp."levelId"
-             WHEN les.speak_score IS NOT NULL AND sp.id IS NOT NULL THEN sp."levelId"
+             WHEN les.learning_score > 0 AND ll.id IS NOT NULL THEN ll.level
+             WHEN les.roleplay_score > 0 AND rp.id IS NOT NULL THEN rp."levelId"
+             WHEN les.speak_score > 0 AND sp.id IS NOT NULL THEN sp."levelId"
              WHEN ll.id IS NOT NULL THEN ll.level
              WHEN rp.id IS NOT NULL THEN rp."levelId"
              WHEN sp.id IS NOT NULL THEN sp."levelId"
