@@ -184,6 +184,13 @@ from stt_hallucination import (  # noqa: E402
 )
 
 
+# Cost cap (2026-06-13): max chat items sent to the LLM per turn. truncate()
+# always keeps the system-prompt prefix (cache-friendly) and drops only the
+# OLDEST turns. Freetalk is free conversation (no step/task tracking) + a summary
+# is persisted every few turns, so dropping the oldest turns is safe.
+_LLM_HISTORY_MAX_ITEMS: int = int(os.environ.get("LLM_HISTORY_MAX_ITEMS", "40"))
+
+
 class _FilteredAgent(Agent):
     """Agent that drops Whisper STT prompt-echo hallucinations at the
     `stt_node` — the single pipeline chokepoint.
@@ -225,6 +232,14 @@ class _FilteredAgent(Agent):
             except Exception as e:  # noqa: BLE001
                 log.warning("[STT] stt_node filter error: %s", e)
             yield ev
+
+    async def on_user_turn_completed(self, turn_ctx, new_message):  # type: ignore[override]
+        # Cost: cap chat history sent to the LLM (system prefix always kept by
+        # truncate → prompt cache intact; only oldest turns dropped). 2026-06-13.
+        try:
+            turn_ctx.truncate(max_items=_LLM_HISTORY_MAX_ITEMS)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[cost] history truncate failed: %s", e)
 
 
 def _pick_first(d: dict[str, Any], keys: list[str], default: Any = None) -> Any:

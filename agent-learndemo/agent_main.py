@@ -143,6 +143,13 @@ def _build_stt(cfg):
     return openai.STT(**kwargs)
 
 
+# Cost cap (2026-06-13): max chat items sent to the LLM per turn. truncate()
+# always keeps the system-prompt prefix (cache-friendly) and drops only the
+# OLDEST turns. The 5-step demo is far under this cap → never trimmed (no
+# behaviour change for step tracking); the cap only guards pathological length.
+_LLM_HISTORY_MAX_ITEMS: int = int(os.environ.get("LLM_HISTORY_MAX_ITEMS", "40"))
+
+
 class _FilteredAgent(Agent):
     """Agent that drops Whisper STT prompt-echo hallucinations at `stt_node`
     and scrubs leaked tool-call syntax from the outbound text streams.
@@ -203,6 +210,13 @@ class _FilteredAgent(Agent):
                 await cb(turn_ctx, new_message)
             except Exception as e:  # noqa: BLE001
                 log.warning("on_user_turn_completed callback failed: %s", e)
+        # Cost: cap chat history sent to the LLM (system prefix always kept by
+        # truncate → prompt cache intact). Runs AFTER the score-note injection so
+        # the fresh telemetry note (most recent item) is retained. 2026-06-13.
+        try:
+            turn_ctx.truncate(max_items=_LLM_HISTORY_MAX_ITEMS)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[cost] history truncate failed: %s", e)
 
 
 def _parse_metadata(raw: str | None) -> dict[str, Any]:

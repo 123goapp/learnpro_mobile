@@ -111,6 +111,13 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("agent.main")
 
 
+# Cost cap (2026-06-13): max chat items sent to the LLM per turn. truncate()
+# always keeps the system-prompt prefix (cache-friendly) and drops only the
+# OLDEST turns. Generous default; roleplay tracks tasks via tool/state (not chat
+# history) so trimming old turns on long sessions is safe.
+_LLM_HISTORY_MAX_ITEMS: int = int(os.environ.get("LLM_HISTORY_MAX_ITEMS", "40"))
+
+
 class _FilteredAgent(Agent):
     """Agent that drops Whisper STT prompt-echo hallucinations at the
     `stt_node` — the single pipeline chokepoint.
@@ -185,6 +192,14 @@ class _FilteredAgent(Agent):
             self, sanitize_text_stream(text), model_settings
         ):
             yield chunk
+
+    async def on_user_turn_completed(self, turn_ctx, new_message):  # type: ignore[override]
+        # Cost: cap chat history sent to the LLM (system prefix always kept by
+        # truncate → prompt cache intact; only oldest turns dropped). 2026-06-13.
+        try:
+            turn_ctx.truncate(max_items=_LLM_HISTORY_MAX_ITEMS)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[cost] history truncate failed: %s", e)
 
 
 def _parse_metadata(raw: str | None) -> dict[str, Any]:
