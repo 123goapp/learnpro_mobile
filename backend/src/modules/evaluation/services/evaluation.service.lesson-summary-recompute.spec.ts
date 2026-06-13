@@ -62,6 +62,32 @@ describe('EvaluationService + RoleplayLivekitService — lesson.summary.recomput
     expect(invalidateIdx).toBeGreaterThan(refreshIdx);
   });
 
+  it('LearnPath result paths also emit recompute (roleplay Tab 3 — Bug 2026-06-13)', () => {
+    // The bottombar resultLesson alone is not enough: a LearnPath lesson's
+    // RolePlay (Tab 3) finishes through lessons.service result endpoints, which
+    // must ALSO trigger the per-lesson summary recompute or Home communication
+    // stays 0 for that lesson.
+    const lessonsSrc = fs.readFileSync(
+      path.join(__dirname, '..', '..', 'lessons', 'services', 'lessons.service.ts'),
+      'utf8',
+    );
+    // getRoleplayResult: lessonBundleId IS the roleplayId here
+    const rp = lessonsSrc.slice(
+      lessonsSrc.indexOf('async getRoleplayResult('),
+      lessonsSrc.indexOf('async getRoleplayResult(') + 900,
+    );
+    expect(rp).toMatch(
+      /this\.eventEmitter\.emit\(\s*'lesson\.summary\.recompute',\s*{\s*userId,\s*lessonId:\s*lessonBundleId\s*}\s*\)/,
+    );
+    // getOverallResult: uses bundle.roleplayId
+    const ov = lessonsSrc.slice(
+      lessonsSrc.indexOf('async getOverallResult('),
+      lessonsSrc.indexOf('async getOverallResult(') + 1400,
+    );
+    expect(ov).toContain("'lesson.summary.recompute'");
+    expect(ov).toMatch(/lessonId:\s*bundle\.roleplayId/);
+  });
+
   it('RoleplayLivekitService injects EventEmitter2 and emits the event from resultLesson', () => {
     expect(rpSrc).toContain("import { EventEmitter2 } from '@nestjs/event-emitter'");
     expect(rpSrc).toMatch(/private readonly eventEmitter: EventEmitter2/);

@@ -800,6 +800,12 @@ Yêu cầu:
 
   async getRoleplayResult(lessonBundleId: number, userId: string) {
     await this.advanceStreakOnTabFinish(userId); // Bug 2026-06-05 (streak)
+    // Bug 2026-06-13 (Home Giao tiếp = 0 sau khi xong roleplay LearnPath Tab 3):
+    // agent ghi history_roleplay_livekit.summaryFeedback TRỰC TIẾP → updateLessonSummary
+    // KHÔNG chạy → KHÔNG có dòng RolePlay trong lesson_evaluation_summaries → Home
+    // communication per-level = 0. Bottombar (resultLesson) đã emit recompute; LearnPath
+    // Tab 3 đi qua endpoint này nên emit luôn (lessonBundleId Ở ĐÂY = roleplayId).
+    this.eventEmitter.emit('lesson.summary.recompute', { userId, lessonId: lessonBundleId });
     const cacheKey = CacheKeyRegistry.lessonResultRoleplay(userId, lessonBundleId);
     return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () => {
       const bundle = await this.roleplayRepo.findOne({
@@ -927,6 +933,17 @@ Yêu cầu:
       });
       if (!bundle?.learningLessonId) {
         throw new NotFoundException(`Lesson bundle not found: ${lessonBundleId}`);
+      }
+
+      // Bug 2026-06-13: recompute the lesson's RolePlay summary so Home
+      // communication (per-level, from lesson_evaluation_summaries) reflects the
+      // session — the LearnPath roleplay agent writes summaryFeedback directly,
+      // bypassing the backend choke-point. Idempotent + best-effort via event.
+      if (bundle.roleplayId) {
+        this.eventEmitter.emit('lesson.summary.recompute', {
+          userId,
+          lessonId: bundle.roleplayId,
+        });
       }
 
       const allHistories = await this.evalRepo

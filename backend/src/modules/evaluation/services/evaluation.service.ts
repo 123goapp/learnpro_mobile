@@ -1560,12 +1560,20 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
     const rows: Array<Record<string, unknown>> = await this.dataSource.query(
       `WITH scoped AS (
          SELECT les.dimensions, les.total_evaluation_score, les.updated_at,
+           -- 2026-06-13: resolve level theo LOẠI SCORE của chính dòng đó TRƯỚC,
+           -- KHÔNG ưu tiên mù theo ll.id. id-space của learning_lesson / speak /
+           -- roleplay TRÙNG nhau (vd roleplay 31 = lesson 1 level 1, NHƯNG cũng
+           -- tồn tại learning_lesson 31 level 2) → dòng roleplay 31 (chỉ có
+           -- roleplay_score) trước đây bị gán nhầm LEARN:2 → Home communication
+           -- của level 1 = 0. Giờ: có learning_score → learning; có roleplay_score
+           -- → roleplay; có speak_score → speak; rồi mới fallback theo bảng tồn tại.
            CASE
+             WHEN les.learning_score IS NOT NULL AND ll.id IS NOT NULL THEN ll.level
+             WHEN les.roleplay_score IS NOT NULL AND rp.id IS NOT NULL THEN rp."levelId"
+             WHEN les.speak_score IS NOT NULL AND sp.id IS NOT NULL THEN sp."levelId"
              WHEN ll.id IS NOT NULL THEN ll.level
-             WHEN sp.id IS NOT NULL AND les.speak_score IS NOT NULL THEN sp."levelId"
-             WHEN rp.id IS NOT NULL AND les.roleplay_score IS NOT NULL THEN rp."levelId"
-             WHEN sp.id IS NOT NULL THEN sp."levelId"
              WHEN rp.id IS NOT NULL THEN rp."levelId"
+             WHEN sp.id IS NOT NULL THEN sp."levelId"
            END AS lvl
          FROM lesson_evaluation_summaries les
          LEFT JOIN learning_lesson ll ON ll.id = les.lesson_id
