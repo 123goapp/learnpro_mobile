@@ -62,11 +62,13 @@ describe('EvaluationService + RoleplayLivekitService — lesson.summary.recomput
     expect(invalidateIdx).toBeGreaterThan(refreshIdx);
   });
 
-  it('LearnPath result paths also emit recompute (roleplay Tab 3 — Bug 2026-06-13)', () => {
-    // The bottombar resultLesson alone is not enough: a LearnPath lesson's
-    // RolePlay (Tab 3) finishes through lessons.service result endpoints, which
-    // must ALSO trigger the per-lesson summary recompute or Home communication
-    // stays 0 for that lesson.
+  it('LearnPath result paths recompute DIRECTLY (roleplay Tab 3 — Bug 2026-06-13/14)', () => {
+    // The bottombar resultLesson emits the event (it can't inject EvaluationService —
+    // circular dep). But a LearnPath lesson's RolePlay (Tab 3) finishes through
+    // lessons.service result endpoints, where the event NEVER reached the handler
+    // (2026-06-14). So those paths call refreshLessonSummary DIRECTLY
+    // (evaluationService IS injected in lessons.service) — must stay, or Home
+    // communication stays 0 for that lesson.
     const lessonsSrc = fs.readFileSync(
       path.join(__dirname, '..', '..', 'lessons', 'services', 'lessons.service.ts'),
       'utf8',
@@ -76,16 +78,13 @@ describe('EvaluationService + RoleplayLivekitService — lesson.summary.recomput
       lessonsSrc.indexOf('async getRoleplayResult('),
       lessonsSrc.indexOf('async getRoleplayResult(') + 900,
     );
-    expect(rp).toMatch(
-      /this\.eventEmitter\.emit\(\s*'lesson\.summary\.recompute',\s*{\s*userId,\s*lessonId:\s*lessonBundleId\s*}\s*\)/,
-    );
+    expect(rp).toContain('refreshLessonSummary(userId, lessonBundleId)');
     // getOverallResult: uses bundle.roleplayId
     const ov = lessonsSrc.slice(
       lessonsSrc.indexOf('async getOverallResult('),
-      lessonsSrc.indexOf('async getOverallResult(') + 1400,
+      lessonsSrc.indexOf('async getOverallResult(') + 1600,
     );
-    expect(ov).toContain("'lesson.summary.recompute'");
-    expect(ov).toMatch(/lessonId:\s*bundle\.roleplayId/);
+    expect(ov).toContain('refreshLessonSummary(userId, bundle.roleplayId)');
   });
 
   it('RoleplayLivekitService injects EventEmitter2 and emits the event from resultLesson', () => {

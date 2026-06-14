@@ -1,24 +1,22 @@
 /**
- * Regression (2026-06-13): Home total-score delta chip ("↑12") disappeared.
+ * Regression — Home total-score delta ("↑N / ↓N").
  *
- * Root cause: when Home switched to the per-level snapshot (2026-06-11), the
- * GLOBAL getEvaluationSnapshot returned `totalScoreDelta` but the per-level
- * getLevelScopedSnapshot HARD-CODED `totalScoreDelta: null` → FE
- * (`data.evaluation.totalScoreDelta`) always got null → chip hidden.
+ * 2026-06-13: restored the chip (per-lesson trend proxy).
+ * 2026-06-14 (Mục 1 audit): that proxy was WRONG — it showed the per-lesson
+ * recompute delta (e.g. a Speak lesson 85→75 = ↓10) instead of the change of the
+ * Home TOTAL (1→38 = +37). Replaced with a real per-(user,level) SNAPSHOT taken
+ * at session boundaries (result-screen views): delta = current total − previous
+ * total, null first time, and unchanged when the total doesn't move.
  *
- * Fix: per-level snapshot computes the real delta = the latest-updated lesson's
- * `dimensions.trend.delta.totalEvaluationScore` in that level (the session the
- * learner just practised), null only when there is no prior session.
- *
- * Lock: getLevelScopedSnapshot must NOT hard-code null and must source the
- * delta from the trend column (latest lesson) — fail loudly if a refactor
- * reverts it.
+ * Locks: getLevelScopedSnapshot reads delta from the snapshot table (NOT the old
+ * trend ARRAY_AGG); snapshotHomeTotal computes delta = current − previous, writes
+ * only on change, null on first; the recompute handler chốt the snapshot.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 
-describe('EvaluationService — per-level totalScoreDelta (regression)', () => {
+describe('EvaluationService — Home totalScoreDelta via snapshot (regression)', () => {
   const SRC = path.join(__dirname, 'evaluation.service.ts');
   let source = '';
 
@@ -26,25 +24,37 @@ describe('EvaluationService — per-level totalScoreDelta (regression)', () => {
     source = fs.readFileSync(SRC, 'utf8');
   });
 
-  function levelSnapshotRegion(): string {
-    const start = source.indexOf('private async getLevelScopedSnapshot(');
+  function region(header: string, len = 4000): string {
+    const start = source.indexOf(header);
     expect(start).toBeGreaterThan(0);
-    return source.slice(start, start + 7000);
+    return source.slice(start, start + len);
   }
 
-  it('does NOT hard-code totalScoreDelta to null', () => {
-    const region = levelSnapshotRegion();
-    expect(region).not.toContain('totalScoreDelta: null');
+  it('getLevelScopedSnapshot reads delta from the snapshot table, NOT the old trend proxy', () => {
+    const r = region('private async getLevelScopedSnapshot(', 7000);
+    expect(r).toContain('UserLevelScoreSnapshot');
+    expect(r).toMatch(/totalScoreDelta\s*=\s*\n?\s*snap && snap\.totalDelta != null/);
+    // old wrong proxy must be gone
+    expect(r).not.toContain("dimensions->'trend'->'delta'->>'totalEvaluationScore'");
+    expect(r).not.toContain('r.total_delta');
   });
 
-  it('sources the delta from the latest lesson trend.delta and rounds it', () => {
-    const region = levelSnapshotRegion();
-    // SQL pulls the most-recently-updated lesson's delta from the trend column
-    expect(region).toContain("dimensions->'trend'->'delta'->>'totalEvaluationScore'");
-    expect(region).toContain('ORDER BY updated_at DESC');
-    // returned field: real number when present, null only when no prior session
-    expect(region).toMatch(
-      /totalScoreDelta:\s*r\.total_delta != null \? Math\.round\(num\(r\.total_delta\)\) : null/,
-    );
+  it('snapshotHomeTotal: delta = current − previous, write only on change, null first time', () => {
+    const r = region('async snapshotHomeTotal(', 2500);
+    expect(r).toContain('getLevelScopedSnapshot(userId, level)');
+    expect(r).toContain('UserLevelScoreSnapshot');
+    // first time → delta null
+    expect(r).toMatch(/totalDelta:\s*null/);
+    // on change → delta = current − prev
+    expect(r).toContain('existing.totalDelta = current - prev');
+    expect(r).toContain('if (current !== prev)');
+  });
+
+  it('the recompute handler chốt the snapshot after the lesson summary write', () => {
+    const r = region('async handleLessonSummaryRecompute(', 900);
+    const refreshIdx = r.indexOf('this.refreshLessonSummary(');
+    const snapIdx = r.indexOf('this.snapshotHomeTotal(userId)');
+    expect(refreshIdx).toBeGreaterThan(0);
+    expect(snapIdx).toBeGreaterThan(refreshIdx);
   });
 });

@@ -63,9 +63,11 @@ import { RoleplayEvaluationDto } from '../dtos/roleplay-evaluation.dto';
 import { SpeakEvaluationDto } from '../dtos/speak-evaluation.dto';
 import { EvaluationHistory } from '../entities/evalution-history.entity';
 import { LessonEvaluationSummary } from '../entities/lesson-evaluation-summary.entity';
+import { UserLevelScoreSnapshot } from '../entities/user-level-score-snapshot.entity';
 import {
   buildMinimalPronunciation,
   extractPaAvg,
+  extractPaAvgFromRows,
   extractPronunciationIssues,
   getRecognizedText,
   getWavMetaFromBuffer,
@@ -1592,14 +1594,6 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
          COALESCE(ROUND(AVG(NULLIF((dimensions->>'grammar')::numeric, 0))), 0)        AS grammar,
          COALESCE(ROUND(AVG(NULLIF((dimensions->>'communication')::numeric, 0))), 0)  AS communication,
          COALESCE(ROUND(AVG(NULLIF(total_evaluation_score, 0))::numeric, 0), 0)       AS total_score,
-         -- Delta tổng điểm cho chip "↑N" trên Home: lấy trend.delta.totalEvaluationScore
-         -- của lesson MỚI CẬP NHẬT NHẤT trong level (= phiên user vừa luyện) → "lần
-         -- này tăng bao nhiêu". NULL khi chưa có phiên trước (lần đầu → FE ẩn chip).
-         (ARRAY_AGG(
-            (dimensions->'trend'->'delta'->>'totalEvaluationScore')::numeric
-            ORDER BY updated_at DESC NULLS LAST
-          ) FILTER (WHERE (dimensions->'trend'->'delta'->>'totalEvaluationScore') IS NOT NULL)
-         )[1]                                                                          AS total_delta,
          COUNT(*)                                                                      AS n
        FROM scoped WHERE lvl = $2`,
       [userId, level],
@@ -1633,6 +1627,15 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
         { countZeroAsScore: true },
       ),
     );
+    // 2026-06-14 (Mục 1 audit): delta = thay đổi TỔNG Home giữa 2 PHIÊN (snapshot
+    // tại ranh giới phiên), KHÔNG phải proxy per-lesson trend cũ (hiện ↓10 dù tổng
+    // thật +37). Đọc từ user_level_score_snapshot; null khi chưa có phiên trước.
+    const snap = await this.dataSource
+      .getRepository(UserLevelScoreSnapshot)
+      .findOne({ where: { userId, level } })
+      .catch(() => null); // bảng có thể chưa tồn tại trong cửa sổ deploy → Home không vỡ
+    const totalScoreDelta =
+      snap && snap.totalDelta != null ? Math.round(Number(snap.totalDelta)) : null;
     return {
       currentLevel: level,
       averageSkillScores: [
@@ -1643,10 +1646,7 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
         { skill: 'communication', score: communication },
       ],
       totalScoreCurrent,
-      // 2026-06-13 (Home: chip ↑delta biến mất sau khi chuyển per-level): khôi
-      // phục field `totalScoreDelta`. Lấy delta của lesson vừa cập nhật trong
-      // level (real data từ trend.delta), null khi chưa có phiên trước → FE ẩn chip.
-      totalScoreDelta: r.total_delta != null ? Math.round(num(r.total_delta)) : null,
+      totalScoreDelta,
     };
   }
 
@@ -1822,6 +1822,48 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
   }
 
   /**
+   * Mục 1 (2026-06-14): chốt SNAPSHOT tổng điểm Home (per-level của user) tại RANH
+   * GIỚI PHIÊN học (lúc xem màn Kết quả). Delta "↑N/↓N" trên Home = tổng hiện tại
+   * − tổng phiên trước. CHỈ ghi khi tổng THỰC SỰ đổi → xem lại màn Kết quả nhiều
+   * lần KHÔNG reset delta về 0. Best-effort. Gọi từ recompute handler + các endpoint
+   * result (Learning/Speak/RolePlay/Overall) — mỗi cái là 1 lần "kết thúc 1 tab".
+   */
+  async snapshotHomeTotal(userId: string): Promise<void> {
+    if (!userId) return;
+    try {
+      const profRows = await this.dataSource.query(
+        // profiles.level là enum (level_enum) — value '1'..'6'; cast enum→text→int.
+        `SELECT COALESCE(level, current_level)::text::int AS lvl FROM profiles WHERE user_id = $1 LIMIT 1`,
+        [userId],
+      );
+      const level = Number(profRows?.[0]?.lvl ?? 0);
+      if (!level) return;
+      // Tổng Home per-level hiện tại (cùng công thức getLevelScopedSnapshot).
+      const snapshot = await this.getLevelScopedSnapshot(userId, level);
+      const current = Math.round(Number(snapshot.totalScoreCurrent ?? 0));
+      const repo = this.dataSource.getRepository(UserLevelScoreSnapshot);
+      const existing = await repo.findOne({ where: { userId, level } });
+      if (!existing) {
+        // Lần đầu → chưa có phiên trước → delta null (FE ẩn chip).
+        await repo.save(repo.create({ userId, level, totalScore: current, totalDelta: null }));
+        return;
+      }
+      const prev = Math.round(Number(existing.totalScore ?? 0));
+      if (current !== prev) {
+        existing.totalDelta = current - prev;
+        existing.totalScore = current;
+        await repo.save(existing);
+      }
+      // current === prev → tổng không đổi (xem lại result) → GIỮ NGUYÊN delta cũ.
+    } catch (err) {
+      this.logger.error(
+        `snapshotHomeTotal failed for ${userId}: ${String(err)}`,
+        'EvaluationService',
+      );
+    }
+  }
+
+  /**
    * Recompute a per-lesson summary off an event (avoids a circular dep between
    * RolePlayLivekitModule ↔ EvaluationModule — mirror of user.summary.recompute).
    * Fired when a RolePlay session completes through a backend choke-point
@@ -1837,6 +1879,9 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
     if (!userId || !lessonId) return;
     try {
       await this.refreshLessonSummary(userId, lessonId);
+      // Mục 1 (2026-06-14): chốt snapshot tổng Home SAU khi lesson summary đã ghi
+      // (ranh giới phiên) → delta "↑N/↓N" = tổng hiện tại − tổng phiên trước.
+      await this.snapshotHomeTotal(userId);
       // Invalidate AFTER the row is written (not before, in resultLesson) so the
       // next Home read repopulates profileByUser/progressEvaluation from the
       // freshly-written roleplay summary instead of racing the async write.
@@ -1864,7 +1909,6 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
     const grammar = learningMap.get(LearningStepTypeEnum.GRAMMAR);
     const blank = learningMap.get(LearningStepTypeEnum.BLANK);
 
-    const speak = otherMap.get(EvaluationTypeEnum.SPEAK);
     const roleplay = otherMap.get(EvaluationTypeEnum.ROLEPLAY);
 
     const learningMetrics = await this.computeLearningMetricsByHistory(userId, lessonId);
@@ -1875,8 +1919,16 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
         ? learningMetrics.tab1Score
         : null;
 
-    const speakPa = extractPaAvg(speak);
-    const roleplayPa = extractPaAvg(roleplay);
+    // Mục 2 (2026-06-14): điểm PA per-lesson = TB CẢ BUỔI (mọi utterance), KHÔNG
+    // chỉ lấy row mới nhất (pickLatestByKey) — câu cuối thường yếu nhất làm Home
+    // pron/flu thấp hơn & lệch màn Kết quả (vốn đã TB cả buổi). `speak`/`roleplay`
+    // (latest) vẫn giữ cho các đọc gpt_eval phía dưới.
+    const speakPa = extractPaAvgFromRows(
+      others.filter((h) => h.evaluationType === EvaluationTypeEnum.SPEAK),
+    );
+    const roleplayPa = extractPaAvgFromRows(
+      others.filter((h) => h.evaluationType === EvaluationTypeEnum.ROLEPLAY),
+    );
 
     const pronunciation = calculatePronunciationScore({
       LP_Tab2_Speak: { pron_score: speakPa.pron },

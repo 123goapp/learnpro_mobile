@@ -113,6 +113,26 @@ export function extractPaAvg(history?: EvaluationHistory | null) {
   };
 }
 
+/**
+ * 2026-06-14 (Mục 2 audit): trung bình PA (pron/fluency/prosody) trên TOÀN BỘ
+ * utterance của 1 buổi, thay vì chỉ lấy row mới nhất (pickLatestByKey) — vốn
+ * khiến điểm per-lesson Speak chỉ phản ánh CÂU CUỐI (thường yếu nhất) → lệch so
+ * với màn Kết quả (đã là TB cả buổi). Bỏ qua row không có điểm tương ứng (NULL/0
+ * cho từng metric) để 1 utterance thiếu prosody không kéo trung bình xuống.
+ */
+export function extractPaAvgFromRows(rows: Array<EvaluationHistory | null | undefined>) {
+  const valid = (rows ?? []).filter(Boolean) as EvaluationHistory[];
+  const avgOf = (pick: (pa: { pron: number; fluency: number; prosody: number }) => number) => {
+    const vals = valid.map((r) => pick(extractPaAvg(r))).filter((v) => typeof v === 'number' && v > 0);
+    return vals.length ? vals.reduce((s, v) => s + v, 0) / vals.length : 0;
+  };
+  return {
+    pron: avgOf((pa) => pa.pron),
+    fluency: avgOf((pa) => pa.fluency),
+    prosody: avgOf((pa) => pa.prosody),
+  };
+}
+
 export function extractLearningMetric(
   history: EvaluationHistory | null,
   key: string,

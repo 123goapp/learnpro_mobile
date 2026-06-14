@@ -5,6 +5,7 @@ import { EvaluationController } from './controllers/evaluation.controller';
 import { InternalEvaluationController } from './controllers/internal-evaluation.controller';
 import { LessonEvaluationSummary } from './entities/lesson-evaluation-summary.entity';
 import { UserEvaluationSummary } from './entities/user-evaluation-summary.entity';
+import { UserLevelScoreSnapshot } from './entities/user-level-score-snapshot.entity';
 import { EvaluationService } from './services/evaluation.service';
 import { EvaluationHistoryService } from './services/evalution-history.service';
 import { ProfileLevelModule } from '@modules/profile-level/profile-level.module';
@@ -26,6 +27,7 @@ import { CoinModule } from '@modules/coin/coin.module';
       EvaluationHistory,
       LessonEvaluationSummary,
       UserEvaluationSummary,
+      UserLevelScoreSnapshot,
       EvaluationHistoryFolder,
     ]),
     AzurePronunciationModule,

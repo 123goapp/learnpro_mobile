@@ -549,6 +549,9 @@ export class LessonsService {
     // Bug 2026-06-05: viewing a tab result is the "finished a tab" moment → try
     // to advance the daily streak (gated to "scored today" inside the service).
     await this.advanceStreakOnTabFinish(userId);
+    // Mục 1 (2026-06-14): xem màn Kết quả = ranh giới phiên → chốt snapshot tổng
+    // Home để tính delta đúng (Learning summary đã current từ per-utterance saves).
+    await this.evaluationService.snapshotHomeTotal(userId).catch(() => undefined);
     const cacheKey = CacheKeyRegistry.lessonResultLearning(userId, lessonBundleId);
     return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () =>
       this.buildLearningResult(lessonBundleId, userId),
@@ -591,6 +594,9 @@ Yêu cầu:
   ) {
     const result = toIntDeep(await this.buildLearningResult(lessonBundleId, userId));
     stream.onEvaluation(result);
+    // Mục 1 (2026-06-14): route Learning result đi qua stream này → chốt snapshot
+    // tổng Home tại đây (Learning summary đã current từ per-utterance saves).
+    await this.evaluationService.snapshotHomeTotal(userId).catch(() => undefined);
 
     const prompt = this.buildLearningSummaryPrompt({
       averageScore: result.averageScore,
@@ -624,6 +630,12 @@ Yêu cầu:
 
   async getSpeakResult(lessonBundleId: number, userId: string) {
     await this.advanceStreakOnTabFinish(userId); // Bug 2026-06-05 (streak)
+    // Mục 1 + 2 (2026-06-14): xem màn Kết quả Speak = ranh giới phiên. Gọi TRỰC TIẾP
+    // (lessons.service đã inject evaluationService — tin cậy hơn event): re-summarize
+    // lesson Speak (Mục 2: PA TB cả buổi) RỒI chốt snapshot tổng Home (Mục 1: delta đúng).
+    // lessonBundleId = speakId ở đây. Best-effort.
+    await this.evaluationService.refreshLessonSummary(userId, lessonBundleId).catch(() => undefined);
+    await this.evaluationService.snapshotHomeTotal(userId).catch(() => undefined);
     // const cacheKey = CacheKeyRegistry.lessonResultSpeak(userId, lessonBundleId);
     // return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () => {
     const bundle = await this.speakRepo.findOne({
@@ -658,12 +670,27 @@ Yêu cầu:
     // no previous → no delta. (was histories.slice(1) + an all-time average.)
     const { current: currentHistories, previous: previousHistories } =
       splitLatestSessions(histories);
-    const averageScore = this.avgBy(currentHistories, (h) => h.finalScore);
     const averageFluency = this.avgBy(currentHistories, (h) => h.fluencyScore);
     const averageAccuracy = this.avgBy(currentHistories, (h) => h.pronunciationScore);
     const averageProsody = this.avgBy(currentHistories, (h) => h.prosodyScore);
     const averageComScore = this.avgBy(currentHistories, (h) => h.completenessScore);
-    const previousAverageScore = this.avgBy(previousHistories, (h) => h.finalScore);
+    // Mục + (2026-06-14, user chốt): headline "Điểm trung bình" = TB CỦA 4 THẺ
+    // hiển thị (fluency/pronunciation/prosody/completeness), KHÔNG dùng
+    // avg(finalScore) (≈ chỉ điểm phát âm) như trước → khớp các thẻ user thấy.
+    const averageScore = this.avg(
+      [averageFluency, averageAccuracy, averageProsody, averageComScore],
+      true,
+    );
+    // Previous session cũng tính TB-4-thẻ để delta nhất quán với headline mới.
+    const previousAverageScore = this.avg(
+      [
+        this.avgBy(previousHistories, (h) => h.fluencyScore),
+        this.avgBy(previousHistories, (h) => h.pronunciationScore),
+        this.avgBy(previousHistories, (h) => h.prosodyScore),
+        this.avgBy(previousHistories, (h) => h.completenessScore),
+      ],
+      true,
+    );
     const hasPrevious = previousHistories.length > 0;
     const lowPronWords = currentHistories.map((h) => {
       const wordScores = this.extractWordScores(
@@ -803,9 +830,18 @@ Yêu cầu:
     // Bug 2026-06-13 (Home Giao tiếp = 0 sau khi xong roleplay LearnPath Tab 3):
     // agent ghi history_roleplay_livekit.summaryFeedback TRỰC TIẾP → updateLessonSummary
     // KHÔNG chạy → KHÔNG có dòng RolePlay trong lesson_evaluation_summaries → Home
-    // communication per-level = 0. Bottombar (resultLesson) đã emit recompute; LearnPath
-    // Tab 3 đi qua endpoint này nên emit luôn (lessonBundleId Ở ĐÂY = roleplayId).
-    this.eventEmitter.emit('lesson.summary.recompute', { userId, lessonId: lessonBundleId });
+    // communication per-level = 0. 2026-06-14: gọi TRỰC TIẾP (tin cậy hơn event) —
+    // re-summarize lesson RolePlay (lessonBundleId = roleplayId) + chốt snapshot tổng Home.
+    await this.evaluationService.refreshLessonSummary(userId, lessonBundleId).catch(() => undefined);
+    await this.evaluationService.snapshotHomeTotal(userId).catch(() => undefined);
+    // Bug 2026-06-14 (LearnPath Tab 3 KHÔNG "Done" dù xong 3 task + có điểm tổng kết —
+    // phải thoát vào lại roleplay 2 lần mới Done): agent ghi history_roleplay_livekit
+    // completionStatus=true TRỰC TIẾP (bypass backend) → cache learning:list KHÔNG bị
+    // xoá → getLessonSummaries đọc cache stale → Home/Tab3 chưa Done. Chỉ khi vào lại
+    // (chat-roleplay-livekit getProgress/getHistory) mới invalidateLearning. Xoá cache
+    // learning NGAY tại choke-point màn Kết quả (FE chạm SAU khi agent đã persist) →
+    // Home phản ánh Done LIỀN. Mirror fix bottombar resultLesson (§6 2026-06-12 1b).
+    await this.cacheInvalidation.invalidateLearning(userId).catch(() => undefined);
     const cacheKey = CacheKeyRegistry.lessonResultRoleplay(userId, lessonBundleId);
     return this.cacheService.remember(cacheKey, CacheTtlRegistry.lessonResult(), async () => {
       const bundle = await this.roleplayRepo.findOne({
@@ -935,16 +971,18 @@ Yêu cầu:
         throw new NotFoundException(`Lesson bundle not found: ${lessonBundleId}`);
       }
 
-      // Bug 2026-06-13: recompute the lesson's RolePlay summary so Home
-      // communication (per-level, from lesson_evaluation_summaries) reflects the
-      // session — the LearnPath roleplay agent writes summaryFeedback directly,
-      // bypassing the backend choke-point. Idempotent + best-effort via event.
+      // Bug 2026-06-13 + 2026-06-14: re-summarize lesson RolePlay (Home comm) + chốt
+      // snapshot tổng Home (delta). Gọi TRỰC TIẾP (tin cậy hơn event). Best-effort.
       if (bundle.roleplayId) {
-        this.eventEmitter.emit('lesson.summary.recompute', {
-          userId,
-          lessonId: bundle.roleplayId,
-        });
+        await this.evaluationService
+          .refreshLessonSummary(userId, bundle.roleplayId)
+          .catch(() => undefined);
       }
+      await this.evaluationService.snapshotHomeTotal(userId).catch(() => undefined);
+      // Bug 2026-06-14: agent ghi completion TRỰC TIẾP → cache learning:list stale →
+      // lesson Home không "Done". Xoá cache learning tại màn Kết quả tổng (cùng họ
+      // getRoleplayResult ở trên). Best-effort.
+      await this.cacheInvalidation.invalidateLearning(userId).catch(() => undefined);
 
       const allHistories = await this.evalRepo
         .createQueryBuilder('h')
