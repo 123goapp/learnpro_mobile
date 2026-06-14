@@ -1848,13 +1848,23 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
         await repo.save(repo.create({ userId, level, totalScore: current, totalDelta: null }));
         return;
       }
-      const prev = Math.round(Number(existing.totalScore ?? 0));
-      if (current !== prev) {
-        existing.totalDelta = current - prev;
-        existing.totalScore = current;
-        await repo.save(existing);
-      }
-      // current === prev → tổng không đổi (xem lại result) → GIỮ NGUYÊN delta cũ.
+      // Delta theo RANH GIỚI PHIÊN (2026-06-14): baseline = tổng Home ở phiên
+      // học TRƯỚC; delta = tổng hiện tại − baseline. Phân biệt phiên bằng time-gap:
+      //  • gap ≥ 10' (phiên MỚI) → baseline = tổng phiên trước (existing.totalScore)
+      //    → phiên KHÔNG đổi total ⇒ delta = 0 (không còn hiện delta cũ stale).
+      //  • gap < 10' (cùng phiên, result/overall/event gọi snapshot nhiều lần)
+      //    → GIỮ baseline cũ (= prevTotal − prevDelta) → delta không nhảy về 0
+      //    giữa các lần gọi (chống flicker). Suy baseline từ total−delta nên KHÔNG
+      //    cần thêm cột.
+      const SESSION_GAP_MS = 10 * 60 * 1000;
+      const prevTotal = Math.round(Number(existing.totalScore ?? 0));
+      const prevDelta = existing.totalDelta == null ? 0 : Math.round(Number(existing.totalDelta));
+      const lastAt = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+      const gapMs = lastAt ? Date.now() - lastAt : Number.MAX_SAFE_INTEGER;
+      const baseline = gapMs >= SESSION_GAP_MS ? prevTotal : prevTotal - prevDelta;
+      existing.totalScore = current;
+      existing.totalDelta = current - baseline;
+      await repo.save(existing);
     } catch (err) {
       this.logger.error(
         `snapshotHomeTotal failed for ${userId}: ${String(err)}`,
