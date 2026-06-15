@@ -91,6 +91,91 @@ _GUARD_TOKENS: tuple[str, ...] = (
 )
 _MAX_GUARD = max(len(t) for t in _GUARD_TOKENS)
 
+# ── Bare end_roleplay JSON PAYLOAD leaked as content (2026-06-14) ──────────────
+# Biến thể KHÁC `_CALL_START`/`_DIRECTIVE_LEAK`: LLM nhả thẳng OBJECT JSON tham số
+# của end_roleplay (`{ "highlights": [...], "errors_json": "...", "comm_score": 90,
+# ... }`) — KHÔNG có `end_roleplay(` lẫn `INVOKE`. Nhận diện bằng signature key
+# `errors_json`/`*_score` (KHÔNG bao giờ xuất hiện trong hội thoại roleplay → xoá
+# an toàn). Bổ trợ cho `end_roleplay_safety` (lớp đó RECOVER/trigger end; lớp này
+# SCRUB khỏi bubble/TTS).
+_END_RP_SIGNATURE = re.compile(
+    r'"(?:errors_json|comm_score|grammar_score|vocab_score)"'
+)
+_END_RP_FENCE = re.compile(r"```(?:json)?\s*\{[\s\S]*?\}\s*```", re.IGNORECASE)
+
+
+def _scan_balanced_braces(text: str, pos: int) -> tuple[int, bool]:
+    """Như `_scan_balanced` nhưng cho `{`…`}` (object JSON). Tôn trọng chuỗi/escape
+    nên `{`/`}` bên trong giá trị string (vd `errors_json`) không tính."""
+    depth = 1
+    j = pos
+    in_str: str | None = None
+    n = len(text)
+    while j < n:
+        ch = text[j]
+        if in_str is not None:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        elif ch in ('"', "'"):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1, True
+        j += 1
+    return n, False
+
+
+def _remove_end_rp_json(text: str) -> str:
+    """Xoá payload JSON end_roleplay rò ra content: fenced ```json {...}``` HOẶC
+    object `{...}` trần CÓ signature key. Giữ nguyên prose xung quanh."""
+    if not _END_RP_SIGNATURE.search(text):
+        return text
+
+    def _fence_sub(m: "re.Match[str]") -> str:
+        return "" if _END_RP_SIGNATURE.search(m.group(0)) else m.group(0)
+
+    text = _END_RP_FENCE.sub(_fence_sub, text)
+    out: list[str] = []
+    i = 0
+    while True:
+        b = text.find("{", i)
+        if b < 0:
+            out.append(text[i:])
+            break
+        end, complete = _scan_balanced_braces(text, b + 1)
+        if complete and _END_RP_SIGNATURE.search(text[b:end]):
+            out.append(text[i:b])  # bỏ cả object
+            i = end
+        else:
+            out.append(text[i : b + 1])
+            i = b + 1
+    return "".join(out)
+
+
+def _end_rp_json_hold(buf: str) -> int:
+    """Index để GIỮ LẠI payload JSON end_roleplay đang/đã hình thành (streaming
+    không nhả ra trước final flush); -1 nếu không có. Giữ từ `{`/fence mở object."""
+    m = _END_RP_SIGNATURE.search(buf)
+    if m:
+        start = max(buf.rfind("```", 0, m.start()), buf.rfind("{", 0, m.start()))
+        return start if start >= 0 else m.start()
+    # `{` chưa đóng + nhìn giống JSON (`{ "...`) hoặc vừa tới cuối buffer → giữ.
+    b = buf.find("{")
+    while b >= 0:
+        end, complete = _scan_balanced_braces(buf, b + 1)
+        if not complete:
+            if re.match(r'\{\s*("|$)', buf[b : b + 12]):
+                return b
+            break
+        b = buf.find("{", end)
+    return -1
+
 
 def _scan_balanced(text: str, pos: int) -> tuple[int, bool]:
     """Scan from `pos` (the index just after an opening '(') to the matching
@@ -196,6 +281,7 @@ def strip_tool_call_leak(text: str) -> str:
         return text
     cleaned = _remove_complete_calls(text)
     cleaned = _remove_directive_leaks(cleaned)
+    cleaned = _remove_end_rp_json(cleaned)
     inc = _incomplete_call_start(cleaned)
     if inc >= 0:
         cleaned = cleaned[:inc]
@@ -224,6 +310,9 @@ def _safe_emit_len(buf: str) -> int:
     p = _directive_prefix_hold(buf)
     if p >= 0:
         holds.append(p)
+    e = _end_rp_json_hold(buf)
+    if e >= 0:
+        holds.append(e)
     if holds:
         return min(holds)
     # Hold the longest suffix that is a prefix of some guard token.

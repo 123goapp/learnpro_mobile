@@ -295,3 +295,20 @@ def test_check_tasks_and_end_roleplay_tools_registered(agent_main_source):
     tools_list = m.group(1)
     assert "check_tasks" in tools_list
     assert "end_roleplay" in tools_list
+
+
+def test_no_extra_reply_after_completion_wrapup(agent_main_source):
+    """2026-06-14: sau khi roleplay KẾT THÚC (đủ task + đang/đã tổng kết),
+    on_user_turn_completed raise StopResponse → LLM KHÔNG sinh reply ngắn ("It…")
+    thừa cho lượt user lọt vào lúc nói summary (rồi bị FE cắt khi chuyển Kết quả)."""
+    src = agent_main_source
+    assert "StopResponse" in src, "phải import StopResponse"
+    i = src.index("async def on_user_turn_completed(")
+    body = src[i : i + 1000]
+    assert "completion_wrapup_started" in body
+    assert "roleplay_end_triggered" in body
+    assert "raise StopResponse()" in body
+    # backup: cắt generation đang dở sau khi emit lesson.completed
+    j = src.index("async def _emit_completion_summary(")
+    wrap = src[j : j + 3800]
+    assert ".interrupt()" in wrap

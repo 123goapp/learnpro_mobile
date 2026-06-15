@@ -190,3 +190,49 @@ def test_stream_drops_trailing_incomplete_call_at_eos():
     out = _run_stream(chunks)
     assert "end_roleplay" not in out
     assert out.strip() == "Bye!"
+
+
+# ── 2026-06-14: bare end_roleplay JSON PAYLOAD leaked as content ─────────────
+# Biến thể KHÁC call-syntax/directive: LLM nhả thẳng object JSON tham số
+# end_roleplay (`{ "highlights":..., "errors_json":..., "comm_score":90 }`) vào
+# bubble — không có `end_roleplay(` lẫn `INVOKE`. Nhận diện bằng signature key.
+_PAYLOAD = (
+    '{\n  "highlights": ["Asked about my family", "Friendly chat"],\n'
+    '  "errors_json": "[{\\"original\\":\\"What your name\\",'
+    '\\"correction\\":\\"What is your name\\"}]",\n'
+    '  "suggestions": ["Ask about your family members"],\n'
+    '  "comm_score": 90, "grammar_score": 80, "vocab_score": 85\n}'
+)
+
+
+def test_strip_removes_bare_end_roleplay_json_keeps_prose():
+    out = strip_tool_call_leak("Thanks for chatting! Goodbye.\n" + _PAYLOAD)
+    assert "errors_json" not in out
+    assert "comm_score" not in out
+    assert "highlights" not in out
+    assert "Goodbye." in out
+
+
+def test_strip_removes_fenced_end_roleplay_json():
+    out = strip_tool_call_leak('Great job!\n```json\n{"comm_score": 70, "errors_json": "[]"}\n```')
+    assert "comm_score" not in out and "errors_json" not in out
+    assert "Great job!" in out
+
+
+def test_strip_does_not_touch_legit_dialogue_with_brace():
+    legit = "Let's meet at 3 o'clock — my family {is} great!"
+    assert strip_tool_call_leak(legit) == legit
+
+
+def test_stream_holds_and_drops_payload_split_across_chunks():
+    chunks = [
+        "Thanks! Bye.\n{",
+        '\n  "highlights": ["x"],',
+        '\n  "comm_score": 90,',
+        ' "errors_json": "[]" }',
+    ]
+    out = _run_stream(chunks)
+    assert "comm_score" not in out
+    assert "errors_json" not in out
+    assert "highlights" not in out
+    assert "Bye." in out

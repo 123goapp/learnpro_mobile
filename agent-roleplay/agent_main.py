@@ -46,6 +46,7 @@ from livekit.agents import (
     RoomInputOptions,
     RoomOutputOptions,
     RunContext,
+    StopResponse,
     WorkerOptions,
     cli,
     function_tool,
@@ -194,6 +195,18 @@ class _FilteredAgent(Agent):
             yield chunk
 
     async def on_user_turn_completed(self, turn_ctx, new_message):  # type: ignore[override]
+        # 2026-06-14: phiên roleplay ĐANG KẾT THÚC (đã đủ task + đang/đã tổng kết)
+        # → KHÔNG để LLM trả lời thêm lượt user nào. Nếu không, lượt user lọt vào
+        # lúc agent đang nói tổng kết sẽ sinh 1 reply ngắn ("It…") ngay sau summary,
+        # rồi bị FE cắt khi chuyển màn Kết quả. `completion_wrapup_started` set ở
+        # end_roleplay (TRƯỚC khi generate summary) nên phủ trọn cửa sổ.
+        sess = getattr(self, "session", None)
+        ud = getattr(sess, "userdata", None) if sess is not None else None
+        if ud is not None and (
+            getattr(ud, "completion_wrapup_started", False)
+            or getattr(ud, "roleplay_end_triggered", False)
+        ):
+            raise StopResponse()
         # Cost: cap chat history sent to the LLM (system prefix always kept by
         # truncate → prompt cache intact; only oldest turns dropped). 2026-06-13.
         try:
@@ -348,6 +361,15 @@ async def _emit_completion_summary(sess: Any) -> None:
         log.info("[wrapup] emitted lesson.completed after spoken summary")
     except Exception as e:  # noqa: BLE001
         log.warning("[wrapup] emit_lesson_completed failed: %s", e)
+    # Belt-and-suspenders (2026-06-14): cắt mọi generation đang dở (vd mảnh "It…"
+    # cho lượt user lọt vào lúc nói summary). Guard StopResponse ở
+    # on_user_turn_completed là chính; đây là backup. interrupt() trả Future →
+    # fire-and-forget.
+    try:
+        if live is not None:
+            live.interrupt()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ─── Session state — bundles everything the function_tool callbacks need ────
@@ -1072,6 +1094,15 @@ async def entrypoint(ctx: JobContext) -> None:
             asyncio.create_task(_assess_and_broadcast(text))
         else:
             asyncio.create_task(emit_evaluation_skipped(ctx.room))
+
+    # DIAG 2026-06-14 (RolePlay voice không nhận): theo dõi VAD phát hiện giọng
+    # user. "listening → speaking" = VAD CÓ nhận audio mic; nếu không bao giờ
+    # thấy "speaking" → audio mic không tới VAD (vấn đề ở subscribe/track).
+    @session.on("user_state_changed")
+    def _on_user_state_diag(ev):  # type: ignore[no-untyped-def]
+        old = getattr(ev, "old_state", "?")
+        new = getattr(ev, "new_state", "?")
+        log.info("[diag] user_state: %s → %s", old, new)
 
     # ── Hook AI turn commits: persist to DB + JSON-in-text safety net ─
     @session.on("conversation_item_added")

@@ -161,6 +161,11 @@ class AzureSTT(stt.STT):
         return self._last_lang
 
     async def _recognize_impl(self, buffer, *, language=None, conn_options=None, **kwargs):  # type: ignore[override]
+        # DIAG 2026-06-14 (RolePlay voice không nhận): xác nhận AgentSession CÓ
+        # gọi recognize sau khi VAD segment audio. Nếu thấy ENTER mà không thấy
+        # "[AzureSTT] text=..." → Azure recognize lỗi/hang; nếu KHÔNG thấy ENTER
+        # → VAD/turn-detection không trigger recognize (vấn đề ở pipeline).
+        log.info("[AzureSTT][diag] _recognize_impl ENTER — VAD đã segment audio, gọi Azure recognize")
         pcm = _buffer_to_pcm16k_mono(buffer)
         text, detected, scores = await asyncio.to_thread(
             _recognize_and_assess,
