@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsEnum, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsEnum, IsInt, IsObject, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { DeviceCategory } from '../../../common/enums/device-category.enum';
 
 export class LoginDeviceDto {
@@ -13,10 +13,17 @@ export class LoginDeviceDto {
   @IsEnum(DeviceCategory)
   deviceCategory: DeviceCategory;
 
-  @ApiPropertyOptional({ example: 'GMT+7' })
+  @ApiPropertyOptional({ example: 'Asia/Bangkok', description: 'IANA TimeZone.current.identifier (ưu tiên, DST-aware)' })
   @IsOptional()
   @IsString()
   timeZone?: string;
+
+  @ApiPropertyOptional({ example: 420, description: 'TimeZone.current.secondsFromGMT()/60 (số nguyên phút) — fallback bất biến locale' })
+  @IsOptional()
+  @IsInt()
+  @Min(-840)
+  @Max(840)
+  utcOffsetMinutes?: number;
 
   @ApiPropertyOptional({ example: 'fcm_push_token' })
   @IsOptional()

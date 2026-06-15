@@ -19,6 +19,7 @@ import { PaymentStatus } from '../../../common/enums/payment-status.enum';
 import { AUTH_ERROR, AUTH_MESSAGE, SESSION_TTL_SECONDS } from '../const/auth.const';
 import { LoginDeviceDto } from '../dtos/login-device.dto';
 import { LoginSocialDto } from '../dtos/login-social.dto';
+import { resolveTimeZoneInput } from 'src/common/utils/timezone.util';
 import { RefreshTokenDto } from '../dtos/refresh-token.dto';
 import { RefreshCache, RefreshTokenPayload, SessionCache } from '../interfaces/auth.interface';
 
@@ -203,6 +204,10 @@ export class AuthService {
   }
 
   async loginDevice(payload: LoginDeviceDto) {
+    // Hợp nhất timezone FE gửi (IANA `timeZone` ưu tiên DST-aware, fallback
+    // `utcOffsetMinutes` số nguyên) → mọi set-site users.time_zone bên dưới dùng
+    // giá trị đã chuẩn hoá. 2026-06-14.
+    payload.timeZone = resolveTimeZoneInput(payload.timeZone, payload.utcOffsetMinutes) ?? undefined;
     const deviceCacheKey = CacheKeyRegistry.authDevice(payload.deviceId);
     const deviceUserCacheKey = CacheKeyRegistry.authDeviceUser(payload.deviceId);
     const now = new Date();
@@ -357,6 +362,8 @@ export class AuthService {
   }
 
   async loginSocial(payload: LoginSocialDto) {
+    // Hợp nhất timezone (IANA ưu tiên, fallback utcOffsetMinutes) — xem loginDevice.
+    payload.timeZone = resolveTimeZoneInput(payload.timeZone, payload.utcOffsetMinutes) ?? undefined;
     const decoded = await this.firebaseService.verifyIdToken(payload.idToken);
 
     let user = await this.userRepository.findOne({ where: { firebaseUid: decoded.uid } });

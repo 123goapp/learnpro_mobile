@@ -42,6 +42,33 @@ export function parseOffsetMinutes(input?: string | null): number | null {
   return null;
 }
 
+/**
+ * Hợp nhất 2 nguồn timezone FE gửi về 1 chuỗi lưu `users.time_zone`:
+ *   1. Ưu tiên `timeZone` (IANA `TimeZone.current.identifier` — DST-aware, tính
+ *      lại offset mỗi query) NẾU parse được.
+ *   2. Fallback `utcOffsetMinutes` (số nguyên = `secondsFromGMT()/60`, vd 420) —
+ *      BẤT BIẾN với locale/parse lỗi (chống ca "GMT+7"/"غرينتش+7" mangled). Lưu
+ *      dạng chuỗi số ("420") mà `parseOffsetMinutes` đọc được.
+ *   3. Giữ raw `timeZone` (kể cả không parse được) để tương thích ngược.
+ * Trả null khi cả hai vắng.
+ */
+export function resolveTimeZoneInput(
+  timeZone?: string | null,
+  utcOffsetMinutes?: number | null,
+): string | null {
+  const tz = (timeZone ?? '').trim();
+  // timeZone hợp lệ = IANA (moment-timezone, DST-aware) HOẶC offset/GMT parse được.
+  if (tz && (moment.tz.zone(tz) || parseOffsetMinutes(tz) !== null)) return tz;
+  if (
+    typeof utcOffsetMinutes === 'number' &&
+    Number.isFinite(utcOffsetMinutes) &&
+    Math.abs(utcOffsetMinutes) <= MAX_OFFSET_MIN
+  ) {
+    return String(Math.trunc(utcOffsetMinutes));
+  }
+  return tz || null;
+}
+
 /** Trả về Moment ở GIỜ ĐỊA PHƯƠNG của user cho `date`, theo timeZone bất kỳ. */
 export function getLocalMoment(date: Date, raw?: string | null): moment.Moment {
   const input = (raw ?? '').trim();
