@@ -1,5 +1,6 @@
 import { UserEvaluationSummary } from '@modules/evaluation/entities/user-evaluation-summary.entity';
 import { Profile } from '@modules/profile/entities/profile.entity';
+import { User } from '@modules/user/entities/user.entity';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -20,6 +21,8 @@ export class RankService {
     private readonly userEvalRepo: Repository<UserEvaluationSummary>,
     @InjectRepository(Profile)
     private readonly profileRepo: Repository<Profile>,
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
     private readonly cacheInvalidation: CacheInvalidationService,
   ) {}
 
@@ -131,8 +134,18 @@ export class RankService {
 
     const topRankers = await this.getTopRankers(3, latest.cefrLevel, latest.createdAt);
 
+    // 2026-06-14: trả name + avatar của chính user (hàng "vị trí của bạn") để FE
+    // hiển thị mà không phải tự ghép từ session. Additive, FE-impact=0.
+    const selfProfile = await this.profileRepo.findOne({
+      where: { userId },
+      select: ['userId', 'name'],
+    });
+    const selfAvatar = (await this.resolveAvatarMap([userId])).get(userId) ?? null;
+
     return {
       userId,
+      name: selfProfile?.name ?? null,
+      avatar: selfAvatar,
       cefrLevel: latest.cefrLevel,
       position: latest.rankPosition,
       totalUsers: latest.totalUsers,
@@ -166,14 +179,29 @@ export class RankService {
       : [];
     const nameMap = new Map(profiles.map((p) => [p.userId, p.name]));
 
+    // 2026-06-14: leaderboard thiếu AVATAR → FE không hiển thị ảnh các ranker.
+    // Resolve avatar từ users.avatar_url theo userId (additive, FE-impact=0).
+    const avatarMap = await this.resolveAvatarMap(userIds);
+
     return rows.map((r) => ({
       userId: r.userId,
       name: nameMap.get(r.userId) ?? null,
+      avatar: avatarMap.get(r.userId) ?? null,
       cefrLevel: r.cefrLevel,
       position: r.rankPosition,
       totalUsers: r.totalUsers,
       score: r.score ?? 0,
       snapshotAt: r.createdAt,
     }));
+  }
+
+  /** Map userId → avatar URL (users.avatar_url). Best-effort; null khi thiếu. */
+  private async resolveAvatarMap(userIds: string[]): Promise<Map<string, string | null>> {
+    if (!userIds.length) return new Map();
+    const users = await this.userRepo.find({
+      where: { id: In(userIds) },
+      select: ['id', 'avatarUrl'],
+    });
+    return new Map(users.map((u) => [u.id as string, u.avatarUrl ?? null]));
   }
 }

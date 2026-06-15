@@ -26,3 +26,25 @@ describe('RankService — leaderboard name (Bug 2)', () => {
     expect(SVC).toContain('cefrLevel: level');
   });
 });
+
+/**
+ * 2026-06-14 — [Process/Leaderboard] thiếu AVATAR → FE không hiển thị ảnh ranker.
+ * getTopRankers + getRankInfo trả thêm field `avatar` (users.avatar_url). Additive.
+ */
+describe('RankService — leaderboard avatar (regression)', () => {
+  it('resolve avatar từ users.avatar_url qua userRepo (helper resolveAvatarMap)', () => {
+    expect(SVC).toContain('private async resolveAvatarMap(');
+    expect(SVC).toContain('this.userRepo.find({');
+    expect(SVC).toMatch(/select:\s*\['id',\s*'avatarUrl'\]/);
+    expect(SVC).toContain('u.avatarUrl ?? null');
+  });
+
+  it('topRankers trả field avatar', () => {
+    expect(SVC).toMatch(/avatar:\s*avatarMap\.get\(r\.userId\)\s*\?\?\s*null/);
+  });
+
+  it('getRankInfo trả avatar + name của chính user (hàng vị trí của bạn)', () => {
+    expect(SVC).toContain('avatar: selfAvatar');
+    expect(SVC).toMatch(/name:\s*selfProfile\?\.name\s*\?\?\s*null/);
+  });
+});
