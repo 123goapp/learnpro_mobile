@@ -16,6 +16,7 @@ import { User } from '@modules/user/entities/user.entity';
 import { Character } from '@modules/character/entities/character.entity';
 import { CharacterUnlockType } from '../../../common/enums/character-unlock-type.enum';
 import { PaymentStatus } from '../../../common/enums/payment-status.enum';
+import { Gender } from '../../../common/enums/gender.enum';
 import { FreetalkHistory } from '@modules/freetalk/entities/freetalk-history.entity';
 import {
   FreetalkHistoryType,
@@ -77,10 +78,18 @@ export class AgentContextService {
   private resolveTutorTts(
     user: User | null,
     tutor: Character | null,
-  ): { provider: 'elevenlabs' | 'openai'; voice: string | null } {
+  ): {
+    provider: 'elevenlabs' | 'openai';
+    voice: string | null;
+    openaiVoice: string;
+  } {
+    // Giọng OpenAI "tương ứng" tutor (gpt-4o-mini-tts, theo giới tính, ổn định
+    // per-tutor) — LUÔN trả về để agent dùng làm: (a) giọng khi không premium,
+    // (b) GIỌNG FALLBACK khi ElevenLabs lỗi/HẾT QUOTA lúc synth (FallbackAdapter).
+    const openaiVoice = this.resolveTutorOpenAiVoice(tutor);
     const code = tutor?.codeElevenlabVoice ?? null;
     const hasEleven = !!code && code !== 'OpenAI_TTS';
-    if (!hasEleven) return { provider: 'openai', voice: null };
+    if (!hasEleven) return { provider: 'openai', voice: null, openaiVoice };
 
     // Trial premium = đang trong cửa sổ trial (active) VÀ chưa tiêu hết 20' (used=false).
     // Việc "tiêu" trial (set used=true khi đủ 20' học) làm ở user.service.updateTime,
@@ -91,8 +100,33 @@ export class AgentContextService {
       user?.paymentStatus === PaymentStatus.PAID ||
       trialPremium ||
       tutor?.unlockType === CharacterUnlockType.COIN;
-    if (!allowed) return { provider: 'openai', voice: null };
-    return { provider: 'elevenlabs', voice: code };
+    if (!allowed) return { provider: 'openai', voice: null, openaiVoice };
+    return { provider: 'elevenlabs', voice: code, openaiVoice };
+  }
+
+  /**
+   * Giọng OpenAI gpt-4o-mini-tts "tương ứng" tutor. Dùng cho nhánh OpenAI thuần
+   * LẪN fallback khi ElevenLabs hết quota/lỗi. Thứ tự:
+   *  1) GIỌNG PIN SẴN per-tutor ở cột `characters.openai_voice` (ưu tiên — chủ
+   *     động chọn giọng hợp persona; chạy 1 lần/phiên, không tải server).
+   *  2) Fallback suy theo GIỚI TÍNH + hash tên (tutor chưa set / giá trị lạ) →
+   *     mỗi tutor vẫn ra 1 giọng nhất quán, hợp giới tính.
+   * (Giọng hợp lệ gpt-4o-mini-tts — KHÔNG gồm cedar/marin chỉ có ở realtime.)
+   */
+  private resolveTutorOpenAiVoice(tutor: Character | null): string {
+    const VALID = new Set([
+      'alloy', 'ash', 'ballad', 'coral', 'echo', 'fable',
+      'nova', 'onyx', 'sage', 'shimmer', 'verse',
+    ]);
+    const pinned = (tutor?.openaiVoice ?? '').trim().toLowerCase();
+    if (VALID.has(pinned)) return pinned;
+    const FEMALE = ['nova', 'shimmer', 'coral', 'sage', 'fable'];
+    const MALE = ['onyx', 'echo', 'ash', 'ballad', 'verse'];
+    const list = tutor?.gender === Gender.MALE ? MALE : FEMALE;
+    const key = String(tutor?.name ?? tutor?.id ?? '');
+    let h = 0;
+    for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+    return list[h % list.length] ?? 'nova';
   }
 
   async getLearningContext(lessonId: number, userId?: string) {

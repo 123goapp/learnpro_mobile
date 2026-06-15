@@ -80,6 +80,13 @@ export class Character extends AppBaseEntity {
   @Column({ name: 'code_elevenlab_voice', type: 'varchar', length: 120, nullable: true })
   codeElevenlabVoice?: string | null;
 
+  // Giọng OpenAI gpt-4o-mini-tts pin riêng cho tutor — dùng cho (a) nhánh OpenAI
+  // thuần (tutor không premium), (b) GIỌNG FALLBACK khi ElevenLabs lỗi/hết quota.
+  // NULL ⇒ backend tự suy theo gender (resolveTutorOpenAiVoice). Giá trị hợp lệ:
+  // alloy/ash/ballad/coral/echo/fable/nova/onyx/sage/shimmer/verse.
+  @Column({ name: 'openai_voice', type: 'varchar', length: 40, nullable: true })
+  openaiVoice?: string | null;
+
   // Tutor có được unlock sẵn trong phiên dùng thử Premium (lần đầu mở app) không.
   @Column({ name: 'trial_first_time', type: 'boolean', default: false })
   trialFirstTime: boolean;

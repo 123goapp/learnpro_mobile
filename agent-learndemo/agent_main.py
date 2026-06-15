@@ -64,6 +64,15 @@ except Exception:  # noqa: BLE001
     _elevenlabs = None  # type: ignore
     _ELEVENLABS_OK = False
 
+# FallbackAdapter: ElevenLabs lỗi/HẾT QUOTA lúc synth → tự rớt sang OpenAI TTS.
+try:  # pragma: no cover
+    from livekit.agents.tts import FallbackAdapter as _TTSFallbackAdapter  # type: ignore
+
+    _TTS_FALLBACK_OK = True
+except Exception:  # noqa: BLE001
+    _TTSFallbackAdapter = None  # type: ignore
+    _TTS_FALLBACK_OK = False
+
 try:
     from livekit.plugins.turn_detector.multilingual import MultilingualModel
     _TURN_DETECTOR_AVAILABLE = True
@@ -99,23 +108,31 @@ log = logging.getLogger("agent.main")
 
 
 def _build_tts(ctx: dict, cfg):
-    """Chọn TTS theo ctx['tts'] (ElevenLabs nếu đủ điều kiện, ngược lại OpenAI)."""
+    """Chọn TTS theo ctx['tts']: ElevenLabs LÀM CHÍNH + OpenAI(openaiVoice tương
+    ứng tutor) LÀM FALLBACK qua FallbackAdapter (ElevenLabs lỗi/HẾT QUOTA lúc
+    synth → tự rớt OpenAI, không mất tiếng); ngược lại OpenAI thẳng voice tutor."""
     import os
     tts_cfg = (ctx or {}).get("tts") or {}
     provider = tts_cfg.get("provider")
     voice = tts_cfg.get("voice")
+    openai_voice = tts_cfg.get("openaiVoice") or cfg.openai_tts_voice
+    openai_tts = openai.TTS(model="gpt-4o-mini-tts", voice=openai_voice)
     if provider == "elevenlabs" and voice and _ELEVENLABS_OK:
         try:
-            log.info("[TTS] ElevenLabs voice_id=%s", voice)
-            return _elevenlabs.TTS(
+            eleven_tts = _elevenlabs.TTS(
                 voice_id=voice,
                 model="eleven_turbo_v2_5",
                 api_key=(os.environ.get("ELEVEN_API_KEY") or os.environ.get("ELEVENLABS_API_KEY")),
             )
+            if _TTS_FALLBACK_OK:
+                log.info("[TTS] ElevenLabs voice_id=%s + fallback OpenAI voice=%s", voice, openai_voice)
+                return _TTSFallbackAdapter([eleven_tts, openai_tts])
+            log.info("[TTS] ElevenLabs voice_id=%s (no FallbackAdapter)", voice)
+            return eleven_tts
         except Exception as e:  # noqa: BLE001
-            log.warning("[TTS] ElevenLabs init failed (%s) → fallback OpenAI", e)
-    log.info("[TTS] OpenAI voice=%s", cfg.openai_tts_voice)
-    return openai.TTS(model="gpt-4o-mini-tts", voice=cfg.openai_tts_voice)
+            log.warning("[TTS] ElevenLabs init failed (%s) → OpenAI voice=%s", e, openai_voice)
+    log.info("[TTS] OpenAI voice=%s", openai_voice)
+    return openai_tts
 
 
 def _build_stt(cfg):

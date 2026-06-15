@@ -504,3 +504,40 @@ describe('AgentContextService.getDemoContext — survey-resolved trial lesson', 
     expect(mod).toMatch(/forFeature\(\[[\s\S]*?DemoLesson[\s\S]*?\]\)/);
   });
 });
+
+/**
+ * 2026-06-14: ElevenLabs hết quota → tutor Premium mất tiếng. resolveTutorTts giờ
+ * LUÔN trả `openaiVoice` (giọng OpenAI tương ứng tutor theo gender) để agent dựng
+ * FallbackAdapter([ElevenLabs, OpenAI(openaiVoice)]) — ElevenLabs lỗi/quota lúc
+ * synth tự rớt OpenAI, không mất tiếng.
+ */
+describe('AgentContextService — TTS fallback ElevenLabs → OpenAI (regression)', () => {
+  const SERVICE_PATH = path.join(__dirname, 'agent-context.service.ts');
+  let source = '';
+  beforeAll(() => {
+    source = fs.readFileSync(SERVICE_PATH, 'utf8');
+  });
+
+  it('resolveTutorTts LUÔN trả openaiVoice (cả nhánh openai lẫn elevenlabs)', () => {
+    const i = source.indexOf('private resolveTutorTts(');
+    expect(i).toBeGreaterThan(0);
+    const body = source.slice(i, i + 1600);
+    expect(body).toContain('const openaiVoice = this.resolveTutorOpenAiVoice(tutor)');
+    expect(body).toMatch(/provider: 'openai', voice: null, openaiVoice/);
+    expect(body).toMatch(/provider: 'elevenlabs', voice: code, openaiVoice/);
+  });
+
+  it('resolveTutorOpenAiVoice ưu tiên cột openai_voice, fallback gender + hash tên', () => {
+    const i = source.indexOf('private resolveTutorOpenAiVoice(');
+    expect(i).toBeGreaterThan(0);
+    const body = source.slice(i, i + 1000);
+    // 1) ưu tiên giọng pin sẵn per-tutor (cột characters.openai_voice) + validate
+    expect(body).toContain('tutor?.openaiVoice');
+    expect(body).toMatch(/VALID\s*=\s*new Set\(/);
+    // 2) fallback gender + hash tên
+    expect(body).toContain('Gender.MALE');
+    expect(body).toMatch(/FEMALE\s*=\s*\[/);
+    expect(body).toMatch(/MALE\s*=\s*\[/);
+    expect(body).toContain('charCodeAt');
+  });
+});
