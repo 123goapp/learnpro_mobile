@@ -127,7 +127,10 @@ export class SupportChatService {
           ContentType: file.mimetype,
         }),
       );
-      return `https://${this.bucket}.${this.dnsRecordName}/${key}`;
+      // 2026-06-16: DNS_RECORD_NAME là custom domain ĐẦY ĐỦ đã bind vào bucket →
+      // dùng THẲNG, KHÔNG ghép `${this.bucket}.` (host `{bucket}.{DNS}` không
+      // resolve → ảnh đính kèm hỏng khi vào lại). Giống fix avatar §6 2026-06-11.
+      return `https://${this.dnsRecordName}/${key}`;
     } catch {
       throw new InternalServerErrorException('Failed to upload attachment');
     }
