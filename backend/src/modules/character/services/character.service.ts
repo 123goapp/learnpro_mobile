@@ -23,6 +23,7 @@ import { SelectCharacterDto } from '../dtos/select-character.dto';
 import { UpdateCharacterDto } from '../dtos/update-character.dto';
 import { Character } from '../entities/character.entity';
 import { UserCharacterOwnership } from '../entities/user-character-ownership.entity';
+import { orderCharactersForSelection } from '../utils/character-sort.util';
 import { Cron } from '@nestjs/schedule';
 
 @Injectable()
@@ -117,18 +118,23 @@ export class CharacterService {
       unlockedIds = new Set(ownerships.map((ownership) => ownership.characterId));
     }
 
+    const items = data.items.map((item) => ({
+      ...item,
+      price: Number(item.price),
+      openDate: this.formatDateByTimezone(item.openDate, query.timeZone),
+      createdAt: this.formatDateByTimezone(item.createdAt, query.timeZone),
+      updatedAt: this.formatDateByTimezone(item.updatedAt, query.timeZone),
+      isUnlocked: query.userId ? unlockedIds.has(item.id) : Number(item.price) === 0,
+    }));
+
     return {
       success: true,
       message: API_MESSAGE.FETCH_SUCCESS,
       data: {
-        items: data.items.map((item) => ({
-          ...item,
-          price: Number(item.price),
-          openDate: this.formatDateByTimezone(item.openDate, query.timeZone),
-          createdAt: this.formatDateByTimezone(item.createdAt, query.timeZone),
-          updatedAt: this.formatDateByTimezone(item.updatedAt, query.timeZone),
-          isUnlocked: query.userId ? unlockedIds.has(item.id) : Number(item.price) === 0,
-        })),
+        // 2026-06-16 (user): màn đổi Character sắp xếp theo nhóm:
+        // Free → Unlocked → Premium → Unlock-by-Coin → Chưa đến hạn Active.
+        // (Catalog nhỏ + limit mặc định = MAX nên 1 trang chứa hết → sort in-memory đúng.)
+        items: orderCharactersForSelection(items),
         meta: data.meta,
       },
     };
