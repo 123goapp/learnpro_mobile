@@ -50,20 +50,37 @@ def test_score_closure_awaits_assessment_and_injects_real_number():
     assert "agent._on_user_turn_cb = _score_and_inject_turn" in src
 
 
-def test_injects_weakest_word_and_phoneme_for_targeted_correction():
+def test_note_corrects_weakest_sound_only_when_below_70():
+    """2026-06-16 (user refined): điểm TỔNG quyết định CÓ sửa hay không.
+    >=70 → PASS (khen+chuyển, KHÔNG sửa) → hết "sửa nhiều lần". <70 → sửa ĐÚNG 1 âm
+    điểm thấp nhất (weakest phoneme) — extract_weakest CHỈ chạy trong nhánh else."""
     src = _agent_src()
     assert "from pron_detail import extract_weakest" in src
     assert "extract_weakest(scores.raw)" in src
-    assert "WEAKEST" in src  # weakest word/phoneme appended to the telemetry note
+    assert "OVERALL pronunciation" in src
+    # gate: >=threshold → PASS không sửa
+    assert "scores.pron_score >= _PRON_PASS_THRESHOLD" in src
+    assert "PASS" in src
+    # <threshold → chỉ sửa 1 âm thấp nhất
+    assert "single weakest" in src
+    # weakest CHỈ tính SAU khi đã rẽ nhánh >=threshold (tức trong else <70)
+    assert src.index("scores.pron_score >= _PRON_PASS_THRESHOLD") < src.index(
+        "extract_weakest(scores.raw)"
+    )
 
 
-def test_prompt_step3_corrects_the_specific_weak_sound():
+def test_prompt_step3_corrects_weakest_sound_when_below_70():
     import prompt_builder
 
     p = prompt_builder.build_system_prompt({"phrase": "Hi", "cefrLevel": "A1"}, "English")
     step3 = p[p.index("STEP 3 — PRONUNCIATION PRACTICE"):p.index("STEP 4 — REAL-LIFE ROLEPLAY")]
-    assert "WEAKEST word" in step3 or "weakest word" in step3.lower()
-    assert "do NOT guess which sound was wrong" in step3
+    # >=70 → praise + move on, KHÔNG sửa
+    assert "70 or above" in step3
+    # <70 → sửa ĐÚNG 1 âm thấp nhất (weakest phoneme)
+    assert "below 70" in step3
+    assert "weakest word" in step3.lower()
+    assert "phoneme" in step3.lower()
+    assert "single lowest sound" in step3.lower()
 
 
 def test_retry_streak_capped_at_three_then_move_on():
@@ -71,9 +88,10 @@ def test_retry_streak_capped_at_three_then_move_on():
     # threshold + cap are defined (env-overridable) and the streak is tracked
     assert "_PRON_PASS_THRESHOLD" in src and "_MAX_PRON_RETRIES" in src
     assert "low_score_streak" in src
-    # below threshold increments; passing attempt resets to 0
-    assert "scores.pron_score < _PRON_PASS_THRESHOLD" in src
+    # >=threshold (PASS) resets streak; below threshold increments
+    assert "scores.pron_score >= _PRON_PASS_THRESHOLD" in src
     assert "sess_state.low_score_streak = 0" in src
+    assert "sess_state.low_score_streak += 1" in src
     # the note tells the tutor the retry count and when to stop
     assert "[RETRY" in src
     assert "RETRY LIMIT" in src
@@ -111,8 +129,11 @@ def test_scoring_not_fire_and_forget_on_stt_event():
 def test_prompt_forbids_inventing_a_score():
     p = _prompt_src()
     assert "PRONUNCIATION TELEMETRY" in p
-    assert "EXACT pronunciation number" in p
+    # 2026-06-15: number-stating is gated on a telemetry NUMBER being present;
+    # otherwise NO number may be stated/invented. (fragments avoid `\`-line breaks)
+    assert "THAT EXACT number" in p
     assert "NEVER invent" in p
+    assert "MUST NOT state, invent, guess, or" in p
     # the dead `report_pronunciation_score` reference is gone
     assert "report_pronunciation_score" not in p
 
@@ -126,5 +147,8 @@ def test_step4_uses_real_telemetry_not_invented_feel():
     # Step 4 must NOT tell the model to invent a 70–95 communication "feel"
     assert "70–95" not in p and "70-95" not in p
     step4 = p[p.index("STEP 4 — REAL-LIFE ROLEPLAY"):p.index("STEP 5 — EXPANSION")]
-    assert "PRONUNCIATION TELEMETRY" in step4
+    # 2026-06-15: Step 4 gates number-stating on a telemetry NOTE; never invents,
+    # states NO number when unmeasured.
+    assert "telemetry note" in step4
     assert "NEVER invent" in step4
+    assert "no score was measured" in step4

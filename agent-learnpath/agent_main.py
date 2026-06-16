@@ -100,6 +100,7 @@ except Exception:
 
 from config import AgentConfig, load_config
 from context_client import AgentContextClient
+from tts_probe import elevenlabs_voice_healthy
 from events import (
     emit_evaluation_result,
     emit_evaluation_skipped,
@@ -129,14 +130,16 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("agent.main")
 
 
-def _build_tts(ctx: dict, cfg):
+async def _build_tts(ctx: dict, cfg):
     """Chọn TTS theo `ctx['tts']` từ backend agent-context.
 
     provider='elevenlabs' + voice=<id> (tutor Premium/Coin, user được phép) →
-    ElevenLabs LÀM CHÍNH + OpenAI(`openaiVoice` tương ứng tutor) LÀM FALLBACK qua
-    `FallbackAdapter` → ElevenLabs lỗi/HẾT QUOTA lúc synth tự rớt sang OpenAI
-    (không mất tiếng). Ngược lại → OpenAI thẳng với voice tương ứng tutor.
-    Lỗi init ElevenLabs → OpenAI luôn.
+    PROBE key+voice ElevenLabs 1 lần lúc start (GET /v1/voices/{id}); nếu KHÔNG
+    healthy (key chết 401 / voice 404 / quota / mạng) → OpenAI thẳng cho CẢ phiên
+    (không để FallbackAdapter retry EL mỗi lượt = churn → kẹt kickoff → STT câm).
+    Nếu healthy → ElevenLabs LÀM CHÍNH + OpenAI(`openaiVoice` tương ứng tutor) LÀM
+    FALLBACK qua `FallbackAdapter` (chịu lỗi NGẮT QUÃNG/HẾT QUOTA giữa phiên).
+    Ngược provider → OpenAI thẳng với voice tương ứng tutor. Lỗi init EL → OpenAI.
     """
     tts_cfg = (ctx or {}).get("tts") or {}
     provider = tts_cfg.get("provider")
@@ -145,11 +148,20 @@ def _build_tts(ctx: dict, cfg):
     openai_voice = tts_cfg.get("openaiVoice") or cfg.openai_tts_voice
     openai_tts = openai.TTS(model="gpt-4o-mini-tts", voice=openai_voice)
     if provider == "elevenlabs" and voice and _ELEVENLABS_OK:
+        api_key = os.environ.get("ELEVEN_API_KEY") or os.environ.get("ELEVENLABS_API_KEY")
+        # Probe ONCE up-front — a dead key churns the FallbackAdapter every turn.
+        if not await elevenlabs_voice_healthy(voice, api_key):
+            log.warning(
+                "[TTS] ElevenLabs probe unhealthy (voice=%s) → OpenAI voice=%s",
+                voice,
+                openai_voice,
+            )
+            return openai_tts
         try:
             eleven_tts = _elevenlabs.TTS(
                 voice_id=voice,
                 model="eleven_turbo_v2_5",
-                api_key=(os.environ.get("ELEVEN_API_KEY") or os.environ.get("ELEVENLABS_API_KEY")),
+                api_key=api_key,
             )
             if _TTS_FALLBACK_OK:
                 log.info("[TTS] ElevenLabs voice_id=%s + fallback OpenAI voice=%s", voice, openai_voice)
@@ -160,6 +172,18 @@ def _build_tts(ctx: dict, cfg):
             log.warning("[TTS] ElevenLabs init failed (%s) → OpenAI voice=%s", e, openai_voice)
     log.info("[TTS] OpenAI voice=%s", openai_voice)
     return openai_tts
+
+
+async def _prewarm_tts(tts) -> None:
+    """Làm ẤM connection TTS TRƯỚC kickoff để câu mở đầu không bị giật/lag (đo:
+    OpenAI TTS cold TTFB ~2.9s vs ~0.8s warm qua plugin). Synth 1 câu ngắn rồi BỎ
+    (không route ra room). Fire-and-forget — không chặn setup agent. 2026-06-16."""
+    try:
+        async for _ in tts.synthesize("Hello."):
+            pass
+        log.info("[prewarm] TTS connection warmed")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[prewarm] TTS warm failed: %s", e)
 
 
 def _build_stt(cfg):
@@ -803,11 +827,14 @@ async def entrypoint(ctx: JobContext) -> None:
     # 2026-06-11, ported from Freetalk). Bilingual global learners → no English
     # prompt anchor / near_field (they mis-detected short native-language
     # speech). See _build_stt() for the realtime fallback.
+    # Prewarm TTS ngay (overlap session.start + LLM kickoff) → câu mở đầu warm.
+    _tts = await _build_tts(lesson_ctx, cfg)
+    asyncio.create_task(_prewarm_tts(_tts))
     agent = _FilteredAgent(
         instructions=instructions,
         stt=_build_stt(cfg),
         llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
-        tts=_build_tts(lesson_ctx, cfg),
+        tts=_tts,
         # Silero VAD — local noise gate, ENV-tunable (config.py).
         vad=silero.VAD.load(
             activation_threshold=cfg.silero_activation_threshold,

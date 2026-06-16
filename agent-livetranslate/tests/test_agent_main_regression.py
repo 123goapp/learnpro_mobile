@@ -141,7 +141,8 @@ def test_config_pins_demo_model_stack(config_source):
     """The model stack chosen for stable, low-cost sentence-complete
     translation must remain the default (ENV-overridable)."""
     assert 'stt_model: str = "whisper-1"' in config_source
-    assert 'llm_model: str = "gpt-4o-mini"' in config_source
+    # 2026-06-16: dịch LLM gpt-4o-mini → gpt-4.1-mini (TTS giữ gpt-4o-mini-tts)
+    assert 'llm_model: str = "gpt-4.1-mini"' in config_source
     assert 'tts_model: str = "gpt-4o-mini-tts"' in config_source
 
 

@@ -15,6 +15,7 @@ matter:
 
 from __future__ import annotations
 
+import os
 import re
 
 
@@ -202,3 +203,18 @@ def test_live_lang_switch_poller_is_best_effort(agent_main_source):
     session — failures are swallowed + logged, CancelledError re-raised."""
     assert "except asyncio.CancelledError" in agent_main_source
     assert "raise" in agent_main_source
+
+
+def test_llm_model_gpt5_drops_temperature(agent_main_source):
+    """2026-06-16 (model policy): FreeTalk LLM → gpt-5-mini (reasoning) chỉ nhận
+    temperature=1 → agent BỎ temperature khi model là gpt-5* (tránh 400 → câm);
+    model non-gpt-5 vẫn giữ temperature. config default + env đều gpt-5-mini."""
+    cfg = open(
+        os.path.join(os.path.dirname(__file__), "..", "config.py"), encoding="utf-8"
+    ).read()
+    assert 'openai_model: str = "gpt-5-mini"' in cfg
+    assert 'os.environ.get("OPENAI_MODEL", "gpt-5-mini")' in cfg
+    assert 'cfg.openai_model.startswith("gpt-5")' in agent_main_source
+    assert '"temperature": 0.7' in agent_main_source
+    # gpt-5 reasoning model → reasoning_effort=minimal cắt latency thoại (4s→1.1s)
+    assert '"reasoning_effort": "minimal"' in agent_main_source

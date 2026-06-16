@@ -91,7 +91,7 @@ def score_utterance(
     openai_client,
     recognized_text: str,
     *,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-4.1-mini",  # 2026-06-16: gpt-4o-mini → gpt-4.1-mini
     scenario_context: str = "",
 ) -> UtteranceScores | None:
     """Best-effort: score one utterance for grammar + communication.

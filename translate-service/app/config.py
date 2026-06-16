@@ -46,7 +46,9 @@ def _decode_pem(b64_or_pem: str) -> str:
 class Settings:
     openai_api_key: str
     jwt_public_key: str  # decoded PEM (RS256)
-    model: str = "gpt-4o-mini"
+    # 2026-06-16: gpt-4o-mini → gpt-4.1-mini. ⚠️ runtime env TRANSLATE_MODEL
+    # (docker-compose = gpt-4.1-nano) override default này.
+    model: str = "gpt-4.1-mini"
     jwt_algorithm: str = "RS256"
 
     # Abuse limits.
@@ -90,7 +92,7 @@ def load_settings() -> Settings:
     return Settings(
         openai_api_key=req("OPENAI_API_KEY"),
         jwt_public_key=_decode_pem(jwt_pub_raw),
-        model=os.environ.get("TRANSLATE_MODEL", "gpt-4o-mini"),
+        model=os.environ.get("TRANSLATE_MODEL", "gpt-4.1-mini"),
         max_batch_items=int(os.environ.get("TRANSLATE_MAX_BATCH", "100")),
         max_total_chars=int(os.environ.get("TRANSLATE_MAX_CHARS", "20000")),
         rate_limit_requests=int(os.environ.get("TRANSLATE_RATE_LIMIT", "60")),

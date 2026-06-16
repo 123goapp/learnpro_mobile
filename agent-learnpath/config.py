@@ -12,8 +12,9 @@ class AgentConfig:
     livekit_api_secret: str
 
     # OpenAI (LLM + STT + TTS)
+    # 2026-06-16: gpt-4o-mini → gpt-4.1-mini (chat model thường, hỗ trợ temperature).
     openai_api_key: str
-    openai_model: str = "gpt-4o-mini"
+    openai_model: str = "gpt-4.1-mini"
     openai_tts_voice: str = "alloy"
 
     # Azure pronunciation
@@ -78,7 +79,7 @@ def load_config() -> AgentConfig:
         livekit_api_key=req("LIVEKIT_API_KEY"),
         livekit_api_secret=req("LIVEKIT_API_SECRET"),
         openai_api_key=req("OPENAI_API_KEY"),
-        openai_model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+        openai_model=os.environ.get("OPENAI_MODEL", "gpt-4.1-mini"),
         openai_tts_voice=os.environ.get("OPENAI_TTS_VOICE", "alloy"),
         azure_speech_key=os.environ.get("AZURE_SPEECH_KEY", ""),
         azure_speech_region=os.environ.get("AZURE_SPEECH_REGION", "eastus"),

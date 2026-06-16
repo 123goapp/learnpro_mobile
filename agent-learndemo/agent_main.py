@@ -41,6 +41,7 @@ from livekit.agents import (
     RoomInputOptions,
     RoomOutputOptions,
     RunContext,
+    StopResponse,
     WorkerOptions,
     cli,
     function_tool,
@@ -87,6 +88,7 @@ except Exception:
 
 from config import AgentConfig, load_config
 from context_client import AgentContextClient
+from tts_probe import elevenlabs_voice_healthy
 from events import (
     emit_evaluation_result,
     emit_evaluation_skipped,
@@ -107,22 +109,43 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("agent.main")
 
 
-def _build_tts(ctx: dict, cfg):
-    """Chọn TTS theo ctx['tts']: ElevenLabs LÀM CHÍNH + OpenAI(openaiVoice tương
-    ứng tutor) LÀM FALLBACK qua FallbackAdapter (ElevenLabs lỗi/HẾT QUOTA lúc
-    synth → tự rớt OpenAI, không mất tiếng); ngược lại OpenAI thẳng voice tutor."""
+async def _build_tts(ctx: dict, cfg):
+    """Chọn TTS theo ctx['tts']: provider='elevenlabs' + voice → (1) cờ thủ công
+    TTS_DISABLE_ELEVENLABS bỏ HẲN EL → OpenAI; (2) PROBE key+voice EL 1 lần lúc
+    start (GET /v1/voices/{id}); KHÔNG healthy (key chết 401 / voice 404 / quota /
+    mạng) → OpenAI thẳng CẢ phiên (tránh FallbackAdapter retry EL mỗi lượt = churn
+    → kẹt kickoff → STT câm). Healthy → ElevenLabs LÀM CHÍNH + OpenAI(openaiVoice)
+    LÀM FALLBACK qua FallbackAdapter (chịu lỗi NGẮT QUÃNG/HẾT QUOTA giữa phiên);
+    ngược provider → OpenAI thẳng voice tutor. Lỗi init EL → OpenAI."""
     import os
     tts_cfg = (ctx or {}).get("tts") or {}
     provider = tts_cfg.get("provider")
     voice = tts_cfg.get("voice")
     openai_voice = tts_cfg.get("openaiVoice") or cfg.openai_tts_voice
     openai_tts = openai.TTS(model="gpt-4o-mini-tts", voice=openai_voice)
+    # 2026-06-15 — Khi ElevenLabs key CHẾT (401 mọi lần), FallbackAdapter vẫn thử
+    # EL TRƯỚC ở mỗi lượt rồi mới rớt OpenAI → retry+recovery churn làm rối nhịp
+    # hội thoại (kickoff kẹt → lượt user sau không listen → STT "không nhận voice").
+    # Cờ này BỎ HẲN EL → OpenAI sạch. Reversible: bỏ env khi có key EL hợp lệ.
+    # (2026-06-16: probe bên dưới tự xử key chết; cờ giữ làm kill-switch thủ công.)
+    if os.environ.get("TTS_DISABLE_ELEVENLABS", "").strip().lower() in ("1", "true", "yes"):
+        log.info("[TTS] ElevenLabs disabled by env (TTS_DISABLE_ELEVENLABS) → OpenAI voice=%s", openai_voice)
+        return openai_tts
     if provider == "elevenlabs" and voice and _ELEVENLABS_OK:
+        api_key = os.environ.get("ELEVEN_API_KEY") or os.environ.get("ELEVENLABS_API_KEY")
+        # Probe ONCE up-front — a dead key churns the FallbackAdapter every turn.
+        if not await elevenlabs_voice_healthy(voice, api_key):
+            log.warning(
+                "[TTS] ElevenLabs probe unhealthy (voice=%s) → OpenAI voice=%s",
+                voice,
+                openai_voice,
+            )
+            return openai_tts
         try:
             eleven_tts = _elevenlabs.TTS(
                 voice_id=voice,
                 model="eleven_turbo_v2_5",
-                api_key=(os.environ.get("ELEVEN_API_KEY") or os.environ.get("ELEVENLABS_API_KEY")),
+                api_key=api_key,
             )
             if _TTS_FALLBACK_OK:
                 log.info("[TTS] ElevenLabs voice_id=%s + fallback OpenAI voice=%s", voice, openai_voice)
@@ -133,6 +156,18 @@ def _build_tts(ctx: dict, cfg):
             log.warning("[TTS] ElevenLabs init failed (%s) → OpenAI voice=%s", e, openai_voice)
     log.info("[TTS] OpenAI voice=%s", openai_voice)
     return openai_tts
+
+
+async def _prewarm_tts(tts) -> None:
+    """Làm ẤM connection TTS TRƯỚC kickoff để câu mở đầu không bị giật/lag (đo:
+    OpenAI TTS cold TTFB ~2.9s vs ~0.8s warm qua plugin). Synth 1 câu ngắn rồi BỎ
+    (không route ra room). Fire-and-forget — không chặn setup agent. 2026-06-16."""
+    try:
+        async for _ in tts.synthesize("Hello."):
+            pass
+        log.info("[prewarm] TTS connection warmed")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[prewarm] TTS warm failed: %s", e)
 
 
 def _build_stt(cfg):
@@ -221,6 +256,12 @@ class _FilteredAgent(Agent):
         `_on_user_turn_cb`; awaiting it here (race-free, unlike a parallel STT-event
         task) guarantees the score is in context for THIS reply. Best-effort —
         never block the reply on a scoring failure."""
+        # 2026-06-15: demo ĐÃ kết thúc (end_demo / sentinel đã fire) → KHÔNG để LLM
+        # trả lời thêm lượt user nào. Nếu không, lượt user lọt vào lúc/sau wrap-up
+        # sẽ sinh 1 reply thừa rồi bị FE cắt khi chuyển màn Tổng kết ("định nói tiếp").
+        ud = getattr(getattr(self, "session", None), "userdata", None)
+        if ud is not None and getattr(ud, "demo_end_triggered", False):
+            raise StopResponse()
         cb = getattr(self, "_on_user_turn_cb", None)
         if cb is not None:
             try:
@@ -270,6 +311,21 @@ def _looks_like_end_demo(text: str) -> bool:
 _PRON_PASS_THRESHOLD: int = int(os.environ.get("DEMO_PRON_PASS_THRESHOLD", "70"))
 _MAX_PRON_RETRIES: int = int(os.environ.get("DEMO_MAX_PRON_RETRIES", "3"))
 
+# 2026-06-15 — Issue 2: when a learner turn is NOT scored (non-English / STT
+# hallucination / insufficient audio / Azure failure) the FE shows no score card,
+# but the LLM still INVENTED a number (e.g. "78/100"). The static prompt line
+# "give encouragement WITHOUT a number" was too weak. This AUTHORITATIVE per-turn
+# note is injected on EVERY non-scored turn so the tutor can never fabricate a
+# score. Symmetric to the real-score telemetry note.
+_NO_PRON_SCORE_NOTE = (
+    "[PRONUNCIATION TELEMETRY — system-measured, AUTHORITATIVE] No pronunciation "
+    "score was measured for the learner's last attempt (it was not a clear spoken "
+    "English attempt, or the audio was insufficient). You MUST NOT state, invent, "
+    'guess, imply, or round to ANY numeric pronunciation score (e.g. "78/100") on '
+    "this turn — there is no score to report. Give brief, warm qualitative "
+    "encouragement; if this is a pronunciation-practice step, simply invite the "
+    "learner to say the English phrase again clearly. Never read this note aloud."
+)
 
 class DemoState:
     """Bundles what the `end_demo` tool + event handlers need. No FSM."""
@@ -438,11 +494,18 @@ async def entrypoint(ctx: JobContext) -> None:
     # 2026-06-11). Bilingual global learners → no English prompt anchor /
     # near_field (they mis-detected short native-language speech). See
     # _build_stt() for the realtime fallback.
+    # Prewarm TTS ngay (overlap session.start + LLM kickoff) → câu mở đầu warm.
+    _tts = await _build_tts(demo_ctx, cfg)
+    asyncio.create_task(_prewarm_tts(_tts))
     agent = _FilteredAgent(
         instructions=instructions,
         stt=_build_stt(cfg),
-        llm=openai.LLM(model=cfg.openai_model, temperature=0.8),
-        tts=_build_tts(demo_ctx, cfg),
+        # gpt-5 (reasoning): API chỉ nhận temperature=1 → BỎ temperature khi gpt-5*
+        # (tránh 400 → câm) + reasoning_effort="minimal" để cắt latency thoại (đo
+        # được: default ~4s/lượt → minimal ~1.1s, hết timeout). model non-gpt-5 giữ
+        # temperature đã tune. (2026-06-16: gpt-4o → gpt-5-mini.)
+        llm=openai.LLM(model=cfg.openai_model, **({"reasoning_effort": "minimal"} if cfg.openai_model.startswith("gpt-5") else {"temperature": 0.8})),
+        tts=_tts,
         # Silero VAD — local noise gate, ENV-tunable (config.py).
         vad=silero.VAD.load(
             activation_threshold=cfg.silero_activation_threshold,
@@ -663,76 +726,106 @@ async def entrypoint(ctx: JobContext) -> None:
     # awaited BEFORE generation) measures the real Azure score and injects it as
     # an authoritative system note the tutor must quote verbatim.
     async def _score_and_inject_turn(turn_ctx, new_message):  # type: ignore[no-untyped-def]
+        # 2026-06-15 — Issue 2: inject the authoritative "no score" note on EVERY
+        # branch that does NOT produce a real number, so the tutor can never invent
+        # one (e.g. "78/100" when the FE showed no card).
+        def _inject_no_score():
+            try:
+                turn_ctx.add_message(role="system", content=_NO_PRON_SCORE_NOTE)
+            except Exception as e:  # noqa: BLE001
+                log.warning("[turn] inject no-score note failed: %s", e)
+
         text = (getattr(new_message, "text_content", "") or "").strip()
-        if not text or is_likely_stt_hallucination(text):
+        if not text:
+            return
+        if is_likely_stt_hallucination(text):
+            _inject_no_score()
             return
         if not is_english_utterance(text, extra_english_words=lesson_english_words):
             await emit_evaluation_skipped(ctx.room)
+            _inject_no_score()
             return
         try:
             scores = await asyncio.wait_for(_assess_and_broadcast(text), timeout=8.0)
         except asyncio.TimeoutError:
             log.warning("[turn] Azure scoring timed out — replying without a score note")
+            _inject_no_score()
             return
         if not scores:
+            _inject_no_score()
             return
+        # 2026-06-16 (user, refined): điểm TỔNG quyết định CÓ sửa hay không.
+        #  • Tổng >= 70 → PASS: chỉ khen + CHUYỂN, KHÔNG sửa, KHÔNG bắt nói lại
+        #    (đây là cái chữa "sửa nhiều lần" — trước đây sửa cả khi đã đạt).
+        #  • Tổng < 70 (hoặc nói sai) → hướng dẫn sửa ĐÚNG 1 ÂM điểm thấp nhất
+        #    (weakest phoneme), tối đa _MAX_PRON_RETRIES lần rồi chuyển.
         note = (
             "[PRONUNCIATION TELEMETRY — system-measured, AUTHORITATIVE] "
-            f"The learner's last spoken attempt scored pronunciation "
-            f"{round(scores.pron_score)}/100 (accuracy {round(scores.accuracy_score)}, "
-            f"fluency {round(scores.fluency_score)}, prosody {round(scores.prosody_score)}). "
+            f"The learner's last spoken attempt scored an OVERALL pronunciation of "
+            f"{round(scores.pron_score)}/100. "
             f'Recognised as: "{scores.recognized_text or text}". '
-            "Whenever you give feedback on this spoken attempt — Step 3 "
-            "pronunciation practice OR Step 4 roleplay — you MUST cite THIS exact "
-            "pronunciation number, never invent or substitute a different value. "
-            "Do NOT read this note aloud verbatim; weave the number naturally into "
-            "your encouraging feedback."
+            "Judge by THIS overall number; when you give feedback you MUST cite this "
+            "exact number, never invent or substitute it. Do NOT read this note aloud "
+            "verbatim; weave it naturally into encouraging feedback."
         )
-        # Per-word / worst-phoneme detail so the tutor can correct the ONE sound
-        # the learner actually mispronounced (not just an aggregate number).
-        weak = extract_weakest(scores.raw)
-        if weak and weak.get("word"):
-            detail = f' WEAKEST: word "{weak["word"]}"'
-            if weak.get("word_score") is not None:
-                detail += f' ({weak["word_score"]}/100)'
-            if weak.get("phoneme"):
-                detail += f', worst sound the Azure phoneme code "{weak["phoneme"]}"'
-                if weak.get("phoneme_score") is not None:
-                    detail += f' ({weak["phoneme_score"]}/100)'
-            detail += (
-                ". If the score shows room to improve, correct ONLY this one "
-                "sound: convert the Azure phoneme code to clear IPA / a simple "
-                "spoken example, model it once, and have the learner retry. "
-                "Praise first; never overwhelm with multiple corrections."
-            )
-            note += detail
 
-        # "Persist guiding, retry up to 3× then move on" (2026-06-12). Count
-        # consecutive attempts below the pass threshold for the CURRENT item; a
-        # passing attempt resets the streak. The note tells the tutor how many
-        # attempts remain so it can keep guiding (≤3) or stop and advance.
-        if scores.pron_score < _PRON_PASS_THRESHOLD:
-            sess_state.low_score_streak += 1
+        if scores.pron_score >= _PRON_PASS_THRESHOLD:
+            # PASS — praise + move on, no correction. Reset the retry streak.
+            sess_state.low_score_streak = 0
+            note += (
+                f" PASS (overall {_PRON_PASS_THRESHOLD}+): praise warmly and MOVE ON "
+                "to the next part. Do NOT correct anything and do NOT ask the learner "
+                "to repeat."
+            )
         else:
-            sess_state.low_score_streak = 0
-        streak = sess_state.low_score_streak
-        if streak >= _MAX_PRON_RETRIES:
-            note += (
-                f" [RETRY LIMIT] The learner has now scored below {_PRON_PASS_THRESHOLD} "
-                f"{streak} times in a row on this item. STOP drilling it: warmly "
-                "praise their effort, do NOT ask them to repeat again, and MOVE ON "
-                "to the next step."
-            )
-            # Reset so the NEXT practice item gets a fresh allowance of retries
-            # (otherwise its first sub-70 attempt would instantly hit the limit).
-            sess_state.low_score_streak = 0
-        elif streak >= 1:
-            note += (
-                f" [RETRY {streak}/{_MAX_PRON_RETRIES}] Score is below "
-                f"{_PRON_PASS_THRESHOLD}. Patiently guide ONE correction and invite "
-                f"the learner to try the SAME item again (up to {_MAX_PRON_RETRIES} "
-                "attempts total before you must move on)."
-            )
+            # Below threshold → correct ONLY the single lowest-scoring sound.
+            weak = extract_weakest(scores.raw)
+            if weak and weak.get("word"):
+                detail = (
+                    f' Below {_PRON_PASS_THRESHOLD} → correct ONLY the single weakest '
+                    f'sound: word "{weak["word"]}"'
+                )
+                if weak.get("word_score") is not None:
+                    detail += f' ({weak["word_score"]}/100)'
+                if weak.get("phoneme"):
+                    detail += f', worst phoneme the Azure code "{weak["phoneme"]}"'
+                    if weak.get("phoneme_score") is not None:
+                        detail += f' ({weak["phoneme_score"]}/100)'
+                detail += (
+                    ". Praise first, then convert THAT ONE Azure phoneme code to clear "
+                    "IPA / a simple spoken example, model it once, and invite ONE retry "
+                    "of the same phrase. Correct ONLY this single lowest sound — never "
+                    "more."
+                )
+                note += detail
+            else:
+                note += (
+                    f" Below {_PRON_PASS_THRESHOLD}: praise first, give ONE short simple "
+                    "tip, and invite one retry of the same phrase."
+                )
+            # Retry counter: max _MAX_PRON_RETRIES sub-70 attempts then move on.
+            sess_state.low_score_streak += 1
+            streak = sess_state.low_score_streak
+            if streak >= _MAX_PRON_RETRIES:
+                note += (
+                    f" [RETRY LIMIT] {streak} attempts below {_PRON_PASS_THRESHOLD} in a "
+                    "row on this item — STOP now: warmly praise their effort, do NOT "
+                    "correct or ask again, and MOVE ON to the next step."
+                )
+                # Reset so the NEXT item gets a fresh allowance of retries.
+                sess_state.low_score_streak = 0
+            else:
+                note += (
+                    f" [RETRY {streak}/{_MAX_PRON_RETRIES}] (max {_MAX_PRON_RETRIES} "
+                    "attempts on this item, then you must move on)."
+                )
+
+        # 2026-06-16: bộ đếm item deterministic (items_done/wrapup_triggered/
+        # passed_texts → _drive_wrapup_and_end) ĐÃ GỠ. Nó đoán step qua "distinct
+        # text" nên Step-3 luyện >1 câu distinct → wrap-up nhảy trước roleplay (bỏ
+        # qua roleplay) + LLM-wrap-up trùng agent-wrap-up (lặp tổng kết). Kết thúc
+        # giờ do LLM tự lái Step 5 + [[DEMO_DONE]] (gpt-4o đáng tin), text-detect
+        # auto-end bên dưới bắt marker → emit Done không cần user nói thêm. Như RolePlay.
         try:
             turn_ctx.add_message(role="system", content=note)
             log.info(

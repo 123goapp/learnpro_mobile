@@ -31,9 +31,9 @@ class TranslateConfig:
     # on end-of-utterance) is a FEATURE for translation: we translate complete
     # sentences, not jumpy partials.
     stt_model: str = "whisper-1"
-    # LLM: gpt-4o-mini — fast token streaming; translation is short so cost is
-    # negligible (~$0.01/h of talk).
-    llm_model: str = "gpt-4o-mini"
+    # LLM: gpt-4.1-mini (2026-06-16, was gpt-4o-mini) — fast token streaming;
+    # translation is short so cost is negligible (~$0.01/h of talk).
+    llm_model: str = "gpt-4.1-mini"
     # TTS: gpt-4o-mini-tts (natural voice). This model takes pace via
     # `instructions`, not a `speed` param.
     tts_model: str = "gpt-4o-mini-tts"
@@ -67,7 +67,7 @@ def load_config() -> TranslateConfig:
         livekit_api_secret=req("LIVEKIT_API_SECRET"),
         openai_api_key=req("OPENAI_API_KEY"),
         stt_model=os.environ.get("TRANSLATE_STT_MODEL", "whisper-1"),
-        llm_model=os.environ.get("TRANSLATE_LLM_MODEL", "gpt-4o-mini"),
+        llm_model=os.environ.get("TRANSLATE_LLM_MODEL", "gpt-4.1-mini"),
         tts_model=os.environ.get("TRANSLATE_TTS_MODEL", "gpt-4o-mini-tts"),
         tts_voice=os.environ.get("OPENAI_TTS_VOICE", "nova"),
         default_src_lang=os.environ.get("TRANSLATE_DEFAULT_SRC", "en"),

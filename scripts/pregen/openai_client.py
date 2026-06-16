@@ -27,7 +27,7 @@ def generate_json(
     user: str,
     schema_name: str,
     schema: dict[str, Any],
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-4.1-mini",  # 2026-06-16: gpt-4o-mini → gpt-4.1-mini
     temperature: float = 0.4,
 ) -> dict[str, Any]:
     """Call OpenAI with JSON schema constraint, return parsed dict."""

@@ -49,7 +49,7 @@ def generate_ephemeral_tasks(
     role_learner: str,
     *,
     openai_client: OpenAI,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-4.1-mini",  # 2026-06-16: gpt-4o-mini → gpt-4.1-mini
 ) -> list[dict[str, Any]]:
     """LLM-generate 2-3 tasks for a CUSTOM scenario at runtime."""
     user_msg = (

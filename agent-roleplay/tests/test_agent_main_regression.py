@@ -18,6 +18,7 @@ Specifically guards:
 from __future__ import annotations
 
 import ast
+import os
 import re
 
 
@@ -312,3 +313,27 @@ def test_no_extra_reply_after_completion_wrapup(agent_main_source):
     j = src.index("async def _emit_completion_summary(")
     wrap = src[j : j + 3800]
     assert ".interrupt()" in wrap
+
+
+def test_llm_model_gpt5_drops_temperature(agent_main_source):
+    """2026-06-16 (model policy): RolePlay LLM → gpt-5-mini (reasoning) chỉ nhận
+    temperature=1 → agent BỎ temperature khi model là gpt-5* (tránh 400 → câm);
+    model non-gpt-5 vẫn giữ temperature. config default + env đều gpt-5-mini."""
+    cfg = open(
+        os.path.join(os.path.dirname(__file__), "..", "config.py"), encoding="utf-8"
+    ).read()
+    assert 'openai_model: str = "gpt-5-mini"' in cfg
+    assert 'os.environ.get("OPENAI_MODEL", "gpt-5-mini")' in cfg
+    assert 'cfg.openai_model.startswith("gpt-5")' in agent_main_source
+    assert '"temperature": 0.7' in agent_main_source
+    # gpt-5 reasoning model → reasoning_effort=minimal cắt latency thoại (4s→1.1s)
+    assert '"reasoning_effort": "minimal"' in agent_main_source
+
+
+def test_tts_prewarmed_before_kickoff(agent_main_source):
+    """2026-06-16: TTS cold-start (TTFB ~2.9s vs ~0.8s warm) làm câu mở đầu giật/lag.
+    Làm ấm connection TTS bằng synth throwaway TRƯỚC kickoff (fire-and-forget)."""
+    assert "async def _prewarm_tts(" in agent_main_source
+    assert "asyncio.create_task(_prewarm_tts(" in agent_main_source
+    assert "_tts = openai.TTS(" in agent_main_source
+    assert "tts=_tts," in agent_main_source

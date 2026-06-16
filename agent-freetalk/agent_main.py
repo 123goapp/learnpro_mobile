@@ -103,6 +103,7 @@ except Exception:  # pragma: no cover
 
 from config import AgentConfig, load_config
 from context_client import FreetalkBackendClient
+from tts_probe import elevenlabs_voice_healthy
 from events import emit_agent_state, emit_first_user_message
 from prompts.freetalk_prompt import (
     build_freetalk_prompt,
@@ -116,21 +117,33 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("agent.freetalk")
 
 
-def _build_tts(ctx: dict, cfg):
-    """Chọn TTS theo ctx['tts']: ElevenLabs LÀM CHÍNH + OpenAI(openaiVoice tương
-    ứng tutor) LÀM FALLBACK qua FallbackAdapter (ElevenLabs lỗi/HẾT QUOTA lúc
-    synth → tự rớt OpenAI, không mất tiếng); ngược lại OpenAI thẳng voice tutor."""
+async def _build_tts(ctx: dict, cfg):
+    """Chọn TTS theo ctx['tts']: provider='elevenlabs' + voice → PROBE key+voice
+    EL 1 lần lúc start (GET /v1/voices/{id}); KHÔNG healthy (key chết 401 / voice
+    404 / quota / mạng) → OpenAI thẳng CẢ phiên (tránh FallbackAdapter retry EL
+    mỗi lượt = churn → kẹt kickoff → STT câm). Healthy → ElevenLabs LÀM CHÍNH +
+    OpenAI(openaiVoice) LÀM FALLBACK qua FallbackAdapter (chịu lỗi NGẮT QUÃNG/HẾT
+    QUOTA giữa phiên); ngược provider → OpenAI thẳng voice tutor. Lỗi init EL → OpenAI."""
     tts_cfg = (ctx or {}).get("tts") or {}
     provider = tts_cfg.get("provider")
     voice = tts_cfg.get("voice")
     openai_voice = tts_cfg.get("openaiVoice") or cfg.openai_tts_voice
     openai_tts = openai.TTS(model="gpt-4o-mini-tts", voice=openai_voice)
     if provider == "elevenlabs" and voice and _ELEVENLABS_OK:
+        api_key = os.environ.get("ELEVEN_API_KEY") or os.environ.get("ELEVENLABS_API_KEY")
+        # Probe ONCE up-front — a dead key churns the FallbackAdapter every turn.
+        if not await elevenlabs_voice_healthy(voice, api_key):
+            log.warning(
+                "[TTS] ElevenLabs probe unhealthy (voice=%s) → OpenAI voice=%s",
+                voice,
+                openai_voice,
+            )
+            return openai_tts
         try:
             eleven_tts = _elevenlabs.TTS(
                 voice_id=voice,
                 model="eleven_turbo_v2_5",
-                api_key=(os.environ.get("ELEVEN_API_KEY") or os.environ.get("ELEVENLABS_API_KEY")),
+                api_key=api_key,
             )
             if _TTS_FALLBACK_OK:
                 log.info("[TTS] ElevenLabs voice_id=%s + fallback OpenAI voice=%s", voice, openai_voice)
@@ -141,6 +154,18 @@ def _build_tts(ctx: dict, cfg):
             log.warning("[TTS] ElevenLabs init failed (%s) → OpenAI voice=%s", e, openai_voice)
     log.info("[TTS] OpenAI voice=%s", openai_voice)
     return openai_tts
+
+
+async def _prewarm_tts(tts) -> None:
+    """Làm ẤM connection TTS TRƯỚC kickoff để câu mở đầu không bị giật/lag (đo:
+    OpenAI TTS cold TTFB ~1.2s vs ~0.4s warm). Synth 1 câu ngắn rồi BỎ (không route
+    ra room). Fire-and-forget — không bao giờ chặn setup agent. 2026-06-16."""
+    try:
+        async for _ in tts.synthesize("Hello."):
+            pass
+        log.info("[prewarm] TTS connection warmed")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[prewarm] TTS warm failed: %s", e)
 
 
 def _build_stt(cfg):
@@ -544,11 +569,18 @@ async def entrypoint(ctx: JobContext) -> None:
     #   LLM: gpt-4o (per config default)
     #   TTS: gpt-4o-mini-tts + voice from cfg (default nova)
     #   VAD: Silero with the tuned thresholds
+    # Prewarm TTS ngay (overlap với session.start + LLM kickoff) → câu mở đầu warm.
+    _tts = await _build_tts(context, cfg)
+    asyncio.create_task(_prewarm_tts(_tts))
     agent = _FilteredAgent(
         instructions=system_prompt,
         stt=_build_stt(cfg),
-        llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
-        tts=_build_tts(context, cfg),
+        # gpt-5 (reasoning): API chỉ nhận temperature=1 → BỎ temperature khi gpt-5*
+        # (tránh 400 → câm) + reasoning_effort="minimal" để cắt latency thoại (đo
+        # được: default ~4s/lượt → minimal ~1.1s, hết timeout). model non-gpt-5 giữ
+        # temperature đã tune. (2026-06-16: gpt-4o → gpt-5-mini.)
+        llm=openai.LLM(model=cfg.openai_model, **({"reasoning_effort": "minimal"} if cfg.openai_model.startswith("gpt-5") else {"temperature": 0.7})),
+        tts=_tts,
         # Silero VAD — noise/sensitivity gate, ENV-tunable (see config.py).
         # Demo used 0.42/0.2/0.2 (very sensitive); raised to reject room noise
         # leaking in as fragment turns, without re-adding near_field/DTLN.

@@ -24,6 +24,7 @@ someone copies the LearnPath agent over the demo without re-checking it.
 from __future__ import annotations
 
 import ast
+import os
 
 
 # ─── agent registration ─────────────────────────────────────────────────────
@@ -233,3 +234,99 @@ def test_lang_poller_cancelled_on_shutdown(agent_main_source):
     """Poller task is cancelled cleanly on shutdown (no leak / no crash)."""
     assert "ctx.add_shutdown_callback(_cancel_lang_poller)" in agent_main_source
     assert "except asyncio.CancelledError:" in agent_main_source
+
+
+def test_no_reply_after_demo_end(agent_main_source):
+    """2026-06-15: demo ĐÃ kết thúc (demo_end_triggered) → on_user_turn_completed
+    raise StopResponse → LLM KHÔNG sinh reply thừa rồi bị FE cắt ("định nói tiếp")."""
+    src = agent_main_source
+    assert "StopResponse" in src
+    i = src.index("async def on_user_turn_completed(")
+    body = src[i : i + 1500]
+    assert "demo_end_triggered" in body
+    assert "raise StopResponse()" in body
+
+
+def test_no_deterministic_item_counter(agent_main_source):
+    """2026-06-16 (revert): bộ đếm item deterministic + agent-driven wrap-up ĐÃ GỠ.
+    Nó đoán step qua 'distinct text' → Step-3 luyện >1 câu distinct làm wrap-up
+    nhảy TRƯỚC roleplay (bỏ qua roleplay) + LLM-wrap-up trùng agent-wrap-up (lặp
+    tổng kết). Kết thúc giờ do LLM tự lái Step 5 + [[DEMO_DONE]] (gpt-4o). Khoá
+    NGƯỢC: không symbol nào của bộ đếm được phép quay lại (chỉ cho phép trong comment)."""
+    src = agent_main_source
+
+    def _in_code(token: str) -> bool:
+        # bỏ qua các dòng comment (giải thích lý do gỡ) — chỉ soi CODE thật
+        return any(
+            token in line and not line.lstrip().startswith("#")
+            for line in src.splitlines()
+        )
+
+    for token in (
+        "items_done",
+        "wrapup_triggered",
+        "wrapup_started",
+        "passed_texts",
+        "_WRAPUP_AFTER_ITEMS",
+        "_WRAPUP_INSTRUCTIONS",
+        "_drive_wrapup",
+    ):
+        assert not _in_code(token), f"deterministic counter symbol leaked back: {token}"
+
+
+def test_text_detect_auto_end_kept(agent_main_source):
+    """2026-06-16: lưới an toàn 'trả Done không cần user nói thêm' GIỮ NGUYÊN — khi
+    LLM kết thúc câu wrap-up bằng [[DEMO_DONE]] (hoặc leak end_demo(...) ra text),
+    conversation_item_added bắt được → chờ TTS playout → emit lesson.completed.
+    Đây là cơ chế thay cho bộ đếm deterministic đã gỡ."""
+    src = agent_main_source
+    i = src.index('@session.on("conversation_item_added")')
+    # window đủ rộng để bao cả coroutine _fire() (emit nằm cuối block)
+    body = src[i : i + 2000]
+    # bắt CẢ marker sentinel LẪN leaked end_demo text
+    assert "_looks_like_end_demo(text)" in body
+    assert "looks_like_demo_done(text)" in body
+    # idempotent + chờ playout rồi mới emit
+    assert "demo_end_triggered" in body
+    assert "wait_for_playout()" in body
+    assert "emit_lesson_completed(" in body
+
+
+def test_llm_model_is_gpt_5_mini(agent_main_source):
+    """2026-06-16 (model policy): learndemo LLM → gpt-5-mini (chung với
+    freetalk/roleplay). gpt-5-mini là REASONING model → API chỉ nhận
+    temperature=1, nên agent_main BỎ temperature khi model là gpt-5* (tránh
+    400-error → câm). config default + env default đều gpt-5-mini."""
+    cfg_src = open(
+        os.path.join(os.path.dirname(__file__), "..", "config.py"), encoding="utf-8"
+    ).read()
+    assert 'openai_model: str = "gpt-5-mini"' in cfg_src
+    assert 'os.environ.get("OPENAI_MODEL", "gpt-5-mini")' in cfg_src
+    # không dòng CODE nào (bỏ comment) còn default gpt-4o/gpt-4o-mini LLM
+    code_lines = [
+        ln for ln in cfg_src.splitlines() if not ln.lstrip().startswith("#")
+    ]
+    assert all('openai_model' not in ln or "gpt-4o" not in ln for ln in code_lines)
+    # temperature-drop cho gpt-5 trong agent_main (giữ temp cho model non-gpt-5)
+    assert 'cfg.openai_model.startswith("gpt-5")' in agent_main_source
+    assert '"temperature": 0.8' in agent_main_source
+    # gpt-5 reasoning model → reasoning_effort=minimal cắt latency thoại (4s→1.1s)
+    assert '"reasoning_effort": "minimal"' in agent_main_source
+
+
+def test_injects_no_score_note_on_every_unscored_branch(agent_main_source):
+    """2026-06-15 Issue 2: khi KHÔNG đo được điểm (hallucination / non-English /
+    timeout / Azure fail) phải inject note AUTHORITATIVE cấm bịa số → LLM không còn
+    tự phịa "78/100" khi FE không hiện card."""
+    src = agent_main_source
+    # Authoritative no-score note constant exists + forbids inventing a number
+    assert "_NO_PRON_SCORE_NOTE" in src
+    assert "You MUST NOT state, invent" in src
+    # Injected in the turn-scoring closure on the non-scored branches
+    i = src.index("async def _score_and_inject_turn(")
+    body = src[i : i + 2200]
+    assert "_inject_no_score()" in body
+    # Every early-return that is NOT a real score injects the no-score note:
+    # hallucination, non-English (after emit_evaluation_skipped), timeout, no-scores.
+    assert body.count("_inject_no_score()") >= 4
+    assert "_NO_PRON_SCORE_NOTE" in body

@@ -874,11 +874,28 @@ async def entrypoint(ctx: JobContext) -> None:
     # ── Agent (1.x API) ──────────────────────────────────────────────
     # _FilteredAgent overrides stt_node to drop Whisper prompt-echo
     # hallucinations before they reach the frontend / LLM (phantom bubble).
+    # Prewarm TTS ngay (overlap session.start + LLM kickoff) → câu mở đầu warm
+    # (đo: OpenAI TTS cold TTFB ~2.9s vs ~0.8s warm). Fire-and-forget, không chặn setup.
+    _tts = openai.TTS(model="gpt-4o-mini-tts", voice=tts_voice)
+
+    async def _prewarm_tts() -> None:
+        try:
+            async for _ in _tts.synthesize("Hello."):
+                pass
+            log.info("[prewarm] TTS connection warmed")
+        except Exception as e:  # noqa: BLE001
+            log.warning("[prewarm] TTS warm failed: %s", e)
+
+    asyncio.create_task(_prewarm_tts())
     agent = _FilteredAgent(
         instructions=system_prompt,
         stt=_stt_impl,
-        llm=openai.LLM(model=cfg.openai_model, temperature=0.7),
-        tts=openai.TTS(model="gpt-4o-mini-tts", voice=tts_voice),
+        # gpt-5 (reasoning): API chỉ nhận temperature=1 → BỎ temperature khi gpt-5*
+        # (tránh 400 → câm) + reasoning_effort="minimal" để cắt latency thoại (đo
+        # được: default ~4s/lượt → minimal ~1.1s, hết timeout). model non-gpt-5 giữ
+        # temperature đã tune. (2026-06-16: gpt-4o → gpt-5-mini.)
+        llm=openai.LLM(model=cfg.openai_model, **({"reasoning_effort": "minimal"} if cfg.openai_model.startswith("gpt-5") else {"temperature": 0.7})),
+        tts=_tts,
         # VAD tuned to ignore short / low-energy environmental noise being
         # mistaken for learner speech (layer C, on top of DTLN suppression).
         vad=silero.VAD.load(

@@ -66,7 +66,7 @@ def infer_batch(
     items: list[tuple[str, list[str], str, str]],
     *,
     api_key: str,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-4.1-mini",  # 2026-06-16: gpt-4o-mini → gpt-4.1-mini
 ) -> dict[str, str]:
     """items: list of (sentence, choices, grammar_point, grammar_example)
     Returns {cache_key: chosen_answer}.
