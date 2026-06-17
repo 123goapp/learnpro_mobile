@@ -57,12 +57,16 @@ export class SpeaksService {
       const profile = await this.dataSource.getRepository(Profile).findOne({ where: { userId } });
       const selectedLevel = Number(profile?.level ?? Level.A1);
       const currentLevel = Number(profile?.currentLevel ?? selectedLevel);
-      const minLevel =
-        Number.isFinite(selectedLevel) && selectedLevel > 0 ? selectedLevel : Number(Level.A1);
+      // INVARIANT (§6 2026-06-11): scope theo profile.level (ƯU TIÊN), KHÔNG
+      // Math.max với currentLevel — currentLevel có thể STALE (iOS picker chỉ ghi
+      // `level`, không ghi currentLevel) → Math.max khiến HẠ level không revert
+      // (stats Speak kẹt ở level cao cũ). Fallback currentLevel chỉ khi level vắng.
       const maxLevel =
-        Number.isFinite(currentLevel) && currentLevel > 0
-          ? Math.max(minLevel, currentLevel)
-          : minLevel;
+        Number.isFinite(selectedLevel) && selectedLevel > 0
+          ? selectedLevel
+          : Number.isFinite(currentLevel) && currentLevel > 0
+            ? currentLevel
+            : Number(Level.A1);
       const [speaks, progressList, speakHistories] = await Promise.all([
         this.speakRepo
           .createQueryBuilder('speak')

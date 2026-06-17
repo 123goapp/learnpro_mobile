@@ -229,12 +229,105 @@ def _memory_block(memory: dict[str, Any]) -> str:
     return "\n".join(bits)
 
 
+def _learner_context_block(
+    *,
+    name: str,
+    profile: dict[str, Any] | None,
+    learning: dict[str, Any] | None,
+    local_time: str,
+    part_of_day: str,
+) -> str:
+    """`## What you quietly know about <learner>` — survey/profile facts +
+    fresh topic ideas (interests + My RolePlay + recent lessons/roleplays).
+
+    Used SUBTLY: it shapes WHICH topic the tutor picks and the tone, but the
+    tutor must NEVER read these facts back like a form. Returns "" when there
+    is nothing to say (so a brand-new learner's prompt is unchanged).
+    """
+    profile = profile or {}
+    learning = learning or {}
+
+    goal = str(profile.get("goal") or "").strip()
+    hobbies = [str(h).strip() for h in (profile.get("hobbies") or []) if str(h).strip()]
+    age = str(profile.get("age") or "").strip()
+    gender = str(profile.get("gender") or "").strip().lower()
+
+    customs = learning.get("customRoleplays") or []
+    custom_titles = [str(c.get("title")).strip() for c in customs if c.get("title")]
+    recent_rp = [
+        str(r.get("title")).strip()
+        for r in (learning.get("recentRoleplays") or [])
+        if r.get("title")
+    ]
+    recent_lessons = [
+        str(x.get("title")).strip()
+        for x in (learning.get("recentLessons") or [])
+        if x.get("title")
+    ]
+
+    facts: list[str] = []
+    if goal:
+        facts.append(f"- Their learning goal: {goal}")
+    if hobbies:
+        facts.append(f"- Interests: {', '.join(hobbies)}")
+    bio = " · ".join(x for x in [f"age {age}" if age else "", gender] if x)
+    if bio:
+        facts.append(f"- About them: {bio}")
+    if part_of_day:
+        when = f"It is currently {part_of_day}" + (f" ({local_time})" if local_time else "")
+        facts.append(f"- {when} for them — match your greeting and energy to the time of day.")
+
+    ideas: list[str] = []
+    if hobbies:
+        ideas.append(f"- From their interests: {', '.join(hobbies)}")
+    if custom_titles:
+        ideas.append(
+            "- \"My RolePlay\" scenarios THEY created (strong hooks — offer to chat "
+            f"around one): {', '.join(custom_titles)}"
+        )
+    if recent_rp:
+        ideas.append(f"- Recently practiced roleplay: {', '.join(recent_rp)}")
+    if recent_lessons:
+        ideas.append(f"- Recently studied lessons: {', '.join(recent_lessons)}")
+
+    if not facts and not ideas:
+        return ""
+
+    who = name or "this learner"
+    out: list[str] = [
+        f"## What you quietly know about {who} (use SUBTLY to choose topics, examples, and tone)",
+        (
+            "NEVER recite these facts back like a form. Never say things like \"I know "
+            "you are 25 and male\" or list their hobbies out loud. Just let this knowledge "
+            "shape what you talk about and how — so they feel understood, not profiled."
+        ),
+    ]
+    out.extend(facts)
+    if ideas:
+        out.append("")
+        out.append(
+            "### Fresh topic ideas (when you need a new topic, prefer these — weave in "
+            "naturally, never announce them as a list):"
+        )
+        out.extend(ideas)
+        out.append(
+            "Pick ONE, open with something personal of your own related to it, then ask "
+            "exactly one question. Their own \"My RolePlay\" scenarios are especially good "
+            "to bring up — it shows you remember what they cared enough to create."
+        )
+    return "\n".join(out)
+
+
 def build_freetalk_prompt(
     *,
     tutor: dict[str, Any],
     user: dict[str, Any],
     memory: dict[str, Any],
     response_language: str = "",
+    profile: dict[str, Any] | None = None,
+    learning: dict[str, Any] | None = None,
+    local_time: str = "",
+    part_of_day: str = "",
 ) -> str:
     """Render the full Freetalk system prompt.
 
@@ -287,6 +380,13 @@ def build_freetalk_prompt(
 
     persona = _persona_block(tutor)
     memory_section = _memory_block(memory)
+    learner_ctx = _learner_context_block(
+        name=user.get("name") or "",
+        profile=profile,
+        learning=learning,
+        local_time=local_time,
+        part_of_day=part_of_day,
+    )
 
     return f"""{persona}
 
@@ -373,6 +473,8 @@ product you are, ALWAYS respond ONLY with:
 in {response_language}. Do not mention any company, organization,
 developer, or platform. Do not add extra explanation.
 
+{learner_ctx}
+
 {memory_section}
 """
 
@@ -401,6 +503,44 @@ def time_away_label(ms: int | None) -> str:
     return f"{days} day{'s' if days > 1 else ''}"
 
 
+# ── Topic pool (opener variety) ───────────────────────────────────────
+
+
+def build_topic_pool(
+    profile: dict[str, Any] | None,
+    learning: dict[str, Any] | None,
+) -> list[str]:
+    """Ordered, de-duplicated pool of PERSONAL opener topics for a session.
+
+    Drawn from the learner's own signals — My RolePlay scenarios they created,
+    survey hobbies, recently practiced roleplays, recently studied lessons. The
+    agent picks ONE at RANDOM each session (see agent_main) so the opener
+    ROTATES instead of always fixating on the first roleplay/hobby — which is
+    what made every Freetalk session open on the same topic (e.g. cooking).
+
+    Returns [] when the learner has no personal signal, so the kickoff falls
+    back to the generic rotating topic list in the system prompt.
+    """
+    profile = profile or {}
+    learning = learning or {}
+    pool: list[str] = []
+
+    def _add(title: Any) -> None:
+        t = str(title or "").strip()
+        if t and t not in pool:
+            pool.append(t)
+
+    for c in learning.get("customRoleplays") or []:
+        _add(c.get("title") if isinstance(c, dict) else c)
+    for h in profile.get("hobbies") or []:
+        _add(h)
+    for r in learning.get("recentRoleplays") or []:
+        _add(r.get("title") if isinstance(r, dict) else r)
+    for x in learning.get("recentLessons") or []:
+        _add(x.get("title") if isinstance(x, dict) else x)
+    return pool
+
+
 # ── Kickoff helper ────────────────────────────────────────────────────
 
 
@@ -412,6 +552,9 @@ def build_kickoff_instructions(
     time_away_label_str: str,
     is_first_session: bool,
     response_language: str = "",
+    part_of_day: str = "",
+    global_time_away_label: str = "",
+    topic_hint: str = "",
 ) -> str:
     """Build the one-off instructions string for `session.generate_reply`
     at the very start of the session. Picks the right greeting context
@@ -448,15 +591,32 @@ def build_kickoff_instructions(
             f"but the final question MUST be in simple English."
         )
 
-    if is_first_session:
+    # Prefer the same-topic gap; fall back to the GLOBAL gap (time since the
+    # learner last talked in ANY topic) so a returning learner is greeted as
+    # such even when this specific conversation is brand new.
+    gap_label = time_away_label_str or global_time_away_label
+
+    if is_first_session and not gap_label:
+        # First-ever conversation: greet + introduce yourself + explain your
+        # role in Freetalk (the learner has never met you), THEN open a topic.
         time_ctx = (
-            f"This is your VERY FIRST session with this learner. "
-            f"Introduce yourself warmly as {tutor_name} in 1 short sentence, "
-            f"then pick ONE friendly opening topic."
+            f"This is your VERY FIRST session with this learner — they have "
+            f"never talked with you before. Do THREE things in one warm, "
+            f"natural message: (1) greet them; (2) introduce yourself warmly "
+            f"as {tutor_name}; (3) explain your role in ONE short line — you "
+            f"are their Freetalk companion for relaxed, free-flowing English "
+            f"conversation: they can chat with you about anything and improve "
+            f"their speaking naturally, no pressure. THEN gently open ONE easy, "
+            f"friendly first topic and ask a single question."
         )
-    elif time_away_label_str:
+    elif gap_label:
+        across = (
+            " (across all your chats together)"
+            if not time_away_label_str and global_time_away_label
+            else ""
+        )
         time_ctx = (
-            f"You last spoke to this learner {time_away_label_str} ago. "
+            f"You last talked with this learner {gap_label} ago{across}. "
             f"Greet them back warmly based on this time gap. Briefly reference "
             f"a past topic from the [CRITICAL LONG-TERM MEMORY] if there is "
             f"one — show you remember them."
@@ -467,10 +627,41 @@ def build_kickoff_instructions(
             f"opening topic."
         )
 
+    tod = (
+        f" It is {part_of_day} for the learner right now — greet them for the "
+        f"correct time of day (do not guess the wrong one)."
+        if part_of_day
+        else ""
+    )
+    hint = (
+        f" A great topic to open with is: {topic_hint} (bring it up naturally, "
+        f"do not announce it as a suggestion)."
+        if topic_hint
+        else ""
+    )
+    # Returning sessions: actively rotate so the learner doesn't get the same
+    # opener every time (they noticed Freetalk reopening the same topic, e.g.
+    # cooking, across separate visits). Reference memory to pick a NEW angle.
+    fresh = (
+        ""
+        if is_first_session
+        else (
+            " Pick a FRESH topic for today: do NOT reopen the same topic you "
+            "discussed most recently in [CRITICAL LONG-TERM MEMORY] — choose a "
+            "different one so each chat feels new."
+        )
+    )
+
+    # First message has more to cover (greet + self-intro + role + topic), so
+    # give it a little more room; later openers stay punchy.
+    length_rule = (
+        "SHORT (under 45 words)" if is_first_session else "SHORT (under 30 words)"
+    )
+
     return (
         "Generate your VERY FIRST opening message for this session.\n"
-        f"Context: {time_ctx}\n"
-        "Rules: Keep it very natural, friendly, and SHORT (under 30 words). "
+        f"Context: {time_ctx}{tod}{hint}{fresh}\n"
+        f"Rules: Keep it very natural, friendly, and {length_rule}. "
         "Do NOT output any bullet points, lists, or headers. End with a "
         "simple conversational question.\n"
         f"{lang_rule}"

@@ -17,6 +17,7 @@ import { Character } from '@modules/character/entities/character.entity';
 import { CharacterUnlockType } from '../../../common/enums/character-unlock-type.enum';
 import { PaymentStatus } from '../../../common/enums/payment-status.enum';
 import { Gender } from '../../../common/enums/gender.enum';
+import { getLocalMoment } from '../../../common/utils/timezone.util';
 import { FreetalkHistory } from '@modules/freetalk/entities/freetalk-history.entity';
 import {
   FreetalkHistoryType,
@@ -364,10 +365,14 @@ export class AgentContextService {
 
     const resolvedUserId = conversation.userId;
 
-    // 2. User + Profile + Character — parallel.
-    const [user, profile] = await Promise.all([
+    // 2. User + Profile + Survey — parallel. Survey is best-effort (null when
+    // the learner skipped onboarding) so it never blocks the session context.
+    const [user, profile, survey] = await Promise.all([
       this.userRepo.findOne({ where: { id: resolvedUserId } }),
       this.profileRepo.findOne({ where: { userId: resolvedUserId } }),
+      this.surveyRepo
+        .findOne({ where: { userId: resolvedUserId } })
+        .catch(() => null),
     ]);
 
     let character: Character | null = null;
@@ -424,6 +429,126 @@ export class AgentContextService {
     const learnerName = profile?.name?.trim() || user?.name?.trim() || '';
     const cefrLevel = profile?.currentLevel ?? profile?.level ?? null;
 
+    // 7. Survey profile — the learner's onboarding answers so the agent can
+    // tailor topics: goal (achievement[0]), interests (hobbies), gender, age.
+    // Used SUBTLY (steer topic/tone), never read back verbatim.
+    const surveyProfile = {
+      goal: survey?.achievement?.[0]?.trim() || null,
+      goals: Array.isArray(survey?.achievement) ? survey!.achievement : [],
+      hobbies: Array.isArray(survey?.hobbies) ? survey!.hobbies : [],
+      gender: profile?.gender ?? null,
+      age: profile?.age ?? null,
+      dailyTimeGoal: survey?.timePractice ?? null,
+    };
+
+    // 8. GLOBAL last-talk — most-recent activity across ALL the learner's
+    // FREETALK conversations (any topic), EXCLUDING the current one, so the
+    // agent can say "last time we talked, N ago" (req: not just same topic).
+    let globalLastTalkAt: Date | null = null;
+    try {
+      const convs = await this.freetalkHistoryRepo.find({
+        where: { userId: resolvedUserId, type: FreetalkHistoryType.FREETALK },
+        select: ['id', 'startedAt', 'lastMessageAt', 'exitedAt'],
+      });
+      for (const c of convs) {
+        if (c.id === conversationId) continue; // skip the session just opened
+        const t = c.lastMessageAt ?? c.exitedAt ?? c.startedAt ?? null;
+        if (t) {
+          const d = new Date(t);
+          if (!globalLastTalkAt || d > globalLastTalkAt) globalLastTalkAt = d;
+        }
+      }
+    } catch {
+      globalLastTalkAt = null;
+    }
+    const globalTimeAwayMs = globalLastTalkAt
+      ? Math.max(0, Date.now() - globalLastTalkAt.getTime())
+      : null;
+
+    // 9. Current LOCAL time of the learner (from users.time_zone, fallback the
+    // conversation's stored tz) — so the agent greets with the right part of
+    // day instead of guessing / using server time.
+    let userLocalTime: string | null = null;
+    let userLocalHour: number | null = null;
+    try {
+      const m = getLocalMoment(
+        new Date(),
+        user?.timeZone ?? conversation.timezone ?? null,
+      );
+      userLocalTime = m.format('YYYY-MM-DD HH:mm');
+      userLocalHour = m.hour();
+    } catch {
+      userLocalTime = null;
+      userLocalHour = null;
+    }
+    const partOfDay =
+      userLocalHour == null
+        ? null
+        : userLocalHour < 12
+          ? 'morning'
+          : userLocalHour < 18
+            ? 'afternoon'
+            : 'evening';
+
+    // 10. Learning status (kept LIGHT — just enough to suggest topics). My
+    // RolePlay (custom scenarios the learner created) is the PRIMARY source of
+    // fresh topic ideas; recent roleplays/lessons add light continuity hooks.
+    // Every query is best-effort → empty on any error (never break context).
+    let customRoleplays: Array<{ id: number; title: string; scenario: string }> = [];
+    try {
+      const rows = await this.roleplayRepo.find({
+        where: { userId: resolvedUserId, isCustom: true },
+        order: { id: 'DESC' },
+        take: 5,
+      });
+      customRoleplays = rows.map((r) => ({
+        id: r.id,
+        title: (r.nameShort?.trim() || r.name || '').trim(),
+        scenario: (r.scenario ?? '').slice(0, 200),
+      }));
+    } catch {
+      customRoleplays = [];
+    }
+
+    let recentRoleplays: Array<{ title: string }> = [];
+    try {
+      const rows: Array<{ title: string }> = await this.dataSource.query(
+        `SELECT COALESCE(NULLIF(r."nameShort", ''), r.name) AS title
+           FROM history_roleplay_livekit h
+           JOIN roleplay r ON r.id = h."roleplayId"
+          WHERE h."userId" = $1 AND h."completionStatus" = true
+          ORDER BY h."updatedAt" DESC NULLS LAST
+          LIMIT 3`,
+        [resolvedUserId],
+      );
+      recentRoleplays = (rows || []).filter((x) => x.title);
+    } catch {
+      recentRoleplays = [];
+    }
+
+    let recentLessons: Array<{ title: string }> = [];
+    try {
+      const rows: Array<{ title: string }> = await this.dataSource.query(
+        `SELECT ll.title AS title
+           FROM user_progress_history h
+           JOIN learning_lesson ll ON ll.id = h."lessonId"
+          WHERE h."userId" = $1
+          ORDER BY h."updatedAt" DESC NULLS LAST
+          LIMIT 3`,
+        [resolvedUserId],
+      );
+      recentLessons = (rows || []).filter((x) => x.title);
+    } catch {
+      recentLessons = [];
+    }
+
+    const learningStatus = {
+      cefr: this.mapLevelToCefr(cefrLevel as Level | null),
+      customRoleplays, // My RolePlay — primary topic-suggestion source
+      recentRoleplays,
+      recentLessons,
+    };
+
     return {
       // TTS theo tutor + quyền premium (FreeTalk dùng ElevenLabs khi đủ điều kiện).
       tts: this.resolveTutorTts(user, character),
@@ -437,12 +562,22 @@ export class AgentContextService {
         exitedAt: conversation.exitedAt,
         lastSummary,
         timeAwayMs,
+        // Time since the learner last talked in ANY topic (not just this one).
+        globalLastTalkAt,
+        globalTimeAwayMs,
         isFirstSession: recentMessages.length === 0,
       },
       recentMessages,
       user: {
         userId: resolvedUserId,
         name: learnerName,
+        // Onboarding survey + profile facts (used SUBTLY to tailor topics/tone).
+        profile: surveyProfile,
+        // Learner's current local time so the agent greets with the right
+        // part-of-day (morning/afternoon/evening) — see users.time_zone.
+        localTime: userLocalTime,
+        localHour: userLocalHour,
+        partOfDay,
         // TRANSLATION language (dịch nghĩa từ vựng tiếng Anh).
         nativeLanguage:
           profile?.nativeLanguage?.trim() ||
@@ -481,6 +616,9 @@ export class AgentContextService {
             avatar: character.avatar ?? '',
           }
         : null,
+      // Learning status — light, topic-suggestion oriented. My RolePlay
+      // (customRoleplays) is the primary source of fresh topic ideas.
+      learningStatus,
       // Constant we pin to the response so the agent doesn't need to
       // hardcode it on its side — keeps the contract one-way.
       userTypeEnum: {

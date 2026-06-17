@@ -45,6 +45,10 @@ export class CacheInvalidationService {
       this.cacheService.del(CacheKeyRegistry.userSurvey(userId)),
       this.cacheService.del(CacheKeyRegistry.userDetail(userId)),
       this.cacheService.delByPattern(CacheKeyRegistry.profileListPattern()),
+      // 2026-06-14: màn Speak (Bottombar) scope thống kê theo `profile.level`
+      // nhưng cache theo query (KHÔNG theo level) → đổi level phải xoá để
+      // Tổng/Đã hoàn thành/Còn lại tính lại theo level mới.
+      this.cacheService.delByPattern(CacheKeyRegistry.speakListPattern()),
     ]);
   }
 

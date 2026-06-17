@@ -46,6 +46,43 @@ describe('AgentContextService.getFreetalkContext — contract for Python worker'
     expect(m).toContain('isFirstSession');
   });
 
+  it('fetches the Survey + surfaces profile gender/age (personalisation, 2026-06-16)', () => {
+    const m = getMethodSource('getFreetalkContext');
+    expect(m).toContain('this.surveyRepo');
+    expect(m).toContain('survey?.achievement');
+    expect(m).toContain('survey?.hobbies');
+    expect(m).toContain('profile?.gender');
+    expect(m).toContain('profile?.age');
+    expect(m).toContain('profile: surveyProfile');
+  });
+
+  it('computes GLOBAL last-talk across all FREETALK conversations (not just this one)', () => {
+    const m = getMethodSource('getFreetalkContext');
+    expect(m).toContain('globalLastTalkAt');
+    expect(m).toContain('globalTimeAwayMs');
+    expect(m).toContain('type: FreetalkHistoryType.FREETALK');
+    // must skip the current conversation when computing the global gap
+    expect(m).toContain('if (c.id === conversationId) continue');
+  });
+
+  it('computes the learner LOCAL time from users.time_zone (correct part of day)', () => {
+    const m = getMethodSource('getFreetalkContext');
+    expect(m).toContain('getLocalMoment');
+    expect(m).toContain('user?.timeZone');
+    expect(m).toContain('localTime: userLocalTime');
+    expect(m).toContain('partOfDay');
+  });
+
+  it('returns a learningStatus block with My RolePlay (custom) as topic source', () => {
+    const m = getMethodSource('getFreetalkContext');
+    expect(m).toContain('learningStatus');
+    expect(m).toContain('customRoleplays');
+    expect(m).toContain('this.roleplayRepo.find');
+    expect(m).toContain('isCustom: true');
+    expect(m).toContain('recentRoleplays');
+    expect(m).toContain('recentLessons');
+  });
+
   it('userId scoping is enforced when caller passes one', () => {
     /*
      * Worker passes the userId from job metadata. The scoping check
@@ -216,7 +253,9 @@ describe('AgentContextService.getLearningContext — selected tutor resolution',
 
   it('resolves the selected tutor via users.selectedCharacterId (no hardcoded default)', () => {
     const m = getMethodSource('getLearningContext');
-    expect(m).toContain('user.selectedCharacterId');
+    // Pre-existing rename: the local was renamed `user` → `tutorUser` in a
+    // prior refactor; the tutor is still resolved via selectedCharacterId.
+    expect(m).toContain('tutorUser?.selectedCharacterId');
     expect(m).toContain('this.characterRepo.findOne');
   });
 

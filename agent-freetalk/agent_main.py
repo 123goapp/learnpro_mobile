@@ -42,6 +42,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 from typing import Any
 
 from dotenv import load_dotenv
@@ -108,6 +109,7 @@ from events import emit_agent_state, emit_first_user_message
 from prompts.freetalk_prompt import (
     build_freetalk_prompt,
     build_kickoff_instructions,
+    build_topic_pool,
     time_away_label,
 )
 
@@ -517,6 +519,26 @@ async def entrypoint(ctx: JobContext) -> None:
     last_summary = conv_block.get("lastSummary") or ""
     is_first_session = bool(conv_block.get("isFirstSession"))
 
+    # Personalisation context (additive — empty/defaults when backend or survey
+    # data is absent, so behaviour is unchanged for fresh learners):
+    #   - profile: survey goal/hobbies + gender/age (used SUBTLY)
+    #   - localTime/partOfDay: greet for the correct time of day
+    #   - learningStatus: My RolePlay (custom) + recent lessons/roleplays → topics
+    #   - globalTimeAway: time since last talk across ALL topics (not just this one)
+    profile_block = user_block.get("profile") or {}
+    local_time = user_block.get("localTime") or ""
+    part_of_day = user_block.get("partOfDay") or ""
+    learning_block = context.get("learningStatus") or {}
+    global_time_label = time_away_label(conv_block.get("globalTimeAwayMs"))
+    # Topic hint for the opener. Build a pool from the learner's personal
+    # signals (My RolePlay + hobbies + recent lessons/roleplays) and pick ONE
+    # at RANDOM so the opener ROTATES across sessions. The old code always took
+    # customRoleplays[0] then hobbies[0] deterministically → every Freetalk
+    # session opened on the same topic (user saw e.g. cooking twice in a row).
+    # Empty pool → topic_hint="" → system prompt's generic rotation takes over.
+    _topic_pool = build_topic_pool(profile_block, learning_block)
+    topic_hint = random.choice(_topic_pool) if _topic_pool else ""
+
     # Pre-format recent dialogue for the prompt block (chronological).
     recent_dialogue_lines: list[str] = []
     for m in recent_messages[-cfg.max_recent_turns :]:
@@ -543,6 +565,10 @@ async def entrypoint(ctx: JobContext) -> None:
             "recentDialogue": recent_dialogue_lines,
         },
         response_language=response_language,
+        profile=profile_block,
+        learning=learning_block,
+        local_time=local_time,
+        part_of_day=part_of_day,
     )
     log.info(
         "Built system prompt: tutor=%s cefr=%s timeAway=%r recent=%d summary_len=%d",
@@ -686,6 +712,10 @@ async def entrypoint(ctx: JobContext) -> None:
                 "recentDialogue": recent_dialogue_lines,
             },
             response_language=new_response_language,
+            profile=profile_block,
+            learning=learning_block,
+            local_time=local_time,
+            part_of_day=part_of_day,
         )
 
     _LANG_POLL_INTERVAL_S = float(
@@ -861,6 +891,9 @@ async def entrypoint(ctx: JobContext) -> None:
         response_language=(
             response_language if response_language != "vi" else "Vietnamese"
         ),
+        part_of_day=part_of_day,
+        global_time_away_label=global_time_label,
+        topic_hint=topic_hint,
     )
     log.info(
         "[kickoff] firing generate_reply (first_session=%s, time_away=%r)",

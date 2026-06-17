@@ -222,6 +222,28 @@ export class UserService {
     };
   }
 
+  /**
+   * Flip cờ `users.is_new` (FE gọi PATCH /users/user/isnew/:userId sau khi user
+   * vào app lần đầu → isNew=false). Trước đây thiếu endpoint này → is_new kẹt =
+   * true vĩnh viễn (auth.service chỉ đọc, không bao giờ tắt) → user luôn bị coi
+   * là "mới". Khớp contract iOS: trả data { id, isNew }. 2026-06-15.
+   */
+  async updateIsNew(id: string, isNew: boolean) {
+    const user = await this.userRepository.findOne({ where: { id } });
+    if (!user) {
+      throw new NotFoundException(USER_MESSAGE.NOT_FOUND);
+    }
+    user.isNew = isNew;
+    await this.userRepository.save(user);
+    await this.cacheInvalidation.invalidateUserAggregates(id);
+
+    return {
+      success: true,
+      message: USER_MESSAGE.UPDATE_SUCCESS,
+      data: { id: user.id, isNew: user.isNew },
+    };
+  }
+
   async updateAvatar(userId: string, file: Express.Multer.File): Promise<{ avatarUrl: string }> {
     // Validate file trước khi làm gì
     if (!file) throw new BadRequestException('No file provided');
@@ -455,6 +477,20 @@ export class UserService {
         [id],
       );
       this.logger.log(`[hardDelete] deleted table=roleplay_task by-roleplay-userId=${id}`);
+
+      // support_message_attachments.message_id → support_messages (FK NO ACTION,
+      // KHÔNG cascade) → phải xoá TRƯỚC support_messages, nếu không DELETE messages
+      // ném 23503 → cả hardDelete rollback → "Xóa tài khoản" 500. Bảng này KHÔNG có
+      // cột userId/user_id nên vòng lặp metadata bỏ qua → cần xoá tường minh ở đây.
+      await queryRunner.query(
+        `DELETE FROM support_message_attachments WHERE message_id IN (
+           SELECT m.id FROM support_messages m
+           JOIN support_conversations c ON c.id = m.conversation_id
+           WHERE c.user_id = $1
+         )`,
+        [id],
+      );
+      this.logger.log(`[hardDelete] deleted table=support_message_attachments by-support_conversations-user_id=${id}`);
 
       await queryRunner.query(
         `DELETE FROM support_messages WHERE conversation_id IN (SELECT id FROM support_conversations WHERE user_id = $1)`,

@@ -248,5 +248,10 @@ services:
     ports:
       - "5056:5056"
 
+  # NOTE: tracking-service + its dedicated Postgres run on a SEPARATE VPS
+  # (Linaoi_Tracking), NOT here — see deploy/tracking-vps/docker-compose.yml.
+  # Full isolation from this app stack; nginx at the API edge routes
+  # /learn-pro/v1/tracking-server/tracking-api → the tracking VPS.
+
 volumes:
   pgdata:

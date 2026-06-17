@@ -26,12 +26,14 @@ import {
 } from '@nestjs/swagger';
 import { Request } from 'express';
 import { AuthGuard } from '../../../common/guards/auth.guard';
+import { SelfUserGuard } from '../../../common/guards/self-user.guard';
 import { Public } from '../../../common/decorators/public.decorator';
 import { ApiResponseDto } from '../../../common/dto/api-response.dto';
 import { PaginatedResponseDto } from '../../../common/dto/paginated-response.dto';
 import { CreateUserDto } from '../dtos/create-user.dto';
 import { UpdateBalanceDto } from '../dtos/update-balance.dto';
 import { UpdateUserDto } from '../dtos/update-user.dto';
+import { UpdateIsNewDto } from '../dtos/update-is-new.dto';
 import { QueryUserDto } from '../dtos/query-user.dto';
 import { UserService } from '../services/user.service';
 import { UpdateTimeDto } from '../dtos/update-time.dto';
@@ -73,7 +75,18 @@ export class UserController {
     return this.userService.findOne(id);
   }
 
+  // Đặt TRƯỚC route param id — route literal nhiều segment, khớp đúng FE
+  // ProfileService.updateUserIsNew: PATCH /users/user/isnew/:userId body {isNew}.
+  @Patch('user/isnew/:userId')
+  @UseGuards(SelfUserGuard)
+  @ApiOperation({ summary: 'Update user isNew flag (FE tắt cờ "user mới" sau lần đầu vào app)' })
+  @ApiResponse({ status: 200, type: ApiResponseDto })
+  updateIsNew(@Param('userId') userId: string, @Body() payload: UpdateIsNewDto) {
+    return this.userService.updateIsNew(userId, payload.isNew);
+  }
+
   @Patch(':id')
+  @UseGuards(SelfUserGuard)
   @ApiOperation({ summary: 'Update user' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
   update(@Param('id') id: string, @Body() payload: UpdateUserDto) {
@@ -81,6 +94,7 @@ export class UserController {
   }
 
   @Patch(':id/avatar')
+  @UseGuards(SelfUserGuard)
   @ApiOperation({ summary: 'Update avatar user' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
   @UseInterceptors(FileInterceptor('avatar'))
@@ -120,6 +134,7 @@ export class UserController {
   }
 
   @Patch(':id/balance')
+  @UseGuards(SelfUserGuard)
   @ApiOperation({ summary: 'Update user balance' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
   updateBalance(@Param('id') id: string, @Body() payload: UpdateBalanceDto) {
@@ -127,6 +142,7 @@ export class UserController {
   }
 
   @Patch(':id/time')
+  @UseGuards(SelfUserGuard)
   @ApiOperation({ summary: 'Update user time' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
   updateTime(@Param('id') id: string, @Body() payload: UpdateTimeDto) {
@@ -134,6 +150,7 @@ export class UserController {
   }
 
   @Delete(':id')
+  @UseGuards(SelfUserGuard)
   @ApiOperation({ summary: 'Delete user' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
   remove(@Param('id') id: string) {
@@ -141,6 +158,7 @@ export class UserController {
   }
 
   @Delete(':id/hard-delete')
+  @UseGuards(SelfUserGuard)
   @ApiOperation({ summary: 'Hard delete user and all related data' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
   hardDelete(@Param('id') id: string) {
@@ -148,6 +166,7 @@ export class UserController {
   }
 
   @Delete(':id/learning-progress')
+  @UseGuards(SelfUserGuard)
   @ApiOperation({
     summary: 'Delete user learning progress (Evaluation, Learning, Speak, Roleplay, Freetalk)',
   })

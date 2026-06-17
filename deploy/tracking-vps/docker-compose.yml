@@ -1,0 +1,61 @@
+version: "3.9"
+
+# Linaoi_Tracking VPS — DEDICATED telemetry host (fully isolated from the app
+# stack on Server B/C). Runs ONLY the tracking microservice + its own Postgres.
+#
+# The iOS app keeps calling /learn-pro/v1/tracking-server/tracking-api on its
+# normal base URL (API_DATA_URL); nginx at THAT edge proxies the tracking-api
+# prefix across to this VPS (proxy_pass http://<this-vps-ip>:5057). FE unchanged.
+#
+# Bring up (on the VPS):
+#   cd /root/linaoi-v3/deploy/tracking-vps
+#   docker compose --env-file .env up -d --build
+#
+# Layout expected on the VPS (rsync the repo subset preserving paths):
+#   /root/linaoi-v3/tracking-service/        (service code)
+#   /root/linaoi-v3/deploy/tracking-vps/     (this compose + .env)
+
+services:
+  tracking-postgres:
+    image: postgres:16-alpine
+    container_name: linaoi-tracking-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${TRACKING_DB_USER:-tracking}
+      POSTGRES_PASSWORD: ${TRACKING_DB_PASSWORD:-tracking}
+      POSTGRES_DB: ${TRACKING_DB_NAME:-tracking}
+    volumes:
+      - tracking_pgdata:/var/lib/postgresql/data
+    # NOT published to the host — only tracking-service reaches it internally.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${TRACKING_DB_USER:-tracking} -d ${TRACKING_DB_NAME:-tracking}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  tracking-service:
+    build:
+      context: ../../tracking-service
+      dockerfile: Dockerfile
+    container_name: linaoi-tracking-service
+    restart: unless-stopped
+    depends_on:
+      tracking-postgres:
+        condition: service_healthy
+    env_file:
+      - ./.env
+    environment:
+      PORT: "5057"
+      TRACKING_DATABASE_URL: postgresql://${TRACKING_DB_USER:-tracking}:${TRACKING_DB_PASSWORD:-tracking}@tracking-postgres:5432/${TRACKING_DB_NAME:-tracking}
+      # Best-effort auth: capture userId from the app's RS256 Bearer (verified
+      # with JWT_PUBLIC_KEY) but never reject — telemetry must not 401-spam.
+      TRACKING_REQUIRE_AUTH: "false"
+      # Set TRACKING_ADMIN_KEY in .env to enable /stats + /export (else 403).
+    # ⚠️ SECURITY: firewall :5057 to ONLY the nginx-edge IP (ufw allow from
+    # <edge-ip> to any port 5057). Telemetry is low-sensitivity but the port
+    # should not be open to the whole internet.
+    ports:
+      - "5057:5057"
+
+volumes:
+  tracking_pgdata:

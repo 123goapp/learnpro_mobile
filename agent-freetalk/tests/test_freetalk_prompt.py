@@ -20,6 +20,7 @@ import pytest
 from prompts.freetalk_prompt import (
     build_freetalk_prompt,
     build_kickoff_instructions,
+    build_topic_pool,
     time_away_label,
 )
 
@@ -293,7 +294,53 @@ def test_kickoff_first_session_intro_text():
         is_first_session=True,
     )
     assert "VERY FIRST session" in text
-    assert "Introduce yourself warmly as Nova" in text
+    assert "introduce yourself warmly as Nova" in text
+
+
+def test_kickoff_first_session_greets_introduces_and_explains_role():
+    # First-ever conversation: must greet + introduce self + explain the
+    # Freetalk role (companion for relaxed free English conversation) before
+    # opening a topic.
+    text = build_kickoff_instructions(
+        tutor_name="Nova",
+        cefr="A1",
+        native_language="Vietnamese",
+        time_away_label_str="",
+        is_first_session=True,
+    )
+    low = text.lower()
+    assert "greet" in low
+    assert "introduce yourself warmly as Nova" in text
+    assert "freetalk companion" in low
+    assert "role" in low
+    # First message has more to say → a roomier word cap than later openers.
+    assert "under 45 words" in text
+
+
+def test_kickoff_returning_session_asks_for_fresh_topic():
+    # Returning sessions must rotate topics, not reopen the most recent one.
+    text = build_kickoff_instructions(
+        tutor_name="Nova",
+        cefr="A1",
+        native_language="Vietnamese",
+        time_away_label_str="2 days",
+        is_first_session=False,
+    )
+    assert "FRESH topic" in text
+    assert "do NOT reopen the same topic" in text
+    # Later openers stay punchy.
+    assert "under 30 words" in text
+
+
+def test_kickoff_first_session_has_no_fresh_topic_clause():
+    text = build_kickoff_instructions(
+        tutor_name="Nova",
+        cefr="A1",
+        native_language="Vietnamese",
+        time_away_label_str="",
+        is_first_session=True,
+    )
+    assert "do NOT reopen the same topic" not in text
 
 
 def test_kickoff_welcome_back_uses_time_label():
@@ -304,7 +351,7 @@ def test_kickoff_welcome_back_uses_time_label():
         time_away_label_str="2 days",
         is_first_session=False,
     )
-    assert "spoke to this learner 2 days ago" in text
+    assert "talked with this learner 2 days ago" in text
     assert "Briefly reference a past topic" in text
 
 
@@ -434,3 +481,118 @@ def test_time_away_label_buckets():
 def test_time_away_label_handles_negative():
     # Defensive: clock skew → ms can be negative. Treat as "no info".
     assert time_away_label(-1000) == ""
+
+
+# ── personalisation: learner context + time/topic kickoff (2026-06-16) ──
+
+
+def test_prompt_includes_survey_facts_and_topic_ideas_subtly():
+    p = build_freetalk_prompt(
+        tutor=_tutor(),
+        user=_user(),
+        memory=_memory(),
+        profile={
+            "goal": "Travel & Living Abroad",
+            "hobbies": ["football", "cooking"],
+            "gender": "MALE",
+            "age": "25-34",
+        },
+        learning={
+            "customRoleplays": [
+                {"id": 1, "title": "Order coffee in Paris", "scenario": "cafe"}
+            ],
+            "recentRoleplays": [{"title": "At the airport"}],
+            "recentLessons": [{"title": "Asking for directions"}],
+        },
+        local_time="2026-06-16 19:30",
+        part_of_day="evening",
+    )
+    assert "Travel & Living Abroad" in p          # goal
+    assert "football, cooking" in p                # hobbies
+    assert "Order coffee in Paris" in p            # My RolePlay (primary hook)
+    assert "My RolePlay" in p
+    assert "At the airport" in p                   # recent roleplay
+    assert "Asking for directions" in p            # recent lesson
+    assert "evening" in p                          # part of day
+    assert "use SUBTLY" in p                       # guardrail
+    assert "NEVER recite these facts" in p
+
+
+def test_prompt_omits_learner_block_when_no_data():
+    p = build_freetalk_prompt(tutor=_tutor(), user=_user(), memory=_memory())
+    assert "What you quietly know about" not in p  # no section, no leakage
+
+
+def test_kickoff_uses_part_of_day_and_topic_hint():
+    text = build_kickoff_instructions(
+        tutor_name="Nova",
+        cefr="A1",
+        native_language="Vietnamese",
+        time_away_label_str="",
+        is_first_session=True,
+        part_of_day="morning",
+        topic_hint="Order coffee in Paris",
+    )
+    assert "morning" in text
+    assert "Order coffee in Paris" in text
+
+
+def test_kickoff_falls_back_to_global_time_away():
+    text = build_kickoff_instructions(
+        tutor_name="Nova",
+        cefr="A1",
+        native_language="Vietnamese",
+        time_away_label_str="",
+        is_first_session=True,
+        global_time_away_label="3 days",
+    )
+    assert "3 days ago" in text
+    assert "across all your chats" in text
+
+
+# ── topic pool (opener rotation) ──────────────────────────────────────
+
+
+def test_topic_pool_collects_personal_signals_in_priority_order():
+    pool = build_topic_pool(
+        profile={"hobbies": ["Cooking", "Travel"]},
+        learning={
+            "customRoleplays": [{"title": "Order coffee"}, {"title": "Job interview"}],
+            "recentRoleplays": [{"title": "At the airport"}],
+            "recentLessons": [{"title": "Daily routine"}],
+        },
+    )
+    # My RolePlay first, then hobbies, then recent roleplays, then lessons.
+    assert pool == [
+        "Order coffee",
+        "Job interview",
+        "Cooking",
+        "Travel",
+        "At the airport",
+        "Daily routine",
+    ]
+
+
+def test_topic_pool_dedupes_and_skips_blanks():
+    pool = build_topic_pool(
+        profile={"hobbies": ["Cooking", "  ", "Cooking"]},
+        learning={"customRoleplays": [{"title": "Cooking"}, {"title": ""}]},
+    )
+    # "Cooking" appears once despite showing up in both roleplay + hobbies.
+    assert pool == ["Cooking"]
+
+
+def test_topic_pool_empty_when_no_signal():
+    assert build_topic_pool(None, None) == []
+    assert build_topic_pool({}, {"customRoleplays": []}) == []
+
+
+def test_topic_pool_enables_rotation_not_always_first():
+    # A learner with several signals yields a pool >1, so random.choice in the
+    # agent can rotate the opener instead of fixating on one topic every time.
+    pool = build_topic_pool(
+        profile={"hobbies": ["Cooking"]},
+        learning={"customRoleplays": [{"title": "Order coffee"}, {"title": "Hotel"}]},
+    )
+    assert len(pool) >= 2
+    assert "Cooking" in pool and "Order coffee" in pool
