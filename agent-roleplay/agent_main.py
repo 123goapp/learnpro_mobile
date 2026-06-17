@@ -92,6 +92,7 @@ from roleplay_engine import RoleplayProfileType, RoleplayState, TaskState
 from progress_persist import (
     DbConfig,
     get_or_create_history,
+    get_recent_turns,
     insert_evaluation_history,
     insert_progress,
     update_history,
@@ -117,6 +118,11 @@ log = logging.getLogger("agent.main")
 # OLDEST turns. Generous default; roleplay tracks tasks via tool/state (not chat
 # history) so trimming old turns on long sessions is safe.
 _LLM_HISTORY_MAX_ITEMS: int = int(os.environ.get("LLM_HISTORY_MAX_ITEMS", "40"))
+
+# RESUME MEMORY (Bug 2026-06-17): how many prior turns to reload into the system
+# prompt when the learner returns to an unfinished roleplay (esp. Custom) so the
+# tutor continues the SAME content, not just the right task. Env-overridable.
+_RESUME_MEMORY_MAX_TURNS: int = int(os.environ.get("RESUME_MEMORY_MAX_TURNS", "20"))
 
 
 class _FilteredAgent(Agent):
@@ -776,6 +782,39 @@ async def entrypoint(ctx: JobContext) -> None:
         )
 
     log.info("Profile=%s, %d tasks", profile.value, len(sess_state.state.tasks))
+
+    # RESUME MEMORY (Bug 2026-06-17): the agent restores TASK progress (agentState)
+    # but the LLM otherwise has NO memory of what was actually said — so on resume
+    # it could not continue the right content (names/details the learner shared),
+    # esp. for Custom roleplay. Reload the prior conversation turns for THIS exact
+    # history row and append them to the system prompt (mirrors Freetalk). Empty on
+    # a fresh session → no block. Best-effort: never block the agent on failure.
+    _recent_turns: list[dict] = []
+    if sess_state.state.history_roleplay_id:
+        try:
+            _recent_turns = get_recent_turns(
+                sess_state.db_cfg,
+                history_id=sess_state.state.history_roleplay_id,
+                limit=_RESUME_MEMORY_MAX_TURNS,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("[resume-memory] load prior turns failed: %s", e)
+    if _recent_turns:
+        _ai_name = (rp_ctx["roleplay"].get("roleAI") or "").strip() or "You"
+        _mem_lines = [
+            f"{'Learner' if m.get('userType') == 'user' else _ai_name}: {m['text']}"
+            for m in _recent_turns
+            if (m.get("text") or "").strip()
+        ]
+        if _mem_lines:
+            system_prompt += (
+                "\n\n## CONVERSATION SO FAR (you are RESUMING this roleplay)\n"
+                "Below is what you and the learner already said. CONTINUE the same "
+                "conversation naturally from where it left off — do NOT restart, do "
+                "NOT re-introduce the scenario, and remember the names and details "
+                "the learner already shared:\n" + "\n".join(_mem_lines)
+            )
+            log.info("[resume-memory] injected %d prior turns", len(_mem_lines))
 
     # Scenario vocabulary — used to bias pronunciation scoring toward the
     # roleplay's English words (record_user_turn extra_english_words below).

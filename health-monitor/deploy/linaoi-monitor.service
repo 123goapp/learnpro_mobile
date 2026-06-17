@@ -1,0 +1,28 @@
+# systemd unit cho health-monitor (chạy như process nền trên VPS Linaoi_Tracking).
+#
+# Cài đặt:
+#   1. Đưa code lên VPS:        /root/linaoi-v3/health-monitor
+#   2. Tạo venv + cài deps:
+#        cd /root/linaoi-v3/health-monitor
+#        python3 -m venv .venv
+#        .venv/bin/pip install -r requirements.txt
+#   3. Tạo .env:                cp .env.example .env  (rồi điền DISCORD_WEBHOOK_URL)
+#   4. Copy unit:               cp deploy/linaoi-monitor.service /etc/systemd/system/
+#   5. Bật:                     systemctl daemon-reload && systemctl enable --now linaoi-monitor
+#   6. Xem log:                 journalctl -u linaoi-monitor -f
+
+[Unit]
+Description=LINAOI Health Monitor (Discord notifier)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/linaoi-v3/health-monitor
+EnvironmentFile=/root/linaoi-v3/health-monitor/.env
+ExecStart=/root/linaoi-v3/health-monitor/.venv/bin/python -m app.main
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

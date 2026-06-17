@@ -1,0 +1,94 @@
+# ============================================================================
+# Danh sách service LINAOI cần giám sát.
+# Thêm / bớt / sửa service chỉ cần edit file này — KHÔNG cần đụng code.
+#
+# Mỗi service:
+#   name          : tên hiển thị trên Discord
+#   url           : URL health-check
+#   method        : GET (mặc định) / POST ...
+#   expect_status : HTTP status coi là pass (mặc định 200)
+#   expect_json   : (tùy chọn) cặp key=value bắt buộc có trong body JSON
+#                   vd { status: ok }  -> body phải có "status":"ok"
+#   timeout       : giây (mặc định lấy từ DEFAULT_TIMEOUT trong .env)
+# ============================================================================
+
+services:
+  - name: Backend API
+    url: https://api.linaoi.com/learn-pro/v1/health/ready
+    expect_status: 200
+    expect_json:
+      status: ok
+
+  - name: Speech Service
+    url: https://speech.linaoi.com/health
+    expect_status: 200
+    expect_json:
+      status: ok
+
+  - name: Translate Service
+    url: https://translate.linaoi.com/health
+    expect_status: 200
+    expect_json:
+      status: ok
+
+  - name: LiveKit Server
+    url: https://livekit.linaoi.com/
+    expect_status: 200
+
+  # Tracking-service chạy CÙNG VPS Linaoi_Tracking với monitor này.
+  # - Nếu monitor chạy như process/systemd trên host:   http://localhost:5057/health
+  # - Nếu monitor chạy chung docker network với service: http://tracking-service:5057/health
+  - name: Tracking Service
+    url: http://localhost:5057/health
+    expect_status: 200
+    expect_json:
+      status: ok
+
+  # ==========================================================================
+  # PROVIDER-CHECK (probe thẳng OpenAI/ElevenLabs — bắt key chết, quota cạn,
+  # mất quyền model). Read-only, ~free. Chạy THƯA (DEEP_CHECK_INTERVAL_SECONDS,
+  # mặc định 30'). Cần provider key: OPENAI_API_KEY / ELEVENLABS_API_KEY trong .env.
+  # ==========================================================================
+
+  # OpenAI: key sống + còn quyền model voice agents đang dùng.
+  - name: OpenAI API
+    url: https://api.openai.com/v1/models
+    check_type: provider
+    validate: openai_models
+    required_model: gpt-5-mini   # đổi nếu agents dùng model khác
+    timeout: 15
+
+  # ElevenLabs: key sống + quota chưa cạn (cảnh báo khi dùng >= 95%).
+  - name: ElevenLabs API
+    url: https://api.elevenlabs.io/v1/user/subscription
+    check_type: provider
+    validate: elevenlabs_subscription
+    quota_warn_ratio: 0.95
+    timeout: 15
+
+  # ==========================================================================
+  # AGENT-CHECK (5 LiveKit worker — qua dispatch). Mỗi lần tạo room test +
+  # dispatch agent, join = sống. Chạy THƯA (AGENT_CHECK_INTERVAL_SECONDS, mặc
+  # định 3600 = 60'). Cần LIVEKIT_URL/API_KEY/API_SECRET trong .env.
+  # url chỉ để hiển thị; agent_name là tên worker đăng ký LiveKit.
+  # ==========================================================================
+  - name: Agent LearnPath
+    url: livekit://learnpro
+    check_type: agent
+    agent_name: learnpro
+  - name: Agent Demo
+    url: livekit://demo-agent
+    check_type: agent
+    agent_name: demo-agent
+  - name: Agent RolePlay
+    url: livekit://roleplay-agent
+    check_type: agent
+    agent_name: roleplay-agent
+  - name: Agent Freetalk
+    url: livekit://freetalk-agent
+    check_type: agent
+    agent_name: freetalk-agent
+  - name: Agent LiveTranslate
+    url: livekit://translate-agent
+    check_type: agent
+    agent_name: translate-agent

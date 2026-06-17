@@ -1,0 +1,20 @@
+# Tùy chọn: chạy health-monitor như 1 container CÙNG docker network với
+# tracking-service (trên VPS Linaoi_Tracking). Nếu dùng cách này, sửa URL
+# tracking trong services.yaml thành:  http://tracking-service:5057/health
+#
+# Cách dùng: thêm block 'health-monitor' dưới đây vào deploy/tracking-vps/docker-compose.yml
+# (cùng cấp với service 'tracking-service'), rồi: docker compose up -d --build health-monitor
+
+  health-monitor:
+    build:
+      context: ../../health-monitor
+      dockerfile: Dockerfile
+    container_name: linaoi-health-monitor
+    restart: unless-stopped
+    env_file:
+      - ../../health-monitor/.env
+    # services.yaml đã COPY trong image; muốn sửa nóng không rebuild thì mount:
+    volumes:
+      - ../../health-monitor/services.yaml:/app/services.yaml:ro
+    # cùng network để gọi tracking-service qua tên service
+    # (mặc định compose tạo network chung cho mọi service trong file)

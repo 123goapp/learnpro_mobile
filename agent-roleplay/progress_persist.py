@@ -208,6 +208,40 @@ def insert_progress(
         return cur.fetchone()["id"]
 
 
+def get_recent_turns(
+    cfg: DbConfig,
+    *,
+    history_id: int,
+    limit: int = 20,
+) -> list[dict]:
+    """Last `limit` conversation turns of a roleplay history row, oldest→newest.
+
+    Used on RESUME so the agent can hand the PRIOR DIALOGUE to the LLM. The
+    agent otherwise only restores task progress (agentState) — the LLM has no
+    memory of what was actually said, so it cannot continue the right content
+    (names/details the learner shared). Mirrors the Freetalk recent-message
+    approach. Best-effort: returns [] on any issue (caller guards).
+    """
+    with _cursor(cfg) as cur:
+        cur.execute(
+            """
+            SELECT "userType", text, sequence
+            FROM progress_roleplay_livekit
+            WHERE "historyRoleplayId" = %s
+              AND COALESCE(TRIM(text), '') <> ''
+            ORDER BY sequence DESC, id DESC
+            LIMIT %s
+            """,
+            (history_id, limit),
+        )
+        rows = cur.fetchall()
+    rows.reverse()  # chronological (oldest → newest)
+    return [
+        {"userType": r["userType"], "text": (r["text"] or "").strip()}
+        for r in rows
+    ]
+
+
 # --- evaluation_histories ---
 
 def insert_evaluation_history(

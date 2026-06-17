@@ -50,12 +50,31 @@ def test_prompt_step2_bolds_phrase(sample_demo):
     assert f"**{sample_demo['phrase']}**" in p
 
 
-def test_prompt_step3_praise_first_correct_one_thing(sample_demo):
-    # 2026-06-16 (user refined): praise first; khi <70 chỉ sửa ĐÚNG 1 âm thấp nhất.
+def test_prompt_step3_praise_first_general_not_word_by_word(sample_demo):
+    # 2026-06-17 FSM: praise first, general guidance emphasising only the hardest
+    # words (not word-by-word), driven by the RESULT CODES section.
     p = _prompt_for(sample_demo)
-    assert "praise first" in p
-    assert "EXACTLY ONE sound" in p
-    assert "single lowest sound" in p.lower()
+    low = p.lower()
+    assert "praise first" in low
+    assert "hardest words" in low
+    assert "word-by-word" in low
+    assert "RESULT CODES" in p
+    assert "overall number" in low
+
+
+def test_prompt_step4_waits_for_one_sentence(sample_demo):
+    # 2026-06-17 (Bug #1): Step 4 sets up the scenario, ASKS, and WAITS for the
+    # learner's one sentence — it must NOT flow straight into the wrap-up (that
+    # rushing skipped the roleplay). System returns ROLEPLAY_DONE, THEN wrap-up.
+    p = _prompt_for(sample_demo)
+    step4 = p[p.index("STEP 4 — REAL-LIFE ROLEPLAY"):p.index("STEP 5 — EXPANSION")]
+    assert "WAIT" in step4
+    assert "do NOT wrap up yet" in step4
+    assert "ROLEPLAY_DONE" in step4
+    assert "FLOW STRAIGHT" not in step4
+    # 2026-06-17 v2: the system tracks/advances steps (no LLM advance tool)
+    assert "tracks which step you are on" in p
+    assert "advance_demo_step" not in p
 
 
 def test_prompt_step5_marks_trial_and_encourages_full_program(sample_demo):
@@ -71,47 +90,18 @@ def test_prompt_mandates_end_demo_tool_after_wrapup(sample_demo):
     call). The `end_demo` tool + TOOLS-ARE-SILENT guard stay as backups."""
     p = _prompt_for(sample_demo)
     assert "[[DEMO_DONE]]" in p  # deterministic end-of-demo marker
-    assert "do" in p.lower() and "NOT wait for the learner" in p
+    assert "do NOT wait for a reply" in p
     assert "TOOLS ARE SILENT" in p
     assert "end_demo(...)" in p  # the example of what NOT to print
 
 
 def test_prompt_mandates_ending_with_question_except_wrapup(sample_demo):
     """Every turn must end with a question/request so the learner knows it's
-    their turn — EXCEPT (a) the Step-4 final feedback flowing into Step 5, and
-    (b) the Step-5 wrap-up. 2026-06-15: added (a) to kill the extra learner turn
-    between roleplay and wrap-up (Done fired one turn late)."""
+    their turn — except the final wrap-up (Step-4 feedback → Step-5 wrap-up,
+    delivered in the same message) which closes the demo."""
     p = _prompt_for(sample_demo)
     assert "ALWAYS end every message with a clear question or a specific request" in p
-    # New exception wording: both Step-4-final and Step-5 wrap-up close w/o a question
-    assert "finishes the Step-4 roleplay" in p
-    assert "the Step-5 wrap-up" in p
-
-
-def test_prompt_step4_flows_into_step5_llm_drives(sample_demo):
-    """2026-06-16 (revert): bộ đếm deterministic + agent-driven wrap-up ĐÃ GỠ (gây
-    bỏ qua roleplay + lặp tổng kết). Sau 1 lần roleplay thành công, LLM tự praise
-    ngắn rồi FLOW STRAIGHT vào Step 5 (expansion + wrap-up + [[DEMO_DONE]]) trong
-    CÙNG lượt — KHÔNG còn 'praise ONLY / delivered automatically' (agent không lái
-    cái wrap-up thứ hai nữa)."""
-    p = _prompt_for(sample_demo)
-    assert "ONE successful roleplay attempt is ENOUGH" in p
-    # LLM tự lái Step 5 trong cùng lượt
-    assert "flow STRAIGHT into Step 5 in the SAME" in p
-    assert "[[DEMO_DONE]]" in p
-    # wording của cơ chế agent-driven (đã gỡ) KHÔNG còn
-    assert "SHORT praise ONLY" not in p
-    assert "delivered automatically" not in p
-    assert "do not produce it yourself in this same turn" not in p
-
-
-def test_prompt_forbids_inventing_score_when_unmeasured(sample_demo):
-    """2026-06-15 Issue 2: when no telemetry NUMBER is present the tutor must NOT
-    state/invent any score (e.g. fabricated "78/100" with no score card)."""
-    p = _prompt_for(sample_demo)
-    # Step 3 + Step 4 both gate number-stating on a telemetry NUMBER being present
-    assert "ONLY when a telemetry note that contains a pronunciation NUMBER is present" in p
-    assert "you MUST NOT state, invent, guess, or imply ANY number" in p
+    assert "ONLY exception is the Step-5 wrap-up message" in p
 
 
 def test_prompt_two_language_model_defaults_to_native(sample_demo):
@@ -187,15 +177,3 @@ def test_prompt_handles_missing_optional_fields():
     p = build_system_prompt(minimal, native_language="vi")
     assert "**Hello!**" in p
     assert "STEP 1 — HOOK & Situation" in p
-
-
-def test_prompt_step5_one_turn_no_defer_marker(sample_demo):
-    """2026-06-15: done muộn — LLM tách expansion (kèm câu hỏi) khỏi wrap-up qua 2
-    lượt → [[DEMO_DONE]] tới muộn ("phải nói thêm 1 câu"). Prompt phải ép Step 5
-    GỘP 1 lượt + marker cùng message, KHÔNG defer."""
-    p = _prompt_for(sample_demo)
-    assert "FINAL turn" in p
-    assert "ONE single closing message" in p
-    assert "SAME message" in p
-    assert "NEVER defer the marker" in p
-    assert "Do NOT ask the learner to try them or wait for a reply" in p

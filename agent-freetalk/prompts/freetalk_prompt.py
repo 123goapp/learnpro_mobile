@@ -596,18 +596,22 @@ def build_kickoff_instructions(
     # such even when this specific conversation is brand new.
     gap_label = time_away_label_str or global_time_away_label
 
-    if is_first_session and not gap_label:
-        # First-ever conversation: greet + introduce yourself + explain your
-        # role in Freetalk (the learner has never met you), THEN open a topic.
+    if is_first_session:
+        # Brand-new conversation → the learner is meeting YOU (this character)
+        # for the first time here: greet + introduce yourself + explain your
+        # role, THEN open a topic. Fires regardless of any global time-away —
+        # a returning learner who starts a NEW Freetalk topic or switches to a
+        # NEW character must still get a proper self-introduction (Bug 2026-06-17:
+        # the old `and not gap_label` suppressed the intro for returning users).
         time_ctx = (
-            f"This is your VERY FIRST session with this learner — they have "
-            f"never talked with you before. Do THREE things in one warm, "
-            f"natural message: (1) greet them; (2) introduce yourself warmly "
-            f"as {tutor_name}; (3) explain your role in ONE short line — you "
-            f"are their Freetalk companion for relaxed, free-flowing English "
-            f"conversation: they can chat with you about anything and improve "
-            f"their speaking naturally, no pressure. THEN gently open ONE easy, "
-            f"friendly first topic and ask a single question."
+            f"This is your VERY FIRST session with this learner as {tutor_name} "
+            f"— they have not talked with you (this character) before. Do THREE "
+            f"things in one warm, natural message: (1) greet them; (2) introduce "
+            f"yourself warmly as {tutor_name}; (3) explain your role in ONE short "
+            f"line — you are their Freetalk companion for relaxed, free-flowing "
+            f"English conversation: they can chat with you about anything and "
+            f"improve their speaking naturally, no pressure. THEN gently open ONE "
+            f"easy, friendly first topic and ask a single question."
         )
     elif gap_label:
         across = (

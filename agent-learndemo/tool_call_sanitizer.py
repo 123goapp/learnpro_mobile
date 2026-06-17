@@ -69,13 +69,28 @@ def looks_like_demo_done(text: str) -> bool:
     return isinstance(text, str) and DEMO_DONE_SENTINEL in text
 
 
+# Internal per-turn system note (Bug 2026-06-17 #3). The agent injects a compact
+# data note that begins with this label so the tutor knows the score/result; the
+# label is single-line. gpt-5-mini sometimes ECHOES system content into its reply
+# → the learner sees "[PRONUNCIATION TELEMETRY …]" in the bubble. We scrub any
+# leaked note line from BOTH outbound text forks (tts + transcription).
+_INTERNAL_NOTE_START = "[PRONUNCIATION TELEMETRY"
+_INTERNAL_NOTE_RE = re.compile(r"\[PRONUNCIATION TELEMETRY\b[^\n]*")
+_INTERNAL_NOTE_LINE_RE = re.compile(r"\[PRONUNCIATION TELEMETRY\b[^\n]*\n")
+
+
+def _strip_internal_notes(text: str) -> str:
+    """Remove any leaked internal telemetry-note text (to end of its line)."""
+    return _INTERNAL_NOTE_RE.sub("", text)
+
+
 # Guard tokens used to decide how much trailing text a streaming filter must
 # hold back in case a tool-call token (or the sentinel) straddles a chunk
 # boundary.
 _GUARD_TOKENS: tuple[str, ...] = (
     tuple("functions." + n + "(" for n in TOOL_NAMES)
     + tuple(n + "(" for n in TOOL_NAMES)
-    + (DEMO_DONE_SENTINEL,)
+    + (DEMO_DONE_SENTINEL, _INTERNAL_NOTE_START)
 )
 _MAX_GUARD = max(len(t) for t in _GUARD_TOKENS)
 
@@ -151,6 +166,7 @@ def strip_tool_call_leak(text: str) -> str:
         cleaned = cleaned[:inc]
     cleaned = _NAMESPACE_REF.sub("", cleaned)
     cleaned = cleaned.replace(DEMO_DONE_SENTINEL, "")
+    cleaned = _strip_internal_notes(cleaned)
     # Tidy whitespace orphaned by the removal (e.g. trailing newlines / spaces
     # that preceded the leaked call).
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
@@ -186,7 +202,14 @@ async def sanitize_text_stream(src: AsyncIterable[str]) -> AsyncIterator[str]:
         buf += chunk
         buf = _remove_complete_calls(buf)
         buf = buf.replace(DEMO_DONE_SENTINEL, "")
+        # Drop any COMPLETE leaked telemetry-note line (has its trailing newline).
+        buf = _INTERNAL_NOTE_LINE_RE.sub("", buf)
         cut = _safe_emit_len(buf)
+        # Hold back an INCOMPLETE note (label seen, newline not yet) so a partial
+        # never reaches the bubble; the final flush strips a note with no newline.
+        ni = buf.find(_INTERNAL_NOTE_START)
+        if ni >= 0:
+            cut = min(cut, ni)
         if cut > 0:
             head, buf = buf[:cut], buf[cut:]
             # Drop any dangling namespace ref inside the flushed head.

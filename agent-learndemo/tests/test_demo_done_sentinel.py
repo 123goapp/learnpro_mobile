@@ -99,4 +99,4 @@ def test_prompt_instructs_sentinel_at_end_of_wrapup():
     src = (AGENT_DIR / "prompt_builder.py").read_text(encoding="utf-8")
     assert "[[DEMO_DONE]]" in src
     # the demo must NOT wait for the learner after the wrap-up
-    assert "do NOT wait for the learner" in src
+    assert "do NOT wait for a reply" in src

@@ -179,8 +179,12 @@ def test_no_fsm_tools_registered(agent_main_source):
     assert "from lesson_engine" not in agent_main_source
 
 
-def test_only_end_demo_tool_in_tools_list(agent_main_source):
+def test_demo_tool_is_end_demo_only(agent_main_source):
+    # 2026-06-17 v2: FSM advances are AGENT-driven (the LLM tool advance_demo_step
+    # was unreliable — gpt-5-mini skipped Teach→Practice → no scoring/Done — and was
+    # removed). Only end_demo remains.
     assert "tools=[end_demo]" in agent_main_source
+    assert "advance_demo_step" not in agent_main_source
 
 
 # ─── refresh user summary after scoring (so Home recomputes) ────────────────
@@ -282,10 +286,14 @@ def test_text_detect_auto_end_kept(agent_main_source):
     src = agent_main_source
     i = src.index('@session.on("conversation_item_added")')
     # window đủ rộng để bao cả coroutine _fire() (emit nằm cuối block)
-    body = src[i : i + 2000]
+    body = src[i : i + 2600]
     # bắt CẢ marker sentinel LẪN leaked end_demo text
     assert "_looks_like_end_demo(text)" in body
     assert "looks_like_demo_done(text)" in body
+    # 2026-06-17 FSM: Done auto-emits when the FSM reaches WRAPUP (Tab 1 style),
+    # not a score counter.
+    assert "_at_wrapup = sess_state.current_step is DemoStep.WRAPUP" in body
+    assert "_end_signal or _at_wrapup" in body
     # idempotent + chờ playout rồi mới emit
     assert "demo_end_triggered" in body
     assert "wait_for_playout()" in body
@@ -324,7 +332,7 @@ def test_injects_no_score_note_on_every_unscored_branch(agent_main_source):
     assert "You MUST NOT state, invent" in src
     # Injected in the turn-scoring closure on the non-scored branches
     i = src.index("async def _score_and_inject_turn(")
-    body = src[i : i + 2200]
+    body = src[i : i + 2900]
     assert "_inject_no_score()" in body
     # Every early-return that is NOT a real score injects the no-score note:
     # hallucination, non-English (after emit_evaluation_skipped), timeout, no-scores.

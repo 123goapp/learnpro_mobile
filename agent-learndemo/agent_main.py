@@ -25,6 +25,7 @@ voice UX (Agent + AgentSession + sync_transcription + DTLN noise suppression
 from __future__ import annotations
 
 import asyncio
+import enum
 import json
 import logging
 import os
@@ -100,6 +101,7 @@ from prompt_builder import build_system_prompt
 from audio_capture import UserAudioCapture
 from pronunciation import assess_pronunciation, is_english_utterance
 from pron_detail import extract_weakest
+from demo_content import content_matches
 from stt_hallucination import is_likely_stt_hallucination
 from tool_call_sanitizer import looks_like_demo_done, sanitize_text_stream
 
@@ -310,6 +312,42 @@ def _looks_like_end_demo(text: str) -> bool:
 # _MAX_PRON_RETRIES times, then praises and moves on. Env-overridable.
 _PRON_PASS_THRESHOLD: int = int(os.environ.get("DEMO_PRON_PASS_THRESHOLD", "70"))
 _MAX_PRON_RETRIES: int = int(os.environ.get("DEMO_MAX_PRON_RETRIES", "3"))
+# Token/sequence-similarity threshold for "did the learner actually SAY the
+# target phrase" (Bug 2026-06-17 #2). Env-overridable.
+_CONTENT_MATCH_THRESHOLD: float = float(os.environ.get("DEMO_CONTENT_MATCH_THRESHOLD", "0.6"))
+
+
+# ─── Demo step FSM (2026-06-17, mirrors LearnPath Tab 1's StepType) ──────────
+#
+# The demo USED to be FSM-less: it scored EVERY learner utterance and inferred
+# the step by counting passes. That mis-counted "ready" confirmations + arbitrary
+# utterances as practice attempts → it skipped the roleplay and ended early
+# (Bug 2026-06-17 #1/#4). Like Tab 1 we now track an explicit step:
+#   HOOK → TEACH → PRACTICE → ROLEPLAY → WRAPUP
+# Pronunciation is scored ONLY in PRACTICE/ROLEPLAY. The AGENT advances every step
+# (2026-06-17 v2 — an LLM-driven advance tool was unreliable): the learner's first
+# turn moves HOOK→TEACH, their next turn (the attempt) moves TEACH→PRACTICE, and
+# PRACTICE→ROLEPLAY→WRAPUP advance on the real scored signal.
+class DemoStep(str, enum.Enum):
+    HOOK = "hook"
+    TEACH = "teach"
+    PRACTICE = "practice"
+    ROLEPLAY = "roleplay"
+    WRAPUP = "wrapup"
+
+
+_DEMO_STEP_ORDER: tuple[DemoStep, ...] = (
+    DemoStep.HOOK,
+    DemoStep.TEACH,
+    DemoStep.PRACTICE,
+    DemoStep.ROLEPLAY,
+    DemoStep.WRAPUP,
+)
+
+
+def _next_demo_step(step: DemoStep) -> DemoStep:
+    i = _DEMO_STEP_ORDER.index(step)
+    return _DEMO_STEP_ORDER[min(i + 1, len(_DEMO_STEP_ORDER) - 1)]
 
 # 2026-06-15 — Issue 2: when a learner turn is NOT scored (non-English / STT
 # hallucination / insufficient audio / Azure failure) the FE shows no score card,
@@ -350,10 +388,19 @@ class DemoState:
         self.native_language = native_language
         self.first_user_emitted: bool = False
         self.demo_end_triggered: bool = False
-        # Consecutive pronunciation attempts scoring below the pass threshold for
-        # the CURRENT practice item. Drives the "retry up to 3× then move on"
-        # rule (2026-06-12). Reset to 0 on a passing attempt (>= threshold).
+        # Consecutive PRACTICE attempts that did not pass (low pron OR wrong words)
+        # for the current item. Drives "retry up to 3× then move on" (2026-06-12).
+        # Reset to 0 on a passing attempt.
         self.low_score_streak: int = 0
+        # FSM step (2026-06-17). The agent advances every step from the learner's
+        # turns + the scored signal (no LLM advance tool — it was unreliable).
+        # Scoring runs ONLY in PRACTICE/ROLEPLAY.
+        self.current_step: DemoStep = DemoStep.HOOK
+
+    def advance_step(self) -> str:
+        """Move to the next demo step (clamped at WRAPUP). Returns the new label."""
+        self.current_step = _next_demo_step(self.current_step)
+        return self.current_step.value
 
 
 # ─── Tool: end the demo ─────────────────────────────────────────────────────
@@ -738,6 +785,25 @@ async def entrypoint(ctx: JobContext) -> None:
         text = (getattr(new_message, "text_content", "") or "").strip()
         if not text:
             return
+
+        # FSM advance (2026-06-17 v2): drive the EARLY steps from the AGENT, not an
+        # LLM tool. gpt-5-mini did NOT reliably call the early-step advance tool at
+        # TEACH→PRACTICE, so the FSM got stuck at TEACH → scoring never ran (no
+        # score shown — Bug ①) and WRAPUP was never reached (no auto-Done — Bug ②).
+        # The learner's first turn (their "ready") moves Hook→Teach; their first
+        # turn after teaching IS the practice attempt (Teach→Practice). The scored
+        # PRACTICE→ROLEPLAY→WRAPUP advances stay agent-driven below.
+        step = sess_state.current_step
+        if step is DemoStep.WRAPUP:
+            return
+        if step is DemoStep.HOOK:
+            sess_state.advance_step()  # HOOK → TEACH (the learner is ready)
+            return  # the "ready" confirmation is not a scored attempt
+        if step is DemoStep.TEACH:
+            sess_state.advance_step()  # TEACH → PRACTICE; THIS turn is the attempt
+            step = sess_state.current_step
+
+        # step is PRACTICE or ROLEPLAY → score the learner's attempt.
         if is_likely_stt_hallucination(text):
             _inject_no_score()
             return
@@ -754,71 +820,61 @@ async def entrypoint(ctx: JobContext) -> None:
         if not scores:
             _inject_no_score()
             return
-        # 2026-06-16 (user, refined): điểm TỔNG quyết định CÓ sửa hay không.
-        #  • Tổng >= 70 → PASS: chỉ khen + CHUYỂN, KHÔNG sửa, KHÔNG bắt nói lại
-        #    (đây là cái chữa "sửa nhiều lần" — trước đây sửa cả khi đã đạt).
-        #  • Tổng < 70 (hoặc nói sai) → hướng dẫn sửa ĐÚNG 1 ÂM điểm thấp nhất
-        #    (weakest phoneme), tối đa _MAX_PRON_RETRIES lần rồi chuyển.
-        note = (
-            "[PRONUNCIATION TELEMETRY — system-measured, AUTHORITATIVE] "
-            f"The learner's last spoken attempt scored an OVERALL pronunciation of "
-            f"{round(scores.pron_score)}/100. "
-            f'Recognised as: "{scores.recognized_text or text}". '
-            "Judge by THIS overall number; when you give feedback you MUST cite this "
-            "exact number, never invent or substitute it. Do NOT read this note aloud "
-            "verbatim; weave it naturally into encouraging feedback."
-        )
 
-        if scores.pron_score >= _PRON_PASS_THRESHOLD:
-            # PASS — praise + move on, no correction. Reset the retry streak.
-            sess_state.low_score_streak = 0
-            note += (
-                f" PASS (overall {_PRON_PASS_THRESHOLD}+): praise warmly and MOVE ON "
-                "to the next part. Do NOT correct anything and do NOT ask the learner "
-                "to repeat."
-            )
+        # PASS requires BOTH: overall pron >= threshold (#2: never a component) AND
+        # the words actually matching the target phrase — a high pron number on the
+        # WRONG words (e.g. "Gwe izer in ciq" → 88) must NOT count as correct.
+        recognized = scores.recognized_text or text
+        target_phrase = str((sess_state.demo or {}).get("phrase") or "")
+        content_ok = content_matches(
+            recognized,
+            target_phrase,
+            ratio_threshold=_CONTENT_MATCH_THRESHOLD,
+            overlap_threshold=_CONTENT_MATCH_THRESHOLD,
+        )
+        pron_ok = scores.pron_score >= _PRON_PASS_THRESHOLD
+        passed = pron_ok and content_ok
+
+        # Behaviour for each result code lives in the SYSTEM PROMPT ("RESULT CODES"),
+        # NOT in this note — so the note stays PURE DATA. A data note is short and,
+        # if the LLM ever echoes it, harmless + easy to scrub (Bug #3 prompt-leak);
+        # imperative prose in the note was the thing that leaked into bubbles.
+        retry: str = ""
+        if step is DemoStep.PRACTICE:
+            # Agent advances PRACTICE→ROLEPLAY on the real pass/limit signal.
+            if passed:
+                sess_state.low_score_streak = 0
+                sess_state.advance_step()
+                result = "PASS"
+            else:
+                sess_state.low_score_streak += 1
+                streak = sess_state.low_score_streak
+                if streak >= _MAX_PRON_RETRIES:
+                    sess_state.low_score_streak = 0
+                    sess_state.advance_step()  # 3 tries → give up, move to roleplay
+                    result = "RETRY_LIMIT"
+                else:
+                    result = "WRONG_WORDS_RETRY" if not content_ok else "LOW_PRON_RETRY"
+                    retry = f" retry={streak}/{_MAX_PRON_RETRIES};"
         else:
-            # Below threshold → correct ONLY the single lowest-scoring sound.
+            # ROLEPLAY — exactly ONE sentence, then wrap up (no retry).
+            sess_state.advance_step()  # ROLEPLAY → WRAPUP
+            result = "ROLEPLAY_DONE"
+
+        hint = ""
+        if result == "LOW_PRON_RETRY":
             weak = extract_weakest(scores.raw)
             if weak and weak.get("word"):
-                detail = (
-                    f' Below {_PRON_PASS_THRESHOLD} → correct ONLY the single weakest '
-                    f'sound: word "{weak["word"]}"'
-                )
-                if weak.get("word_score") is not None:
-                    detail += f' ({weak["word_score"]}/100)'
-                if weak.get("phoneme"):
-                    detail += f', worst phoneme the Azure code "{weak["phoneme"]}"'
-                    if weak.get("phoneme_score") is not None:
-                        detail += f' ({weak["phoneme_score"]}/100)'
-                detail += (
-                    ". Praise first, then convert THAT ONE Azure phoneme code to clear "
-                    "IPA / a simple spoken example, model it once, and invite ONE retry "
-                    "of the same phrase. Correct ONLY this single lowest sound — never "
-                    "more."
-                )
-                note += detail
-            else:
-                note += (
-                    f" Below {_PRON_PASS_THRESHOLD}: praise first, give ONE short simple "
-                    "tip, and invite one retry of the same phrase."
-                )
-            # Retry counter: max _MAX_PRON_RETRIES sub-70 attempts then move on.
-            sess_state.low_score_streak += 1
-            streak = sess_state.low_score_streak
-            if streak >= _MAX_PRON_RETRIES:
-                note += (
-                    f" [RETRY LIMIT] {streak} attempts below {_PRON_PASS_THRESHOLD} in a "
-                    "row on this item — STOP now: warmly praise their effort, do NOT "
-                    "correct or ask again, and MOVE ON to the next step."
-                )
-                # Reset so the NEXT item gets a fresh allowance of retries.
-                sess_state.low_score_streak = 0
-            else:
-                note += (
-                    f" [RETRY {streak}/{_MAX_PRON_RETRIES}] (max {_MAX_PRON_RETRIES} "
-                    "attempts on this item, then you must move on)."
-                )
+                hint = f' hardest_word="{weak["word"]}";'
+
+        note = (
+            "[PRONUNCIATION TELEMETRY — INTERNAL DATA, never say or quote this] "
+            f"overall_pron={round(scores.pron_score)};{retry}{hint} "
+            f'recognised="{recognized}"; target="{target_phrase}"; '
+            f"words_match={'yes' if content_ok else 'no'}; result={result} "
+            "(act on result per the RESULT CODES in your instructions; any number "
+            "you say MUST equal overall_pron; never invent a number)."
+        )
 
         # 2026-06-16: bộ đếm item deterministic (items_done/wrapup_triggered/
         # passed_texts → _drive_wrapup_and_end) ĐÃ GỠ. Nó đoán step qua "distinct
@@ -854,13 +910,19 @@ async def entrypoint(ctx: JobContext) -> None:
             text = getattr(item, "text_content", None) or getattr(item, "content", "") or ""
             if role != "assistant" or not isinstance(text, str) or not text.strip():
                 return
-            if (
-                _looks_like_end_demo(text) or looks_like_demo_done(text)
-            ) and not sess_state.demo_end_triggered:
+            # Done fires on EITHER: (a) the LLM end signal (marker / leaked end_demo),
+            # OR (b) the FSM is at WRAPUP — THIS assistant turn IS the wrap-up, so emit
+            # Done after its playout WITHOUT a further learner turn / marker. This is
+            # exactly agent-learnpath Tab 1's `current_step == SUMMARY` auto-end, and
+            # it is reliable because the step is FSM-tracked (not score-counted).
+            # 2026-06-17.
+            _end_signal = _looks_like_end_demo(text) or looks_like_demo_done(text)
+            _at_wrapup = sess_state.current_step is DemoStep.WRAPUP
+            if (_end_signal or _at_wrapup) and not sess_state.demo_end_triggered:
                 sess_state.demo_end_triggered = True
                 log.info(
-                    "[auto-end] end-of-demo signal (sentinel / leaked end_demo) "
-                    "→ waiting for TTS playout"
+                    "[auto-end] end-of-demo (%s) → waiting for TTS playout",
+                    "marker/leaked-end_demo" if _end_signal else "WRAPUP step",
                 )
 
                 async def _fire():

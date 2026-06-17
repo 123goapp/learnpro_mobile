@@ -50,61 +50,109 @@ def test_score_closure_awaits_assessment_and_injects_real_number():
     assert "agent._on_user_turn_cb = _score_and_inject_turn" in src
 
 
-def test_note_corrects_weakest_sound_only_when_below_70():
-    """2026-06-16 (user refined): điểm TỔNG quyết định CÓ sửa hay không.
-    >=70 → PASS (khen+chuyển, KHÔNG sửa) → hết "sửa nhiều lần". <70 → sửa ĐÚNG 1 âm
-    điểm thấp nhất (weakest phoneme) — extract_weakest CHỈ chạy trong nhánh else."""
+def test_scoring_gates_on_total_and_content_with_result_codes():
+    """2026-06-17 FSM refactor: PASS requires BOTH overall pron >= threshold AND the
+    words matching the target phrase (content_matches) — wrong words at high pron
+    must NOT pass (Bug #2). The per-turn note is PURE DATA ending in result=<CODE>;
+    behaviour lives in the prompt's RESULT CODES (Bug #3: no imperative prose to leak)."""
     src = _agent_src()
-    assert "from pron_detail import extract_weakest" in src
+    assert "from demo_content import content_matches" in src
+    assert "content_ok = content_matches(" in src
+    assert "pron_ok = scores.pron_score >= _PRON_PASS_THRESHOLD" in src
+    assert "passed = pron_ok and content_ok" in src
+    for code in ("PASS", "LOW_PRON_RETRY", "WRONG_WORDS_RETRY", "RETRY_LIMIT", "ROLEPLAY_DONE"):
+        assert code in src
+    assert "INTERNAL DATA" in src
+    assert "result={result}" in src
+    # extract_weakest only NAMES the hardest word (LOW_PRON_RETRY branch)
     assert "extract_weakest(scores.raw)" in src
-    assert "OVERALL pronunciation" in src
-    # gate: >=threshold → PASS không sửa
-    assert "scores.pron_score >= _PRON_PASS_THRESHOLD" in src
-    assert "PASS" in src
-    # <threshold → chỉ sửa 1 âm thấp nhất
-    assert "single weakest" in src
-    # weakest CHỈ tính SAU khi đã rẽ nhánh >=threshold (tức trong else <70)
-    assert src.index("scores.pron_score >= _PRON_PASS_THRESHOLD") < src.index(
-        "extract_weakest(scores.raw)"
-    )
 
 
-def test_prompt_step3_corrects_weakest_sound_when_below_70():
+def test_prompt_step3_and_result_codes_drive_behaviour():
+    # 2026-06-17 FSM: Step 3 is short (praise first, state EXACT overall number,
+    # never invent); the per-result behaviour lives in the RESULT CODES section.
     import prompt_builder
 
     p = prompt_builder.build_system_prompt({"phrase": "Hi", "cefrLevel": "A1"}, "English")
-    step3 = p[p.index("STEP 3 — PRONUNCIATION PRACTICE"):p.index("STEP 4 — REAL-LIFE ROLEPLAY")]
-    # >=70 → praise + move on, KHÔNG sửa
-    assert "70 or above" in step3
-    # <70 → sửa ĐÚNG 1 âm thấp nhất (weakest phoneme)
-    assert "below 70" in step3
-    assert "weakest word" in step3.lower()
-    assert "phoneme" in step3.lower()
-    assert "single lowest sound" in step3.lower()
+    low = p.lower()
+    assert "praise first" in low
+    assert "overall number" in low
+    assert "never invent or round" in low
+    assert "RESULT CODES" in p
+    for code in ("result=PASS", "result=LOW_PRON_RETRY", "result=WRONG_WORDS_RETRY",
+                 "result=RETRY_LIMIT", "result=ROLEPLAY_DONE"):
+        assert code in p
+    # general guidance (not word-by-word) + wrong words not confirmed
+    assert "hardest words" in low
+    assert "word-by-word" in low
+    assert "do not confirm it as correct" in low
+
+
+def test_agent_advances_hook_and_teach_on_learner_turns():
+    # 2026-06-17 v2: the learner's turns drive the early steps deterministically so
+    # scoring always reaches PRACTICE (Bug ①). HOOK turn → advance + return (the
+    # "ready" is not scored); TEACH turn → advance then score the attempt; WRAPUP →
+    # return (demo ending).
+    src = _agent_src()
+    assert "if step is DemoStep.WRAPUP:" in src
+    assert "if step is DemoStep.HOOK:" in src
+    assert "if step is DemoStep.TEACH:" in src
+    # after the TEACH→PRACTICE advance, `step` is refreshed so scoring runs
+    assert "step = sess_state.current_step" in src
+
+
+def test_prompt_locks_response_language_against_mirroring():
+    # Bug ③: STT mis-detects unclear English as another language → tutor must NOT
+    # mirror/switch; always speak the response language.
+    import prompt_builder
+
+    p = prompt_builder.build_system_prompt({"phrase": "Hi", "cefrLevel": "A1"}, "English")
+    low = p.lower()
+    assert "never mirror or switch to that language" in low
+    assert "always speak in" in low
 
 
 def test_retry_streak_capped_at_three_then_move_on():
     src = _agent_src()
-    # threshold + cap are defined (env-overridable) and the streak is tracked
     assert "_PRON_PASS_THRESHOLD" in src and "_MAX_PRON_RETRIES" in src
     assert "low_score_streak" in src
-    # >=threshold (PASS) resets streak; below threshold increments
-    assert "scores.pron_score >= _PRON_PASS_THRESHOLD" in src
+    assert "pron_ok = scores.pron_score >= _PRON_PASS_THRESHOLD" in src
     assert "sess_state.low_score_streak = 0" in src
     assert "sess_state.low_score_streak += 1" in src
-    # the note tells the tutor the retry count and when to stop
-    assert "[RETRY" in src
-    assert "RETRY LIMIT" in src
+    assert "RETRY_LIMIT" in src
     assert "streak >= _MAX_PRON_RETRIES" in src
 
 
-def test_prompt_has_persistence_retry_rule():
+def test_fsm_agent_driven_and_wrapup_auto_end():
+    """2026-06-17 v2: ALL FSM advances are AGENT-driven (the LLM tool was unreliable
+    → FSM stuck at TEACH → no scoring/Done). Learner's first turn moves Hook→Teach;
+    their next turn (the attempt) moves Teach→Practice; PRACTICE→ROLEPLAY→WRAPUP on
+    the scored signal; Done auto-emits at WRAPUP (Tab 1 style)."""
+    src = _agent_src()
+    assert "self.current_step: DemoStep = DemoStep.HOOK" in src
+    assert "def advance_step(" in src
+    # agent-driven early advances (no LLM advance tool)
+    assert "if step is DemoStep.HOOK:" in src
+    assert "if step is DemoStep.TEACH:" in src
+    assert "sess_state.advance_step()" in src
+    assert "advance_demo_step" not in src
+    # auto-end on the WRAPUP step
+    assert "_at_wrapup = sess_state.current_step is DemoStep.WRAPUP" in src
+    assert "_end_signal or _at_wrapup" in src
+    # old fragile counters fully gone
+    assert "wrapup_pending" not in src
+    assert "step3_done" not in src
+
+
+def test_prompt_result_codes_cap_retries():
     import prompt_builder
 
     p = prompt_builder.build_system_prompt({"phrase": "Hi", "cefrLevel": "A1"}, "English")
-    assert "PERSISTENCE RULE" in p
-    assert "MAXIMUM of 3 attempts" in p
-    assert "[RETRY LIMIT]" in p
+    # retry cap now lives in the RESULT CODES (RETRY_LIMIT after 3 tries)
+    assert "RESULT CODES" in p
+    assert "result=RETRY_LIMIT" in p
+    assert "tried 3 times" in p
+    assert "[[DEMO_DONE]]" in p
 
 
 def test_agent_passes_tutor_personality_to_prompt():
@@ -127,28 +175,30 @@ def test_scoring_not_fire_and_forget_on_stt_event():
 
 
 def test_prompt_forbids_inventing_a_score():
-    p = _prompt_src()
-    assert "PRONUNCIATION TELEMETRY" in p
-    # 2026-06-15: number-stating is gated on a telemetry NUMBER being present;
-    # otherwise NO number may be stated/invented. (fragments avoid `\`-line breaks)
-    assert "THAT EXACT number" in p
-    assert "NEVER invent" in p
-    assert "MUST NOT state, invent, guess, or" in p
+    # 2026-06-17 FSM: the tutor states the EXACT system number, never invents/rounds,
+    # and states NO number when there is no telemetry.
+    import prompt_builder
+
+    p = prompt_builder.build_system_prompt({"phrase": "Hi", "cefrLevel": "A1"}, "English")
+    low = p.lower()
+    assert "never invent or round" in low
+    assert "with no number" in low
     # the dead `report_pronunciation_score` reference is gone
     assert "report_pronunciation_score" not in p
 
 
-def test_step4_uses_real_telemetry_not_invented_feel():
-    # Render the actual prompt (not source) so `\`-line-continuations are
-    # collapsed — we assert on what the LLM really sees.
+def test_prompt_step4_waits_for_one_sentence():
+    """2026-06-17 (Bug #1): Step 4 must SET UP the scenario, ASK, and WAIT for the
+    learner's one sentence — NOT flow straight into the wrap-up (the rushing wording
+    that skipped the roleplay). The system returns ROLEPLAY_DONE, THEN the wrap-up."""
     import prompt_builder
 
     p = prompt_builder.build_system_prompt({"phrase": "Hi", "cefrLevel": "A1"}, "English")
-    # Step 4 must NOT tell the model to invent a 70–95 communication "feel"
     assert "70–95" not in p and "70-95" not in p
     step4 = p[p.index("STEP 4 — REAL-LIFE ROLEPLAY"):p.index("STEP 5 — EXPANSION")]
-    # 2026-06-15: Step 4 gates number-stating on a telemetry NOTE; never invents,
-    # states NO number when unmeasured.
-    assert "telemetry note" in step4
-    assert "NEVER invent" in step4
-    assert "no score was measured" in step4
+    assert "WAIT" in step4
+    assert "do NOT wrap up yet" in step4
+    assert "ROLEPLAY_DONE" in step4
+    assert "never invent" in step4.lower()
+    # the old rushing wording is gone
+    assert "FLOW STRAIGHT" not in step4

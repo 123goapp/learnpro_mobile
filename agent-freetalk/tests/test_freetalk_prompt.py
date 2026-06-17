@@ -537,7 +537,27 @@ def test_kickoff_uses_part_of_day_and_topic_hint():
     assert "Order coffee in Paris" in text
 
 
-def test_kickoff_falls_back_to_global_time_away():
+def test_kickoff_resume_falls_back_to_global_time_away():
+    # RESUMED conversation (not first session) with only a global gap → greet
+    # back "across all your chats". (First-session now always introduces — see
+    # test_kickoff_first_session_intros_even_with_global_gap.)
+    text = build_kickoff_instructions(
+        tutor_name="Nova",
+        cefr="A1",
+        native_language="Vietnamese",
+        time_away_label_str="",
+        is_first_session=False,
+        global_time_away_label="3 days",
+    )
+    assert "3 days ago" in text
+    assert "across all your chats" in text
+
+
+def test_kickoff_first_session_intros_even_with_global_gap():
+    # Bug 2026-06-17: a returning learner who starts a NEW Freetalk topic or
+    # switches to a NEW character (brand-new conversation = is_first_session)
+    # must STILL get a self-introduction — the global time-away must NOT suppress
+    # it into a "welcome back" message.
     text = build_kickoff_instructions(
         tutor_name="Nova",
         cefr="A1",
@@ -546,8 +566,11 @@ def test_kickoff_falls_back_to_global_time_away():
         is_first_session=True,
         global_time_away_label="3 days",
     )
-    assert "3 days ago" in text
-    assert "across all your chats" in text
+    low = text.lower()
+    assert "introduce yourself warmly as Nova" in text
+    assert "freetalk companion" in low
+    # Must NOT degrade into the returning-user welcome-back wording.
+    assert "across all your chats" not in text
 
 
 # ── topic pool (opener rotation) ──────────────────────────────────────
