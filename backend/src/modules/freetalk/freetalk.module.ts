@@ -1,7 +1,6 @@
 import { WinstonLoggerService } from '@modules/logger/services/logger.service';
 import { OpenAIModule } from '@modules/openai/openai.module';
 import { Module } from '@nestjs/common';
-import { ScheduleModule } from '@nestjs/schedule';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { RedisCronModule } from 'src/redis-cron/redis-cron.module';
 import { CoinModule } from '../coin/coin.module';
@@ -16,7 +15,11 @@ import { ConversationService } from './services/histories-freetalk.service';
 
 @Module({
   imports: [
-    ScheduleModule.forRoot(),
+    // 2026-06-18: GỠ `ScheduleModule.forRoot()` ở đây — nó đã đăng ký ở
+    // app.module (root). Đăng ký 2 lần → 2 SchedulerOrchestrator → MỌI @Cron
+    // fire 2 LẦN (rank snapshot bị nhân đôi row, freetalk cleanup chạy 2×).
+    // @Cron trong module này (histories-freetalk.service) vẫn chạy bình thường
+    // vì root ScheduleModule quét @Cron trên TOÀN app, không cần forRoot lại.
     TypeOrmModule.forFeature([FreetalkHistory, ProgressFreetalk, User, Profile]),
     OpenAIModule,
     RedisCronModule,
