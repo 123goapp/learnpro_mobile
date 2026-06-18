@@ -145,7 +145,8 @@ export class TokenLiveKitController {
     // fields is forward-compatible with the current iOS Codable which
     // only decodes `token`.
     const premiumTrial = await this.userService.getPremiumTrialState(data.userId);
-    return { token, conversationId, premiumTrial };
+    const freeDailyLimit = await this.userService.getFreeDailyLimitState(data.userId);
+    return { token, conversationId, premiumTrial, freeDailyLimit };
   }
 
   @Post('generate-learn-path')
@@ -186,7 +187,8 @@ export class TokenLiveKitController {
     });
 
     const premiumTrial = await this.userService.getPremiumTrialState(data.userId);
-    return { token, roomName, premiumTrial };
+    const freeDailyLimit = await this.userService.getFreeDailyLimitState(data.userId);
+    return { token, roomName, premiumTrial, freeDailyLimit };
   }
 
   @Post('generate-role-play')
@@ -267,7 +269,8 @@ export class TokenLiveKitController {
     });
 
     const premiumTrial = await this.userService.getPremiumTrialState(data.userId);
-    return { token, premiumTrial };
+    const freeDailyLimit = await this.userService.getFreeDailyLimitState(data.userId);
+    return { token, premiumTrial, freeDailyLimit };
   }
 
   @Post('generate-translate')

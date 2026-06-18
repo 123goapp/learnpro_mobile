@@ -67,6 +67,24 @@ export class User extends AppBaseEntity {
   @Column({ name: 'premium_trial_used_seconds', type: 'int', default: 0 })
   premiumTrialUsedSeconds: number;
 
+  // ── Giới hạn FREE 5'/NGÀY (2026-06-18) — ĐỘC LẬP với trial 20' ở trên ──
+  // Cộng dồn giây dùng AI trong NGÀY (theo delta PATCH /users/:id/time).
+  @Column({ name: 'free_daily_used_seconds', type: 'int', default: 0 })
+  freeDailyUsedSeconds: number;
+
+  // Mốc reset TUYỆT ĐỐI (UTC) = nửa đêm kế tiếp theo tz user, chốt lúc bắt đầu
+  // ngày. Reset chỉ khi serverNow >= mốc này → chống hack đổi ngày/tz device.
+  @Column({ name: 'free_daily_reset_at', type: 'timestamptz', nullable: true })
+  freeDailyResetAt?: Date | null;
+
+  // true = đã dùng hết 5'/ngày (FREE). FE/agent đọc để chặn dùng AI tới khi reset.
+  @Column({ name: 'free_daily_limited', type: 'boolean', default: false })
+  freeDailyLimited: boolean;
+
+  // Thời điểm (GIỜ SERVER) chuyển freeDailyLimited=true.
+  @Column({ name: 'free_daily_limited_at', type: 'timestamptz', nullable: true })
+  freeDailyLimitedAt?: Date | null;
+
   @Column({ name: 'native_language', type: 'varchar', length: 50, nullable: true })
   nativeLanguage?: string | null;
 

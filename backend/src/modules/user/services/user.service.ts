@@ -14,6 +14,10 @@ import { CacheTtlRegistry } from '../../../common/cache/cache-ttl.registry';
 import { CacheInvalidationService } from '../../../common/cache/cache-invalidation.service';
 import { User } from '../entities/user.entity';
 import { PaymentStatus } from '../../../common/enums/payment-status.enum';
+import {
+  computeFreeDailyLimit,
+  freeDailyRemainingSeconds,
+} from '../utils/free-daily-limit.util';
 import { CreateUserDto } from '../dtos/create-user.dto';
 import { UpdateBalanceDto } from '../dtos/update-balance.dto';
 import { UpdateUserDto } from '../dtos/update-user.dto';
@@ -191,6 +195,64 @@ export class UserService {
     };
   }
 
+  // Trạng thái free-daily ở READ-TIME (token-livekit / profile) cho FE chặn vào
+  // + popup. Áp lazy-reset NGAY lúc đọc: nếu serverNow >= freeDailyResetAt thì
+  // coi như đã sang ngày mới → KHÔNG limited (dù cột limited cũ còn true, vì chưa
+  // có updateTime nào ghi lại). PAID / đang trial active chưa tiêu → không áp.
+  async getFreeDailyLimitState(userId: string): Promise<{
+    limited: boolean;
+    limitedAt: Date | null;
+    usedSeconds: number;
+    limitSeconds: number;
+    remainingSeconds: number;
+    resetAt: Date | null;
+  }> {
+    const limitSeconds = Number(process.env.FREE_DAILY_LIMIT_SECONDS ?? 300);
+    const notLimited = {
+      limited: false,
+      limitedAt: null,
+      usedSeconds: 0,
+      limitSeconds,
+      remainingSeconds: limitSeconds,
+      resetAt: null,
+    };
+    const u = await this.userRepository.findOne({
+      where: { id: userId },
+      select: [
+        'id',
+        'paymentStatus',
+        'premiumTrialActive',
+        'premiumTrialUsed',
+        'freeDailyUsedSeconds',
+        'freeDailyResetAt',
+        'freeDailyLimited',
+        'freeDailyLimitedAt',
+      ],
+    });
+    if (!u) return notLimited;
+
+    // Không áp free-limit khi đang PAID hoặc còn trial Premium chưa tiêu.
+    const inActiveTrial =
+      u.premiumTrialActive === true && u.premiumTrialUsed !== true;
+    if (u.paymentStatus === PaymentStatus.PAID || inActiveTrial) return notLimited;
+
+    // Lazy-reset lúc đọc: đã qua mốc resetAt (giờ server) → ngày mới → reset.
+    const now = new Date();
+    if (!u.freeDailyResetAt || now.getTime() >= new Date(u.freeDailyResetAt).getTime()) {
+      return notLimited;
+    }
+
+    const usedSeconds = Number(u.freeDailyUsedSeconds ?? 0);
+    return {
+      limited: Boolean(u.freeDailyLimited),
+      limitedAt: u.freeDailyLimitedAt ?? null,
+      usedSeconds,
+      limitSeconds,
+      remainingSeconds: freeDailyRemainingSeconds({ usedSeconds }, limitSeconds),
+      resetAt: u.freeDailyResetAt ?? null,
+    };
+  }
+
   async update(id: string, payload: UpdateUserDto) {
     const user = await this.userRepository.findOne({ where: { id } });
     if (!user) {
@@ -360,14 +422,53 @@ export class UserService {
       }
     }
 
+    // Giới hạn FREE 5'/NGÀY (ĐỘC LẬP với trial 20' ở trên). Chỉ tính khi user
+    // ĐANG ở chế độ FREE thực sự — KHÔNG cộng khi còn trial Premium chưa tiêu
+    // (lúc đó thời lượng tính vào premiumTrialUsedSeconds). Reset theo mốc tuyệt
+    // đối freeDailyResetAt + GIỜ SERVER → chống hack đổi ngày/tz device.
+    const inActiveTrial =
+      user.premiumTrialActive === true && user.premiumTrialUsed !== true;
+    const isEffectivelyFree =
+      user.paymentStatus === PaymentStatus.FREE && !inActiveTrial;
+    if (isEffectivelyFree) {
+      const limitSeconds = Number(process.env.FREE_DAILY_LIMIT_SECONDS ?? 300);
+      const nextFree = computeFreeDailyLimit({
+        now: new Date(),
+        timeZone: user.timeZone,
+        deltaSeconds: delta,
+        limitSeconds,
+        usedSeconds: Number(user.freeDailyUsedSeconds ?? 0),
+        resetAt: user.freeDailyResetAt ?? null,
+        limited: Boolean(user.freeDailyLimited),
+        limitedAt: user.freeDailyLimitedAt ?? null,
+      });
+      user.freeDailyUsedSeconds = nextFree.usedSeconds;
+      user.freeDailyResetAt = nextFree.resetAt;
+      user.freeDailyLimited = nextFree.limited;
+      user.freeDailyLimitedAt = nextFree.limitedAt;
+    }
+
     await this.userRepository.save(user);
     const data = await this.userRepository.findOne({ where: { id } });
 
     await this.cacheInvalidation.invalidateUserAggregates(id);
+    const freeLimitSeconds = Number(process.env.FREE_DAILY_LIMIT_SECONDS ?? 300);
     return {
       success: true,
       message: USER_MESSAGE.UPDATE_SUCCESS,
       data,
+      // Trạng thái free-daily để FE/agent đọc + chặn dùng AI khi hết quota.
+      freeDailyLimit: {
+        limited: Boolean(data?.freeDailyLimited),
+        limitedAt: data?.freeDailyLimitedAt ?? null,
+        usedSeconds: Number(data?.freeDailyUsedSeconds ?? 0),
+        limitSeconds: freeLimitSeconds,
+        remainingSeconds: freeDailyRemainingSeconds(
+          { usedSeconds: Number(data?.freeDailyUsedSeconds ?? 0) },
+          freeLimitSeconds,
+        ),
+        resetAt: data?.freeDailyResetAt ?? null,
+      },
     };
   }
 
