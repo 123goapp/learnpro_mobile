@@ -251,3 +251,30 @@ def test_min_interruption_words_protects_against_short_noises(agent_main_source)
     m = re.search(r"min_interruption_duration\s*=\s*([0-9.]+)", agent_main_source)
     assert m
     assert float(m.group(1)) >= 1.0
+
+
+# ── Model policy — LearnPath LLM phải đủ mạnh cho FSM tool-driven ──────────────
+
+
+def test_llm_model_is_gpt_4o(agent_main_source):
+    """2026-06-18: LearnPath Tab 1 advance step + end bài 100% dựa LLM gọi tool
+    im lặng (advance_to_next_step / end_lesson), KHÔNG có backstop deterministic.
+    CẢ gpt-4o-mini LẪN gpt-4.1 đều bị kẹt FSM (không gọi advance → tiến trình
+    đứng + không chấm Azure) → dùng gpt-4o (đã verify chạy đúng). KHÓA model để
+    không vô tình hạ về gpt-4o-mini/gpt-4.1/gpt-5."""
+    import os
+
+    cfg = open(
+        os.path.join(os.path.dirname(__file__), "..", "config.py"), encoding="utf-8"
+    ).read()
+    assert 'openai_model: str = "gpt-4o"' in cfg
+    assert 'os.environ.get("OPENAI_MODEL", "gpt-4o")' in cfg
+    # không dòng CODE nào (bỏ comment) hạ về model kẹt-FSM (gpt-4o-mini/gpt-4.1)/gpt-5.
+    code_lines = [ln for ln in cfg.splitlines() if not ln.lstrip().startswith("#")]
+    for ln in code_lines:
+        if "openai_model" in ln:
+            assert "gpt-4o-mini" not in ln
+            assert "gpt-4.1" not in ln
+            assert "gpt-5" not in ln
+    # gpt-4o là chat model thường → agent_main truyền temperature (KHÔNG gpt-5 path)
+    assert "temperature=0.7" in agent_main_source

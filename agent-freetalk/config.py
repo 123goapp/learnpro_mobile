@@ -67,7 +67,7 @@ class AgentConfig:
     # (SILERO_ACTIVATION_THRESHOLD / SILERO_MIN_SPEECH_S / SILERO_MIN_SILENCE_S)
     # so the noise/accuracy balance can be tuned with a restart, no rebuild.
     silero_activation_threshold: float = 0.6
-    silero_min_speech_duration: float = 0.4
+    silero_min_speech_duration: float = 0.1  # 2026-06-18: 0.4→0.1, bắt từ ngắn (Hi/Hello)
     silero_min_silence_duration: float = 0.2
 
     # STT transcription mode (2026-06-11 test). The Demo (pro_free_talk, 1.4.3)
@@ -110,7 +110,7 @@ def load_config() -> AgentConfig:
             os.environ.get("SILERO_ACTIVATION_THRESHOLD", "0.6")
         ),
         silero_min_speech_duration=float(
-            os.environ.get("SILERO_MIN_SPEECH_S", "0.4")
+            os.environ.get("SILERO_MIN_SPEECH_S", "0.1")
         ),
         silero_min_silence_duration=float(
             os.environ.get("SILERO_MIN_SILENCE_S", "0.2")

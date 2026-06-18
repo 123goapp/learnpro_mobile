@@ -12,13 +12,14 @@ class AgentConfig:
     livekit_api_secret: str
 
     # OpenAI (LLM + STT + TTS)
-    # 2026-06-16: gpt-4o → gpt-5-mini (chính sách model chung). gpt-5-mini là
-    # REASONING model → chỉ chấp nhận temperature=1; agent_main BỎ temperature khi
-    # model là gpt-5* (xem _llm_kwargs). ENV overrides giữ (OPENAI_MODEL /
-    # OPENAI_TTS_VOICE). ⚠️ cần cấp quyền gpt-5-mini cho project OpenAI (nếu chưa →
-    # 403 model_not_found). ⚠️ Realtime voice — verify latency + plugin trên DEV.
+    # 2026-06-18: gpt-4o-mini → gpt-4.1. Lý do: gpt-4o-mini gọi function-tool
+    # (`check_tasks`/`end_roleplay`) KHÔNG đáng tin → task không được đánh dấu →
+    # all_tasks_completed không true → không check/Done được (cùng họ lỗi LearnPath
+    # 2026-06-18). gpt-4.1 gọi tool tin cậy + rẻ hơn gpt-4o. gpt-4.1 là chat model
+    # thường → agent_main giữ nhánh `temperature` (KHÔNG vào nhánh gpt-5
+    # reasoning_effort). ENV overrides giữ (OPENAI_MODEL / OPENAI_TTS_VOICE).
     openai_api_key: str
-    openai_model: str = "gpt-5-mini"
+    openai_model: str = "gpt-4.1"
     openai_tts_voice: str = "nova"
 
     # Azure pronunciation
@@ -64,7 +65,7 @@ def load_config() -> AgentConfig:
         livekit_api_key=req("LIVEKIT_API_KEY"),
         livekit_api_secret=req("LIVEKIT_API_SECRET"),
         openai_api_key=req("OPENAI_API_KEY"),
-        openai_model=os.environ.get("OPENAI_MODEL", "gpt-5-mini"),
+        openai_model=os.environ.get("OPENAI_MODEL", "gpt-4.1"),
         openai_tts_voice=os.environ.get("OPENAI_TTS_VOICE", "nova"),
         azure_speech_key=os.environ.get("AZURE_SPEECH_KEY", ""),
         azure_speech_region=os.environ.get("AZURE_SPEECH_REGION", "eastus"),

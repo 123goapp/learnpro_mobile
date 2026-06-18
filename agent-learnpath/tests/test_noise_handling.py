@@ -50,6 +50,9 @@ def test_vad_is_env_tunable_noise_gate():
     assert "min_speech_duration=cfg.silero_min_speech_duration" in AGENT_MAIN
     assert "silero_activation_threshold: float = 0.6" in CONFIG
     assert 'os.environ.get("SILERO_ACTIVATION_THRESHOLD"' in CONFIG
+    # 2026-06-18: min_speech default = 0.1 (bắt từ ngắn Hi/Hello). Cấm 0.4 quay lại.
+    assert "silero_min_speech_duration: float = 0.1" in CONFIG
+    assert "silero_min_speech_duration: float = 0.4" not in CONFIG
 
 
 def test_stt_mode_batch_default_no_near_field():

@@ -946,8 +946,9 @@ async def entrypoint(ctx: JobContext) -> None:
             # 0.7 → 0.75: higher speech-probability gate so steady background
             # noise doesn't activate VAD.
             activation_threshold=0.5,
-            # 0.3 → 0.4: a noise blip must last ≥0.4s to count as speech.
-            min_speech_duration=0.2,
+            # 2026-06-18: 0.2 → 0.1 để bắt từ ngắn (Hi/Hello ~150ms);
+            # trước đây 0.4 (PoC AzureSTT hạ về 0.2) còn cắt mất từ ngắn.
+            min_speech_duration=0.1,
             min_silence_duration=0.5,
         ),
         tools=[check_tasks, end_roleplay],

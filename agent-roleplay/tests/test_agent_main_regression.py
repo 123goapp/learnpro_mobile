@@ -315,18 +315,28 @@ def test_no_extra_reply_after_completion_wrapup(agent_main_source):
     assert ".interrupt()" in wrap
 
 
-def test_llm_model_gpt5_drops_temperature(agent_main_source):
-    """2026-06-16 (model policy): RolePlay LLM → gpt-5-mini (reasoning) chỉ nhận
-    temperature=1 → agent BỎ temperature khi model là gpt-5* (tránh 400 → câm);
-    model non-gpt-5 vẫn giữ temperature. config default + env đều gpt-5-mini."""
+def test_llm_model_is_gpt_4_1(agent_main_source):
+    """2026-06-18 (model policy): RolePlay LLM gpt-4o-mini → gpt-4.1. Lý do:
+    gpt-4o-mini gọi function-tool (check_tasks/end_roleplay) không đáng tin →
+    không check/Done được task (cùng họ lỗi LearnPath 2026-06-18). gpt-4.1 gọi
+    tool tin cậy + là chat model thường → rơi vào nhánh `temperature` (KHÔNG vào
+    nhánh gpt-5 reasoning_effort). config default + env đều gpt-4.1."""
     cfg = open(
         os.path.join(os.path.dirname(__file__), "..", "config.py"), encoding="utf-8"
     ).read()
-    assert 'openai_model: str = "gpt-5-mini"' in cfg
-    assert 'os.environ.get("OPENAI_MODEL", "gpt-5-mini")' in cfg
+    assert 'openai_model: str = "gpt-4.1"' in cfg
+    assert 'os.environ.get("OPENAI_MODEL", "gpt-4.1")' in cfg
+    # không dòng CODE nào (bỏ comment) còn default gpt-5*/gpt-4o-mini LLM
+    code_lines = [ln for ln in cfg.splitlines() if not ln.lstrip().startswith("#")]
+    assert all(
+        "openai_model" not in ln or ("gpt-5" not in ln and "gpt-4o-mini" not in ln)
+        for ln in code_lines
+    )
+    # gpt-4.1 KHÔNG startswith gpt-5 → đi nhánh temperature
+    assert not "gpt-4.1".startswith("gpt-5")
     assert 'cfg.openai_model.startswith("gpt-5")' in agent_main_source
     assert '"temperature": 0.7' in agent_main_source
-    # gpt-5 reasoning model → reasoning_effort=minimal cắt latency thoại (4s→1.1s)
+    # nhánh gpt-5 reasoning_effort vẫn còn trong code (chỉ kích hoạt khi ENV gpt-5*)
     assert '"reasoning_effort": "minimal"' in agent_main_source
 
 

@@ -49,8 +49,9 @@ def test_noise_cancellation_removed_for_demo_parity():
 
 def test_vad_is_env_tunable_noise_gate():
     """Silero VAD reads from config (ENV-tunable) so the noise/accuracy
-    balance can be tuned with a restart (no rebuild). Demo's 0.42 was too
-    sensitive in noisy rooms; default raised to 0.6, min_speech 0.4."""
+    balance can be tuned with a restart (no rebuild). activation raised to 0.6
+    for noise; min_speech LOWERED to 0.1 (2026-06-18) to catch short words
+    like Hi/Hello (0.4 cũ cắt mất chúng)."""
     assert "activation_threshold=cfg.silero_activation_threshold" in AGENT_MAIN
     assert "min_speech_duration=cfg.silero_min_speech_duration" in AGENT_MAIN
     assert "min_silence_duration=cfg.silero_min_silence_duration" in AGENT_MAIN
@@ -58,6 +59,9 @@ def test_vad_is_env_tunable_noise_gate():
     assert "activation_threshold=0.42" not in AGENT_MAIN
     # Config defaults + env overrides present.
     assert "silero_activation_threshold: float = 0.6" in CONFIG
+    # 2026-06-18: min_speech default = 0.1 (bắt từ ngắn). Cấm 0.4 quay lại.
+    assert "silero_min_speech_duration: float = 0.1" in CONFIG
+    assert "silero_min_speech_duration: float = 0.4" not in CONFIG
     assert 'os.environ.get("SILERO_ACTIVATION_THRESHOLD"' in CONFIG
     assert 'os.environ.get("SILERO_MIN_SPEECH_S"' in CONFIG
     assert 'os.environ.get("SILERO_MIN_SILENCE_S"' in CONFIG

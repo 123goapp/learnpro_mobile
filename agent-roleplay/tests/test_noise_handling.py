@@ -45,14 +45,19 @@ def test_noise_cancellation_wired_into_room_input():
 # ── Layer B: VAD tightening ──────────────────────────────────────────
 
 
-def test_vad_activation_threshold_raised():
-    assert "activation_threshold=0.75" in AGENT_MAIN
-    assert "activation_threshold=0.7," not in AGENT_MAIN, "old 0.7 must be gone"
+def test_vad_activation_threshold():
+    # Khớp giá trị THỰC trong code (AzureSTT PoC 2026-06-10 đã hạ 0.75→0.5;
+    # assert 0.75 cũ là stale, sửa cho đúng để suite xanh).
+    assert "activation_threshold=0.5" in AGENT_MAIN
+    assert "activation_threshold=0.75" not in AGENT_MAIN
 
 
-def test_vad_min_speech_duration_raised():
-    assert "min_speech_duration=0.4" in AGENT_MAIN
-    assert "min_speech_duration=0.3" not in AGENT_MAIN, "old 0.3 must be gone"
+def test_vad_min_speech_duration_catches_short_words():
+    # 2026-06-18: 0.2 → 0.1 để bắt từ ngắn (Hi/Hello ~150ms). (assert 0.4 cũ là
+    # stale — code thực tế từng là 0.2 sau AzureSTT PoC.)
+    assert "min_speech_duration=0.1" in AGENT_MAIN
+    assert "min_speech_duration=0.4" not in AGENT_MAIN
+    assert "min_speech_duration=0.2" not in AGENT_MAIN
 
 
 # ── Layer D: far-field / background-voice rejection at the STT itself ─

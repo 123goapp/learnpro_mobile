@@ -12,14 +12,11 @@ class AgentConfig:
     livekit_api_secret: str
 
     # OpenAI (LLM + STT + TTS)
-    # 2026-06-16: gpt-4o-mini → gpt-5-mini. Bộ đếm item deterministic đã gỡ
-    # (skipped roleplay / lặp tổng kết); kết thúc do LLM tự lái Step 5 + marker →
-    # cần model gọi tool/emit marker đáng tin. gpt-5-mini là REASONING model →
-    # chỉ chấp nhận temperature=1; agent_main BỎ temperature khi model là gpt-5*.
-    # ⚠️ cần cấp quyền gpt-5-mini cho project OpenAI (nếu chưa → 403). ⚠️ realtime
-    # voice — verify latency + plugin trên DEV.
+    # 2026-06-18: gpt-5-mini → gpt-4o-mini (theo yêu cầu: LearnPath/Demo/RolePlay
+    # đều về gpt-4o-mini). gpt-4o-mini là chat model thường (hỗ trợ temperature) →
+    # agent_main giữ nhánh `temperature` (KHÔNG vào nhánh gpt-5 reasoning_effort).
     openai_api_key: str
-    openai_model: str = "gpt-5-mini"
+    openai_model: str = "gpt-4o-mini"
     openai_tts_voice: str = "alloy"
 
     # Azure pronunciation
@@ -58,7 +55,7 @@ class AgentConfig:
     # Silero VAD (local gate in batch mode), ENV-tunable for the noise/quiet
     # balance without a rebuild.
     silero_activation_threshold: float = 0.6
-    silero_min_speech_duration: float = 0.4
+    silero_min_speech_duration: float = 0.1  # 2026-06-18: 0.4→0.1, bắt từ ngắn (Hi/Hello)
     silero_min_silence_duration: float = 0.2
 
     # Live tutor-language switch (Bug 2026-06-05). iOS only PATCHes the backend
@@ -83,7 +80,7 @@ def load_config() -> AgentConfig:
         livekit_api_key=req("LIVEKIT_API_KEY"),
         livekit_api_secret=req("LIVEKIT_API_SECRET"),
         openai_api_key=req("OPENAI_API_KEY"),
-        openai_model=os.environ.get("OPENAI_MODEL", "gpt-5-mini"),
+        openai_model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
         openai_tts_voice=os.environ.get("OPENAI_TTS_VOICE", "alloy"),
         azure_speech_key=os.environ.get("AZURE_SPEECH_KEY", ""),
         azure_speech_region=os.environ.get("AZURE_SPEECH_REGION", "eastus"),
@@ -105,7 +102,7 @@ def load_config() -> AgentConfig:
         silero_activation_threshold=float(
             os.environ.get("SILERO_ACTIVATION_THRESHOLD", "0.6")
         ),
-        silero_min_speech_duration=float(os.environ.get("SILERO_MIN_SPEECH_S", "0.4")),
+        silero_min_speech_duration=float(os.environ.get("SILERO_MIN_SPEECH_S", "0.1")),
         silero_min_silence_duration=float(
             os.environ.get("SILERO_MIN_SILENCE_S", "0.2")
         ),

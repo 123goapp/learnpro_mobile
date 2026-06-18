@@ -300,23 +300,28 @@ def test_text_detect_auto_end_kept(agent_main_source):
     assert "emit_lesson_completed(" in body
 
 
-def test_llm_model_is_gpt_5_mini(agent_main_source):
-    """2026-06-16 (model policy): learndemo LLM → gpt-5-mini (chung với
-    freetalk/roleplay). gpt-5-mini là REASONING model → API chỉ nhận
-    temperature=1, nên agent_main BỎ temperature khi model là gpt-5* (tránh
-    400-error → câm). config default + env default đều gpt-5-mini."""
+def test_llm_model_is_gpt_4o_mini(agent_main_source):
+    """2026-06-18 (model policy): learndemo LLM → gpt-4o-mini (chung với
+    learnpath/roleplay). gpt-4o-mini là chat model thường (hỗ trợ temperature) →
+    agent_main giữ nhánh `temperature` (KHÔNG vào nhánh gpt-5 reasoning_effort).
+    config default + env default đều gpt-4o-mini."""
     cfg_src = open(
         os.path.join(os.path.dirname(__file__), "..", "config.py"), encoding="utf-8"
     ).read()
-    assert 'openai_model: str = "gpt-5-mini"' in cfg_src
-    assert 'os.environ.get("OPENAI_MODEL", "gpt-5-mini")' in cfg_src
-    # không dòng CODE nào (bỏ comment) còn default gpt-4o/gpt-4o-mini LLM
+    assert 'openai_model: str = "gpt-4o-mini"' in cfg_src
+    assert 'os.environ.get("OPENAI_MODEL", "gpt-4o-mini")' in cfg_src
+    # không dòng CODE nào (bỏ comment) còn default gpt-5* / gpt-4.1 LLM
     code_lines = [
         ln for ln in cfg_src.splitlines() if not ln.lstrip().startswith("#")
     ]
-    assert all('openai_model' not in ln or "gpt-4o" not in ln for ln in code_lines)
-    # temperature-drop cho gpt-5 trong agent_main (giữ temp cho model non-gpt-5)
+    assert all(
+        "openai_model" not in ln or ("gpt-5" not in ln and "gpt-4.1" not in ln)
+        for ln in code_lines
+    )
+    # nhánh gpt-5 reasoning_effort vẫn giữ (forward-safe nếu sau này set ENV gpt-5*),
+    # nhưng gpt-4o-mini rơi vào nhánh temperature → KHÔNG bị bỏ temperature.
     assert 'cfg.openai_model.startswith("gpt-5")' in agent_main_source
+    assert '"temperature": 0.8' in agent_main_source
     assert '"temperature": 0.8' in agent_main_source
     # gpt-5 reasoning model → reasoning_effort=minimal cắt latency thoại (4s→1.1s)
     assert '"reasoning_effort": "minimal"' in agent_main_source
