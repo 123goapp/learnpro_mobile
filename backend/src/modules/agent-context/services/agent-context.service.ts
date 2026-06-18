@@ -262,6 +262,27 @@ export class AgentContextService {
       ? await this.profileRepo.findOne({ where: { userId } })
       : null;
 
+    // TTS voice (Bug 2026-06-17): Custom RolePlay (My RolePlay) carries the
+    // Character the user chose at creation (`roleplay.characterId`). Resolve THAT
+    // character's voice so the AI sounds like the chosen tutor — previously the
+    // agent only saw `roleplay.openaiVoice` (NULL for custom) → every custom
+    // roleplay used the single default voice (cfg.openai_tts_voice). Curriculum
+    // roleplays keep their per-scenario pinned `openaiVoice`. The eleven-code is
+    // returned too (future ElevenLabs path); the agent currently uses
+    // `tts.openaiVoice`. resolveTutorTts handles a null user/character safely.
+    let tts: { provider: 'elevenlabs' | 'openai'; voice: string | null; openaiVoice: string };
+    if (roleplay.isCustom && roleplay.characterId) {
+      const [character, user] = await Promise.all([
+        this.characterRepo.findOne({ where: { id: roleplay.characterId } }),
+        userId ? this.userRepo.findOne({ where: { id: userId } }) : Promise.resolve(null),
+      ]);
+      tts = this.resolveTutorTts(user, character);
+    } else {
+      // Curriculum roleplay: keep its per-scenario pinned OpenAI voice (agent
+      // whitelists + falls back to its default if absent/invalid → unchanged).
+      tts = { provider: 'openai', voice: null, openaiVoice: roleplay.openaiVoice ?? '' };
+    }
+
     // For LEARNING-typed roleplay (Tab 3 in LearnPath), also resolve parent lesson context.
     let parentLessonContext: Awaited<ReturnType<typeof this.getLearningContext>> | null = null;
     if (roleplay.typeLearning === 'LEARNING') {
@@ -305,6 +326,9 @@ export class AgentContextService {
             example: t.example,
           })),
       },
+      // Resolved TTS voice (custom → chosen Character's voice; curriculum →
+      // scenario voice). Agent reads `tts.openaiVoice`. 2026-06-17.
+      tts,
       curated: curated
         ? {
             taskHints: curated.taskHints ?? {},

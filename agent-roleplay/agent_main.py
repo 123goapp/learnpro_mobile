@@ -890,24 +890,29 @@ async def entrypoint(ctx: JobContext) -> None:
             },
         )
 
-    # ── Giọng OpenAI TTS theo scenario ───────────────────────────────
-    # File "ID voice Model_Roleplay_V2.0" gán giọng OpenAI riêng cho từng
-    # scenario tab RolePlay → roleplay.openai_voice (BE trả qua agent-context).
-    # Whitelist các giọng gpt-4o-mini-tts hỗ trợ: giá trị NULL / không hợp lệ
-    # (vd marin/cedar chỉ có ở realtime) → fallback giọng mặc định cfg.openai_tts_voice.
+    # ── Giọng OpenAI TTS theo Character / scenario ───────────────────
+    # Backend `tts.openaiVoice` (2026-06-17): CUSTOM RolePlay (My RolePlay) →
+    # giọng của Character user CHỌN LÚC TẠO (roleplay.characterId); curriculum →
+    # giọng pin theo scenario. TRƯỚC ĐÂY agent chỉ đọc roleplay.openaiVoice (NULL
+    # với custom) → mọi custom roleplay dùng 1 giọng mặc định, KHÔNG khớp Character.
+    # Whitelist giọng gpt-4o-mini-tts hợp lệ → NULL/lạ rớt về cfg.openai_tts_voice.
     _ALLOWED_OPENAI_VOICES = {
         "alloy", "ash", "ballad", "coral", "echo", "fable",
         "nova", "onyx", "sage", "shimmer", "verse",
     }
-    _scenario_voice = (rp_ctx.get("roleplay") or {}).get("openaiVoice")
+    _tts_block = rp_ctx.get("tts") or {}
+    _resolved_voice = (
+        _tts_block.get("openaiVoice")  # custom → Character voice; curriculum → scenario
+        or (rp_ctx.get("roleplay") or {}).get("openaiVoice")  # fallback (BE cũ)
+    )
     tts_voice = (
-        _scenario_voice
-        if _scenario_voice in _ALLOWED_OPENAI_VOICES
+        _resolved_voice
+        if _resolved_voice in _ALLOWED_OPENAI_VOICES
         else cfg.openai_tts_voice
     )
     log.info(
-        "[TTS] voice=%s (scenario=%r, default=%s)",
-        tts_voice, _scenario_voice, cfg.openai_tts_voice,
+        "[TTS] voice=%s (resolved=%r, provider=%s, default=%s)",
+        tts_voice, _resolved_voice, _tts_block.get("provider"), cfg.openai_tts_voice,
     )
 
     # ── Agent (1.x API) ──────────────────────────────────────────────
