@@ -81,6 +81,17 @@ export class FreetalkService {
         const qb = this.historyRepo.createQueryBuilder('history');
         qb.where('history.userId = :userId', { userId: query.userId });
         qb.andWhere('history.type = :type', { type });
+        // 2026-06-18: CHỈ trả conversation user ĐÃ THỰC SỰ nói (≥1 lượt 'user').
+        // Loại "hội thoại ảo": (a) orphan do BE bootstrap dư khi FE mint token
+        // trùng (race reconnect) → 0 message; (b) "AI nói câu mở đầu rồi thoát"
+        // → 0 lượt user. Trước đây list trả cả phantom → client thấy rồi agent
+        // discard xóa sau → LỆCH, không remove được. Lọc ở tầng hiển thị = chặn
+        // triệt để bất kể timing xóa. ⚠️ progress_freetalk."userType" camelCase
+        // → phải QUOTE; history_id snake.
+        qb.andWhere(
+          `EXISTS (SELECT 1 FROM progress_freetalk pf
+                   WHERE pf.history_id = history.id AND pf."userType" = 'user')`,
+        );
         qb.orderBy('history.lastMessageAt', 'DESC', 'NULLS LAST')
           .addOrderBy('history.updatedAt', 'DESC')
           .addOrderBy('history.createdAt', 'DESC');
