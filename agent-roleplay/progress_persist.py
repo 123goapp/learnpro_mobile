@@ -145,9 +145,11 @@ def get_or_create_history(
     roleplay_id: int,
 ) -> dict[str, Any]:
     with _cursor(cfg) as cur:
+        # 1. Resume an IN-PROGRESS session (cs=false) first — highest priority.
         cur.execute(
             """
-            SELECT id, tasks, "completionStatus", "completionPercentage", "agentState"
+            SELECT id, tasks, "completionStatus", "completionPercentage",
+                   "agentState", "summaryFeedback"
             FROM history_roleplay_livekit
             WHERE "userId" = %s AND "roleplayId" = %s
               AND COALESCE("completionStatus", false) = false
@@ -188,13 +190,40 @@ def get_or_create_history(
                 row["tasks"] = []
             return row
 
+        # 2. No in-progress row, but if this roleplay was already COMPLETED,
+        # return that row instead of starting a fresh attempt — so the agent
+        # recognises it is done and RE-DELIVERS the completion (lesson.completed
+        # → Result) rather than restarting from Task 1. Recovers bug 2026-06-20:
+        # the learner backgrounded the app mid-summary, before the FE received
+        # lesson.completed → the server-side completion DID run (completionStatus
+        # =true + summaryFeedback persisted) but the FE never navigated to Result.
+        # Re-practice goes through RESET (deletes the rows → no completed row →
+        # the fresh INSERT below runs). See agent_main kickoff completed-branch.
+        cur.execute(
+            """
+            SELECT id, tasks, "completionStatus", "completionPercentage",
+                   "agentState", "summaryFeedback"
+            FROM history_roleplay_livekit
+            WHERE "userId" = %s AND "roleplayId" = %s
+              AND "completionStatus" = true
+            ORDER BY "createdAt" DESC
+            LIMIT 1
+            """,
+            (user_id, roleplay_id),
+        )
+        done_row = cur.fetchone()
+        if done_row:
+            return done_row
+
+        # 3. Truly fresh (first attempt, or post-reset) → create a new row.
         cur.execute(
             """
             INSERT INTO history_roleplay_livekit
               ("userId", "roleplayId", tasks, "completionStatus",
                "completionPercentage", "createdAt", "updatedAt")
             VALUES (%s, %s, ARRAY[]::int[], false, 0, NOW(), NOW())
-            RETURNING id, tasks, "completionStatus", "completionPercentage", "agentState"
+            RETURNING id, tasks, "completionStatus", "completionPercentage",
+                      "agentState", "summaryFeedback"
             """,
             (user_id, roleplay_id),
         )

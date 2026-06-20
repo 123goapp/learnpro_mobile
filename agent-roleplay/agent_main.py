@@ -444,6 +444,12 @@ class SessionState:
             self.resuming = False
         self.state.history_roleplay_id = history["id"]
 
+        # Stored end-of-roleplay summary (summaryFeedback JSONB), present when the
+        # roleplay was already completed. Used to re-emit lesson.completed verbatim
+        # if the learner re-enters an already-completed roleplay (bug 2026-06-20) —
+        # see the kickoff completed-branch.
+        self.completed_summary: dict[str, Any] | None = history.get("summaryFeedback")
+
         # Bug 2026-06-19 (RolePlay resume): CONTINUE the turn sequence from the
         # last persisted turn instead of restarting at 0. Same history row is
         # reused on resume, and the FE sorts the transcript by `sequence`;
@@ -1264,6 +1270,45 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # ── Kickoff: AI speaks the opening line ──────────────────────────
     opening = sess_state.state.opening_line or "Hello!"
+
+    # Already-completed re-entry (bug 2026-06-20): the learner finished all tasks
+    # but backgrounded the app mid-summary, before the FE received lesson.completed
+    # → it never navigated to the Result screen. get_or_create_history returned the
+    # COMPLETED row (resuming=True + all tasks done), so instead of restarting the
+    # roleplay from Task 1, RE-DELIVER the completion: re-emit lesson.completed with
+    # the stored summaryFeedback → the FE finishes the transition to Result. Stay
+    # silent (no spoken kickoff) so iOS's "tutor finished speaking" navigation gate
+    # fires immediately ("done thì dừng, không nói thêm"). Re-practice = RESET.
+    if sess_state.resuming and sess_state.state.all_tasks_completed:
+        # Block every other completion path from double-firing (the time-watcher
+        # wrap-up, end_roleplay) and stop the agent replying to any stray user turn
+        # (on_user_turn_completed raises StopResponse on these flags).
+        sess_state.roleplay_end_triggered = True
+        sess_state.closing_spoken = True
+        sess_state.completion_wrapup_started = True
+        _payload = (
+            dict(sess_state.completed_summary)
+            if isinstance(sess_state.completed_summary, dict)
+            else {
+                "comm_score": 70, "grammar_score": 70, "vocab_score": 70,
+                "highlights": [], "errors": [], "suggestions": [],
+            }
+        )
+        _payload.setdefault("completed_tasks", sess_state.state.completed_task_count)
+        _payload.setdefault("total_tasks", len(sess_state.state.tasks))
+        log.info("[kickoff] roleplay already completed — re-emitting lesson.completed (no restart)")
+        # Small settle delay so the freshly-reconnected FE is subscribed to the
+        # room data channel before the event is published.
+        await asyncio.sleep(1.0)
+        try:
+            await emit_lesson_completed(
+                sess_state.room, json.dumps(_payload, ensure_ascii=False)
+            )
+            log.info("[kickoff] re-emitted lesson.completed for already-completed roleplay")
+        except Exception as e:  # noqa: BLE001
+            log.warning("[kickoff] re-emit lesson.completed failed: %s", e)
+        return
+
     if sess_state.resuming:
         _done = sorted(sess_state.state.completed_task_orders)
         _all = [t.task_order for t in sess_state.state.tasks]
