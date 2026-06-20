@@ -218,7 +218,11 @@ describe('AdminSupportChatService.list — DB column safety (chống tái phát 
   // Fix: SQL trả thẳng cờ boolean is_admin_last; JS đọc cờ, KHÔNG so Date.
   it('uses SQL flag is_admin_last instead of comparing Date objects in JS', () => {
     expect(src).toContain('AS is_admin_last');
-    expect(src).toContain('s.last_admin_at = c.last_message_at');
+    // T2c 2026-06-19: so 2 timestamp MESSAGE full-precision (last_admin_at vs
+    // last_user_at), KHÔNG so với cột denormalized c.last_message_at (bị cắt
+    // precision → `=`/`>=` sai).
+    expect(src).toContain('s.last_admin_at > s.last_user_at');
+    expect(src).not.toContain('s.last_admin_at = c.last_message_at');
     expect(src).toContain('r.is_admin_last === true');
     // Chống tái phát: KHÔNG được so sánh Date object bằng ===
     expect(src).not.toContain('r.last_admin_at === r.last_message_at');

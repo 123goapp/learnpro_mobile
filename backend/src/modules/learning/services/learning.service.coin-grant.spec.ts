@@ -42,6 +42,7 @@ type SummaryRow = {
   // Bug 1: attempt counters surfaced by the raw query (COALESCE default 1).
   learnAttempt?: number;
   roleplayAttempt?: number;
+  allTabsAttempt?: number;
 };
 
 function buildService(rows: SummaryRow[]) {
@@ -206,16 +207,88 @@ describe('LearningService — agent-flow completion coin grant (GET /learning ho
       `complete_roleplay:${USER}:31:a3`,
     );
   });
+
+  // Bug 2026-06-19: COMPLETE_ALL_TABS (+20) trước chỉ grant ở getOverallResultStream
+  // (màn Kết quả tổng) → user xong 3 tab nhưng FE không mở màn đó thì không cộng.
+  // Grant thêm ở choke-point Home /learning khi CẢ 3 tab 100%, idempotent CÙNG KEY
+  // (`complete_all_tabs:<user>:<bundle>:a<attempt>`) với getOverallResultStream.
+  it('grants COMPLETE_ALL_TABS (+20) once keyed by BUNDLE id khi CẢ 3 tab = 100%', async () => {
+    const { getLessonSummaries, applyBySourceOnce } = buildService([
+      {
+        lessonId: 1, // = bundle id → key
+        learningLessonId: 1,
+        roleplayId: 31,
+        learningCompletionPercentage: 100,
+        speakCompletionPercentage: 100,
+        roleplayCompletionPercentage: 100,
+      },
+    ]);
+
+    await getLessonSummaries(USER, [1]);
+
+    expect(applyBySourceOnce).toHaveBeenCalledWith(
+      USER,
+      CoinTransactionSource.COMPLETE_ALL_TABS,
+      `complete_all_tabs:${USER}:1:a1`,
+    );
+  });
+
+  it('KHÔNG grant COMPLETE_ALL_TABS khi chưa đủ 3 tab (1 tab còn <100)', async () => {
+    const { getLessonSummaries, applyBySourceOnce } = buildService([
+      {
+        lessonId: 1,
+        learningLessonId: 1,
+        roleplayId: 31,
+        learningCompletionPercentage: 100,
+        speakCompletionPercentage: 100,
+        roleplayCompletionPercentage: 0, // roleplay chưa xong
+      },
+    ]);
+
+    await getLessonSummaries(USER, [1]);
+
+    // LEARN/SPEAK có thể được grant, nhưng ALL_TABS thì KHÔNG (roleplay <100).
+    expect(applyBySourceOnce).not.toHaveBeenCalledWith(
+      USER,
+      CoinTransactionSource.COMPLETE_ALL_TABS,
+      `complete_all_tabs:${USER}:1:a1`,
+    );
+  });
+
+  it('scopes ALL_TABS key by allTabsAttempt (re-grant sau full reset)', async () => {
+    const { getLessonSummaries, applyBySourceOnce } = buildService([
+      {
+        lessonId: 5,
+        learningLessonId: 5,
+        roleplayId: 35,
+        learningCompletionPercentage: 100,
+        speakCompletionPercentage: 100,
+        roleplayCompletionPercentage: 100,
+        allTabsAttempt: 2,
+      },
+    ]);
+
+    await getLessonSummaries(USER, [5]);
+
+    expect(applyBySourceOnce).toHaveBeenCalledWith(
+      USER,
+      CoinTransactionSource.COMPLETE_ALL_TABS,
+      `complete_all_tabs:${USER}:5:a2`,
+    );
+  });
 });
 
 describe('LearningService coin grant — source lock', () => {
   const source = fs.readFileSync(path.join(__dirname, 'learning.service.ts'), 'utf8');
 
-  it('grants both LEARN and ROLEPLAY completion coins with the shared idempotency keys', () => {
+  it('grants LEARN, ROLEPLAY and ALL_TABS completion coins with the shared idempotency keys', () => {
     expect(source).toContain('complete_learn:${userId}:${learningLessonId}:a${learnAttempt}');
     expect(source).toContain('complete_roleplay:${userId}:${roleplayId}:a${roleplayAttempt}');
+    // Bug 2026-06-19: ALL_TABS grant ở Home choke-point, cùng key getOverallResultStream.
+    expect(source).toContain('complete_all_tabs:${userId}:${bundleId}:a${allTabsAttempt}');
     expect(source).toContain('COMPLETE_LESSON_LEARN');
     expect(source).toContain('COMPLETE_LESSON_ROLEPLAY');
+    expect(source).toContain('COMPLETE_ALL_TABS');
   });
 
   it('uses idempotent applyBySourceOnce (never the unkeyed applyBySource)', () => {

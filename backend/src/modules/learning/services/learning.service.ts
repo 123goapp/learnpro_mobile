@@ -360,6 +360,7 @@ export class LearningService {
         COALESCE(rh."attempt", 1) AS "roleplayAttempt",
         COALESCE(lhs."everCompleted", false) AS "everCompleted",
         COALESCE(lhs."learnAttempt", 1) AS "learnAttempt",
+        COALESCE(lhs."attempt", 1) AS "allTabsAttempt",
 
         ROUND(
           (
@@ -522,19 +523,21 @@ export class LearningService {
         lessonIdsToMarkUnlocked.push(lessonId);
       }
 
-      // Bug #99 (sticky-unlock, FE-impact=0): completionPercentage VẪN ép 100 khi
-      // đã-từng-hoàn-thành để FE (khóa thuần theo completionPercentage==0) KHÔNG
-      // khóa lại lesson sau khi reset lesson sớm. KHÔNG đổi field này → tránh
-      // regress #99.
-      //
-      // Bug 2026-06-11 (reset icon vẫn "done"): để FE vẽ icon "đang học lại" sau
-      // reset thì FE phải lấy % THẬT — đã có sẵn qua 3 sub-field
-      // (learning/speak/roleplayCompletionPercentage = giá trị THẬT). FE: icon
-      // theo avg(3 sub-field) thật; unlock giữ theo completionPercentage==100
-      // (hoặc field `everCompleted` mới thêm bên dưới). Backend-only KHÔNG thể
-      // vừa icon-học-lại vừa giữ-unlock vì FE chỉ đọc 1 field completionPercentage.
+      // Bug 2026-06-19 (reset lesson đã ✓ → màn Home hiện .LOCKED): completionPercentage
+      // giờ trả % THẬT, KHÔNG ép 100 khi everCompleted.
+      // Lịch sử: Bug #99 (2026-06-04) ép 100 vì FE-thời-đó khóa THUẦN theo
+      // completionPercentage==0. NHƯNG FE HIỆN TẠI khóa/unlock theo `everCompleted`
+      // (sticky): `currentIndex = lesson đầu tiên everCompleted==false` — KHÔNG
+      // dùng completionPercentage cho unlock nữa. Việc ép 100 giờ PHẢN TÁC DỤNG:
+      // reset-lesson (everCompleted=true, completionStatus=false) → FE rớt vào
+      // .locked vì nhánh `.inProgress` của FE cần `completionPercentage < 100` mà
+      // % bị ép 100 → trượt hết .completed/.inProgress/.current → .locked.
+      // Trả % THẬT (<100 sau reset) → FE → .inProgress ("đang học lại"); unlock
+      // vẫn ONE-WAY qua `everCompleted` (lesson đã ✓ giữ everCompleted=true → không
+      // bao giờ thành currentIndex → KHÔNG re-lock lesson sau — bất biến #99 giữ
+      // nguyên, chỉ đổi cơ chế từ %==100 sang everCompleted). Sub-field % vẫn THẬT.
       const completionPercentage =
-        realCompletionPercentage >= 100 || everCompleted ? 100 : realCompletionPercentage;
+        realCompletionPercentage >= 100 ? 100 : realCompletionPercentage;
 
       const isCompleted =
         row.completionStatus === true ||
@@ -672,6 +675,29 @@ export class LearningService {
             `complete_roleplay:${userId}:${roleplayId}:a${roleplayAttempt}`,
           );
         }
+
+        // Bug 2026-06-19 (không cộng +20 khi xong cả 3 tab): COMPLETE_ALL_TABS (+20)
+        // TRƯỚC ĐÂY chỉ grant ở `getOverallResultStream` (màn Kết quả tổng) → phụ
+        // thuộc FE có mở màn đó không; nếu không hit thì không cộng (cùng lớp
+        // golden-rule: agent ghi completion trực tiếp). Grant luôn ở choke-point Home
+        // /learning (FE LUÔN gọi) khi CẢ 3 tab đạt 100%. Idempotent CÙNG KEY với
+        // getOverallResultStream (`complete_all_tabs:<user>:<bundle>:a<attempt>`,
+        // attempt = lesson_history_summary.attempt) → exactly-once xuyên 2 đường,
+        // reset đủ-3-tab lại re-grant theo attempt mới.
+        const bundleId = Number(row.lessonId ?? 0);
+        if (
+          bundleId > 0 &&
+          isComplete(row.learningCompletionPercentage) &&
+          isComplete(row.speakCompletionPercentage) &&
+          isComplete(row.roleplayCompletionPercentage)
+        ) {
+          const allTabsAttempt = Number(row.allTabsAttempt ?? 1);
+          await this.coinService.applyBySourceOnce(
+            userId,
+            CoinTransactionSource.COMPLETE_ALL_TABS,
+            `complete_all_tabs:${userId}:${bundleId}:a${allTabsAttempt}`,
+          );
+        }
       }
     } catch {
       // Swallow: the completion-coin grant is a side effect layered on top of a
@@ -687,17 +713,29 @@ export class LearningService {
       return new Map();
     }
 
+    // Bug 2026-06-19 (điểm Item lesson Home TOÀN 89): `evaluation_histories.lesson_id`
+    // dùng 3 ID-SPACE KHÁC nhau theo tab — LEARNING=learningLessonId, SPEAK=speakId,
+    // ROLEPLAY=roleplayId — KHÔNG phải bundle id. Query cũ lọc `lesson_id = ANY(bundleIds)`
+    // → CHỈ LEARNING khớp (learningLessonId trùng bundle id ở các lesson đầu) → overall =
+    // chỉ điểm phát âm LEARNING (cluster ~88-89) → mọi lesson hiện ~89. Phải JOIN
+    // lesson_bundle, match eval theo ĐÚNG cột id của từng tab (discriminate bằng
+    // evaluation_type để KHÔNG đụng id-space chéo — vd roleplayId trùng learningLessonId
+    // của bundle khác), rồi gộp về bundle id để overall = blend đủ 3 tab.
     const rows = await this.dataSource.query(
       `
         SELECT
-          eh.lesson_id AS "lessonId",
+          lb."id" AS "lessonId",
           eh.evaluation_type AS "evaluationType",
           AVG(COALESCE(eh.final_score, 0)) AS "avgScore"
-        FROM "evaluation_histories" eh
+        FROM "lesson_bundle" lb
+        JOIN "evaluation_histories" eh ON (
+          (eh.evaluation_type = $3 AND eh.lesson_id = lb."learningLessonId")
+          OR (eh.evaluation_type = $4 AND eh.lesson_id = lb."speakId")
+          OR (eh.evaluation_type = $5 AND eh.lesson_id = lb."roleplayId")
+        )
         WHERE eh.user_id = $1
-          AND eh.lesson_id = ANY($2::int[])
-          AND eh.evaluation_type IN ($3, $4, $5)
-        GROUP BY eh.lesson_id, eh.evaluation_type
+          AND lb."id" = ANY($2::int[])
+        GROUP BY lb."id", eh.evaluation_type
       `,
       [
         userId,

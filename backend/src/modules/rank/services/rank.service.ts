@@ -1,7 +1,7 @@
 import { UserEvaluationSummary } from '@modules/evaluation/entities/user-evaluation-summary.entity';
 import { Profile } from '@modules/profile/entities/profile.entity';
 import { User } from '@modules/user/entities/user.entity';
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException, forwardRef } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import moment from 'moment';
@@ -9,6 +9,7 @@ import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.se
 import { Level } from 'src/common/enums/level.enum';
 import { In, Repository } from 'typeorm';
 import { RankHistory } from '../entities/rank-history.entity';
+import { EvaluationService } from '@modules/evaluation/services/evaluation.service';
 
 const DEFAULT_TIMEZONE = process.env.DEFAULT_TIMEZONE || 'Asia/Bangkok';
 
@@ -24,34 +25,52 @@ export class RankService {
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
     private readonly cacheInvalidation: CacheInvalidationService,
+    // forwardRef: vòng EvaluationModule ↔ RankModule (progress-evaluation dùng
+    // RankService; rank dùng getEvaluationSnapshot per-level cho leaderboard).
+    @Inject(forwardRef(() => EvaluationService))
+    private readonly evaluationService: EvaluationService,
   ) {}
 
-  private async computeCurrentScores(): Promise<
-    Array<{ userId: string; score: number; level: Level }>
-  > {
+  /**
+   * Điểm + level hiện tại của (mỗi) user để xếp hạng.
+   *
+   * Bug 2026-06-19 (3 case màn Process/Leaderboard):
+   *  - Case 1+3 LEVEL: group theo `profile.level` (level THẬT user chọn/học),
+   *    KHÔNG theo `summary.mappedLevel` (điểm-suy-ra). → A1 user xếp A1 (không
+   *    nhảy A2/B1); new user (chưa có điểm) vẫn vào nhóm level thật → thấy user
+   *    cùng level. `mappedLevel=0` không còn lọc-rớt user khỏi pool.
+   *  - Case 2 SCORE: score = điểm PER-LEVEL (`getEvaluationSnapshot(userId, level)
+   *    .totalScoreCurrent`) = ĐÚNG hàm/giá trị Home hiển thị → Process khớp Home
+   *    (hết lệch 49 vs 51), KHÔNG dùng global `totalScore`.
+   *
+   * `levelFilter`: chỉ tính cho 1 nhóm level (đường live-rank / cold-start =
+   * Case 3 new-user) để KHÔNG tính per-level cho TOÀN BỘ user trên 1 request.
+   * Cron snapshot gọi không filter (mọi level) — chạy nền.
+   */
+  private async computeCurrentScores(
+    levelFilter?: Level,
+  ): Promise<Array<{ userId: string; score: number; level: Level }>> {
     const profiles = await this.profileRepo.find({
       select: ['userId', 'level'],
     });
     if (profiles.length === 0) return [];
 
-    const summaries = await this.userEvalRepo.find({
-      select: ['userId', 'totalScore', 'mappedLevel'],
-    });
-    const summaryMap = new Map(summaries.map((summary) => [summary.userId, summary]));
+    const eligible = profiles.filter(
+      (p) => p.level && (levelFilter == null || p.level === levelFilter),
+    );
 
-    return profiles
-      .map((profile) => {
-        const summary = summaryMap.get(profile.userId);
-        const level = summary?.mappedLevel ?? profile.level;
-        if (!level) return null;
-
-        return {
-          userId: profile.userId,
-          score: Number(summary?.totalScore ?? 0),
-          level,
-        };
-      })
-      .filter((item): item is { userId: string; score: number; level: Level } => item !== null);
+    const result: Array<{ userId: string; score: number; level: Level }> = [];
+    for (const p of eligible) {
+      const snapshot = (await this.evaluationService
+        .getEvaluationSnapshot(p.userId, p.level)
+        .catch(() => null)) as { totalScoreCurrent?: number } | null;
+      result.push({
+        userId: p.userId,
+        score: Number(snapshot?.totalScoreCurrent ?? 0),
+        level: p.level,
+      });
+    }
+    return result;
   }
 
   @Cron('5 * * * *', { timeZone: DEFAULT_TIMEZONE })
@@ -165,22 +184,33 @@ export class RankService {
 
   /**
    * Live rank (2026-06-18) khi user CHƯA có snapshot rank_history (cold-start).
-   * Tính TRỰC TIẾP từ điểm hiện tại qua `computeCurrentScores()` — CÙNG quy tắc
-   * level (`summary.mappedLevel ?? profile.level`) + sort (score desc, userId
+   * Tính TRỰC TIẾP qua `computeCurrentScores(level)` — CÙNG quy tắc level
+   * (`profile.level`, 2026-06-19) + điểm per-level + sort (score desc, userId
    * tiebreak) với cron snapshot. Trả ĐÚNG shape như nhánh snapshot (FE-impact=0);
    * `deltaRank`/`snapshotAt`=null vì chưa có lịch sử để so.
+   * 2026-06-19: SCOPE theo `profile.level` của user → cold-start (Case 3 new-user)
+   * chỉ tính per-level cho NHÓM cùng level, KHÔNG cho toàn bộ user.
    */
   private async computeLiveRankInfo(userId: string) {
-    const scores = await this.computeCurrentScores();
-    const me = scores.find((s) => s.userId === userId);
-    if (!me) {
+    const meProfile = await this.profileRepo.findOne({
+      where: { userId },
+      select: ['userId', 'level'],
+    });
+    if (!meProfile?.level) {
       // Không có profile/level hợp lệ → thực sự không xếp hạng được.
       throw new NotFoundException('Rank not found');
     }
 
-    const pool = scores
-      .filter((s) => s.level === me.level)
-      .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.userId.localeCompare(b.userId)));
+    const scores = await this.computeCurrentScores(meProfile.level);
+    const me = scores.find((s) => s.userId === userId);
+    if (!me) {
+      throw new NotFoundException('Rank not found');
+    }
+
+    // `scores` đã được computeCurrentScores(level) lọc về cùng level rồi.
+    const pool = [...scores].sort((a, b) =>
+      b.score !== a.score ? b.score - a.score : a.userId.localeCompare(b.userId),
+    );
     const totalUsers = pool.length;
     const position = pool.findIndex((s) => s.userId === userId) + 1;
 

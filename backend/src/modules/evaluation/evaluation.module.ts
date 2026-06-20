@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AzurePronunciationModule } from '@modules/azure-pronunciation/azure-pronunciation.module';
 import { EvaluationController } from './controllers/evaluation.controller';
@@ -33,7 +33,9 @@ import { CoinModule } from '@modules/coin/coin.module';
     AzurePronunciationModule,
     ProfileLevelModule,
     LoggerModule,
-    RankModule,
+    // forwardRef: RankService giờ inject ngược EvaluationService (điểm per-level
+    // cho leaderboard) → vòng module EvaluationModule ↔ RankModule (2026-06-19).
+    forwardRef(() => RankModule),
     StreakModule,
     SpeaksModule,
     HistoryModule,

@@ -11,6 +11,7 @@ Refer docs/AGENT_CONTRACT.md §5.4–§5.5.
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -21,6 +22,94 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 log = logging.getLogger("agent.progress")
+
+
+# ── Optional Redis cache invalidation ───────────────────────────────────────
+# RolePlay is the LAST of a LearnPath lesson's three tabs (Learning + Speak +
+# RolePlay), so finishing it is what flips the lesson to "Done". The agent
+# writes `history_roleplay_livekit.completionStatus` straight to Postgres
+# (bypassing the backend), so the backend's cached Home list stays stale until
+# its TTL unless we evict it here — mirrors `agent-learnpath`.
+_REDIS_CLIENT: Any = None
+_REDIS_DISABLED: bool = False
+
+
+def _redis_client():
+    """Lazy-built Redis client. Returns None if Redis isn't reachable / no env."""
+    global _REDIS_CLIENT, _REDIS_DISABLED
+    if _REDIS_DISABLED:
+        return None
+    if _REDIS_CLIENT is not None:
+        return _REDIS_CLIENT
+    host = os.environ.get("REDIS_HOST")
+    if not host:
+        _REDIS_DISABLED = True
+        return None
+    try:
+        import redis  # type: ignore
+        _REDIS_CLIENT = redis.Redis(
+            host=host,
+            port=int(os.environ.get("REDIS_PORT", "6379")),
+            password=os.environ.get("REDIS_PASSWORD") or None,
+            db=int(os.environ.get("REDIS_DB", "0")),
+            decode_responses=False,
+        )
+        # Sanity ping; disable on failure so we don't retry every call.
+        _REDIS_CLIENT.ping()
+        return _REDIS_CLIENT
+    except Exception as e:  # noqa: BLE001
+        log.warning("Redis cache disabled (init failed): %s", e)
+        _REDIS_DISABLED = True
+        _REDIS_CLIENT = None
+        return None
+
+
+def invalidate_learning_cache(user_id: str, lesson_id: int | None = None) -> None:
+    """Evict the backend's cached LearnPath Home list (+ per-user progress /
+    lesson-history snapshots) the instant a RolePlay session completes.
+
+    A LearnPath lesson is only "Done" when all THREE tabs reach 100%, and
+    RolePlay is the LAST tab. `findAllLevel` (GET /learning, what the Home reads)
+    caches its whole response under `cache:learning:list:*` for ~5 min, so
+    without this eviction the Home keeps showing the lesson as not-Done until the
+    TTL expires. Mirrors `CacheInvalidationService.invalidateLearning`.
+
+    `lesson_id` is the bundle id when known (clears the exact per-lesson keys);
+    the RolePlay agent does not carry it, so the `cache:learning:list:*` sweep
+    covers the Home list regardless of query variant. Best-effort — any failure
+    is swallowed so it can never block emitting `lesson.completed`.
+    """
+    r = _redis_client()
+    if r is None:
+        return
+    try:
+        # User-scoped exact keys (Process-tab evaluation snapshots).
+        keys = [
+            f"cache:progress_evaluation:{user_id}",
+            f"cache:progress_path_evaluation:{user_id}",
+        ]
+        if lesson_id is not None:
+            keys += [
+                f"cache:learning_lesson:{lesson_id}",
+                f"cache:learning_resume:{user_id}:{lesson_id}",
+                f"cache:lesson_history:{user_id}:{lesson_id}",
+            ]
+        r.delete(*keys)
+        # Pattern sweeps. `cache:learning:list:*` is THE key the LearnPath Home
+        # reads (findAllLevel, keyed by a per-query hash).
+        for pattern in (
+            "cache:learning:list:*",
+            f"cache:lesson_history:list:{user_id}:*",
+        ):
+            cursor = 0
+            while True:
+                cursor, batch = r.scan(cursor=cursor, match=pattern, count=200)
+                if batch:
+                    r.delete(*batch)
+                if cursor == 0:
+                    break
+    except Exception as e:  # noqa: BLE001
+        log.warning("invalidate_learning_cache failed: %s", e)
 
 
 @dataclass(frozen=True)
@@ -240,6 +329,30 @@ def get_recent_turns(
         {"userType": r["userType"], "text": (r["text"] or "").strip()}
         for r in rows
     ]
+
+
+def get_max_sequence(cfg: DbConfig, history_id: int) -> int:
+    """Highest `sequence` already persisted for this roleplay history row.
+
+    On RESUME the agent reuses the SAME history row, so turn numbering must
+    CONTINUE from here. Restarting at 0 would re-emit sequences the prior
+    session already used → the FE (which sorts the RolePlay transcript by
+    `sequence`, LessonDetailViewModel) interleaves old + new turns → the
+    conversation looks jumbled / messages appear lost. Returns 0 when the row
+    has no turns yet (fresh session, or a reset that cleared the children).
+    Best-effort: returns 0 on any issue (caller guards).
+    """
+    with _cursor(cfg) as cur:
+        cur.execute(
+            """
+            SELECT COALESCE(MAX(sequence), 0) AS max_seq
+            FROM progress_roleplay_livekit
+            WHERE "historyRoleplayId" = %s
+            """,
+            (history_id,),
+        )
+        row = cur.fetchone()
+    return int(row["max_seq"]) if row and row.get("max_seq") is not None else 0
 
 
 # --- evaluation_histories ---

@@ -2,7 +2,7 @@
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { EvaluationHistory } from '../entities/evalution-history.entity';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, forwardRef } from '@nestjs/common';
 import { GetProgressPathQuery } from '../query/get-progress-path.query';
 import { CacheKeyRegistry } from 'src/common/cache/cache-key.registry';
 import { CacheService } from 'src/common/cache/cache.service';
@@ -40,6 +40,9 @@ export class GetProgressPathHandler {
     private readonly cacheService: CacheService,
     private readonly evaluationService: EvaluationService,
     private readonly streakService: StreakService,
+    // forwardRef: vòng EvaluationModule ↔ RankModule (2026-06-19, rank inject ngược
+    // EvaluationService cho điểm per-level leaderboard).
+    @Inject(forwardRef(() => RankService))
     private readonly rankService: RankService,
   ) {}
 

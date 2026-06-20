@@ -91,10 +91,12 @@ from events import (
 from roleplay_engine import RoleplayProfileType, RoleplayState, TaskState
 from progress_persist import (
     DbConfig,
+    get_max_sequence,
     get_or_create_history,
     get_recent_turns,
     insert_evaluation_history,
     insert_progress,
+    invalidate_learning_cache,
     update_history,
     update_roleplay_feedback,
 )
@@ -442,7 +444,16 @@ class SessionState:
             self.resuming = False
         self.state.history_roleplay_id = history["id"]
 
-        self.turn_sequence = 0
+        # Bug 2026-06-19 (RolePlay resume): CONTINUE the turn sequence from the
+        # last persisted turn instead of restarting at 0. Same history row is
+        # reused on resume, and the FE sorts the transcript by `sequence`;
+        # restarting would collide old + new turns → jumbled / lost messages.
+        # Fresh row (or post-reset, 0 children) → 0. Best-effort.
+        try:
+            self.turn_sequence = get_max_sequence(db_cfg, history["id"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("get_max_sequence failed (fallback 0): %s", e)
+            self.turn_sequence = 0
         self.first_user_emitted = False
         self.last_user_progress_id: int | None = None
         self.roleplay_end_triggered: bool = False
@@ -479,6 +490,19 @@ class SessionState:
             )
         except Exception as e:  # noqa: BLE001
             log.warning("persist failed: %s", e)
+        # Evict the backend's Home/learning-list Redis cache the moment all
+        # tasks are done. RolePlay is the LAST tab gating a LearnPath lesson's
+        # Done, and we just wrote completionStatus directly (bypassing the
+        # backend), so GET /learning would otherwise keep serving a stale
+        # not-Done snapshot until its ~5 min TTL → "Done chỉ chuyển sau 2-5'".
+        # Only when complete: on intermediate turns the lesson is genuinely
+        # not-Done so there is nothing to refresh. Best-effort, mirrors
+        # agent-learnpath.persist_state.
+        if self.state.all_tasks_completed:
+            try:
+                invalidate_learning_cache(self.user_id)
+            except Exception as e:  # noqa: BLE001
+                log.warning("invalidate_learning_cache failed: %s", e)
 
     def record_user_turn(self, text: str, current_task: int | None = None) -> int:
         self.turn_sequence += 1

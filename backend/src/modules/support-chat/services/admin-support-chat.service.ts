@@ -137,9 +137,13 @@ export class AdminSupportChatService {
         c.admin_last_seen_at AS admin_last_seen_at,
         c.admin_closed_at AS admin_closed_at,
         -- Co boolean: sender cuoi co phai ADMIN? So sanh timestamp PHAI lam o
-        -- Postgres. node-postgres tra timestamptz = Date object, JS === luon
-        -- false du cung thoi diem -> moi conv rot USER -> khong ra answered.
-        (s.last_admin_at IS NOT NULL AND s.last_admin_at = c.last_message_at) AS is_admin_last,
+        -- Postgres (node-postgres tra timestamptz = Date object, JS === luon false).
+        -- KHONG so last_admin_at voi c.last_message_at: cot denormalized
+        -- last_message_at bi CAT precision (vd .21) con created_at cua message la
+        -- microsecond (vd .210372) -> so bang/lon-bang voi no deu sai (bug T2c 2026-06-19).
+        -- So 2 timestamp MESSAGE cung nguon (last_admin_at vs last_user_at, full
+        -- precision): ADMIN la sender cuoi khi tin ADMIN moi hon tin USER.
+        (s.last_admin_at IS NOT NULL AND (s.last_user_at IS NULL OR s.last_admin_at > s.last_user_at)) AS is_admin_last,
         s.last_admin_at,
         s.last_user_at,
         s.has_admin_msg,
@@ -204,7 +208,7 @@ export class AdminSupportChatService {
       ORDER BY
         -- Pending lên đầu, chờ lâu nhất trước; answered xếp sau theo lastMessageAt mới nhất.
         CASE
-          WHEN s.last_admin_at IS NOT NULL AND s.last_admin_at = c.last_message_at THEN 1
+          WHEN s.last_admin_at IS NOT NULL AND (s.last_user_at IS NULL OR s.last_admin_at > s.last_user_at) THEN 1
           ELSE 0
         END,
         p.pending_started_at ASC NULLS LAST,

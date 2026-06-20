@@ -46,6 +46,8 @@ function buildService(overrides: {
     {} as never, // cacheInvalidation
     {} as never, // cacheLockService
     overrides.coinService as never, // coinService
+    {} as never, // streakService
+    {} as never, // eventEmitter
   );
 }
 
