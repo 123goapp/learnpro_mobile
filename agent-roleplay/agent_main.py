@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import os
 from typing import Any
 
@@ -106,6 +107,7 @@ from audio_capture import UserAudioCapture
 from pronunciation import assess_pronunciation, is_english_utterance
 from azure_stt import AzureSTT  # PoC: Azure STT gộp transcript + chấm phát âm
 from stt_hallucination import is_likely_stt_hallucination, is_prompt_echo
+from noise_monitor import NoiseMonitor, poll_interval_s
 from tool_call_sanitizer import sanitize_text_stream
 from utterance_eval import score_utterance
 
@@ -164,12 +166,26 @@ class _FilteredAgent(Agent):
                 if getattr(ev, "type", None) in _drop_types:
                     alts = getattr(ev, "alternatives", None) or []
                     txt = (alts[0].text if alts else "") or ""
-                    # Drop static instructional-phrase echoes AND verbatim
-                    # echoes of the English-anchor vocab prompt (>=6 words).
-                    if txt and (
+                    _drop = bool(txt) and (
                         is_likely_stt_hallucination(txt)
                         or is_prompt_echo(txt, _prompt)
-                    ):
+                    )
+                    # Environment-noise nudge (2026-06-20): on each FINAL, a
+                    # dropped echo OR an empty/whitespace transcript (VAD fired
+                    # but STT recognised nothing) = noise; a real utterance =
+                    # clean. The monitor's rate decides when to nudge.
+                    _mon = getattr(self, "_noise_monitor", None)
+                    if _mon is not None and getattr(ev, "type", None) == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                        try:
+                            if _drop or not txt.strip():
+                                _mon.record_noise(time.monotonic())
+                            else:
+                                _mon.record_clean(time.monotonic())
+                        except Exception:  # noqa: BLE001
+                            pass
+                    # Drop static instructional-phrase echoes AND verbatim
+                    # echoes of the English-anchor vocab prompt (>=6 words).
+                    if _drop:
                         log.info("[STT] dropping prompt-echo at stt_node: %r", txt)
                         continue
             except Exception as e:  # noqa: BLE001
@@ -1267,6 +1283,55 @@ async def entrypoint(ctx: JobContext) -> None:
                 log.info("[time] %.0fs left — agent will be warned via check_tasks", remaining)
 
     asyncio.create_task(_time_watcher())
+
+    # ── Environment-noise nudge watcher (2026-06-20) ─────────────────
+    # Reuses the noise the agent already drops at stt_node: when recent STT
+    # traffic is dominated by garbage/empty transcripts (a noisy room), the
+    # tutor gently suggests moving somewhere quieter — at most a couple of
+    # times per session, throttled. SUPPRESSED once the roleplay is ending so it
+    # never injects a stray turn into the completion flow (§6 roleplay-completion
+    # is sensitive). AGENT-only, FE-impact=0. NOISE_* env-tunable.
+    _noise_monitor = NoiseMonitor()
+    agent._noise_monitor = _noise_monitor  # type: ignore[attr-defined]
+
+    async def _noise_watcher() -> None:
+        interval = poll_interval_s()
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                if getattr(sess_state, "roleplay_end_triggered", False):
+                    continue
+                now = time.monotonic()
+                if _noise_monitor.should_nudge(now):
+                    log.info(
+                        "[noise] noisy environment (ratio=%.2f) → nudging learner",
+                        _noise_monitor.noise_ratio_now(now),
+                    )
+                    session.generate_reply(instructions=(
+                        "The learner's environment sounds noisy — background sound keeps "
+                        "interfering with what they say. In ONE short, warm sentence spoken "
+                        f"ONLY in {native_language}, gently suggest they move to a quieter "
+                        "spot so the session goes smoothly. Keep it light and caring, do not "
+                        "lecture, then continue naturally."
+                    ))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("[noise] watcher failed (ignored): %s", e)
+
+    _noise_task = asyncio.create_task(_noise_watcher())
+
+    async def _cancel_noise_watch() -> None:
+        _noise_task.cancel()
+        try:
+            await _noise_task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+
+    try:
+        ctx.add_shutdown_callback(_cancel_noise_watch)
+    except Exception as e:  # noqa: BLE001
+        log.warning("[noise] could not register shutdown cancel: %s", e)
 
     # ── Kickoff: AI speaks the opening line ──────────────────────────
     opening = sess_state.state.opening_line or "Hello!"

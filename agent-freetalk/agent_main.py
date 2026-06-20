@@ -39,6 +39,7 @@ Production fixes inherited from agent-roleplay / agent-learnpath:
 from __future__ import annotations
 
 import asyncio
+import time
 import json
 import logging
 import os
@@ -226,6 +227,7 @@ from stt_hallucination import (  # noqa: E402
     _STT_HALLUCINATION_PATTERNS,
     is_likely_stt_hallucination,
 )
+from noise_monitor import NoiseMonitor, poll_interval_s  # noqa: E402
 
 
 # Cost cap (2026-06-13): max chat items sent to the LLM per turn. truncate()
@@ -269,8 +271,22 @@ class _FilteredAgent(Agent):
                 if getattr(ev, "type", None) in _drop_types:
                     alts = getattr(ev, "alternatives", None) or []
                     txt = (alts[0].text if alts else "") or ""
+                    _drop = bool(txt) and is_likely_stt_hallucination(txt)
+                    # Environment-noise nudge (2026-06-20): on each FINAL, a
+                    # dropped echo OR an empty/whitespace transcript (VAD fired
+                    # but STT recognised nothing) = noise; a real utterance =
+                    # clean. The monitor's rate decides when to nudge.
+                    _mon = getattr(self, "_noise_monitor", None)
+                    if _mon is not None and getattr(ev, "type", None) == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                        try:
+                            if _drop or not txt.strip():
+                                _mon.record_noise(time.monotonic())
+                            else:
+                                _mon.record_clean(time.monotonic())
+                        except Exception:  # noqa: BLE001
+                            pass
                     # Drop static instructional-phrase echoes only.
-                    if txt and is_likely_stt_hallucination(txt):
+                    if _drop:
                         log.info("[STT] dropping hallucination at stt_node: %r", txt)
                         continue
             except Exception as e:  # noqa: BLE001
@@ -779,6 +795,51 @@ async def entrypoint(ctx: JobContext) -> None:
         ctx.add_shutdown_callback(_cancel_lang_poll)
     except Exception as e:  # noqa: BLE001
         log.warning("[LANG-SWITCH] could not register shutdown cancel: %s", e)
+
+    # ── Environment-noise nudge watcher (2026-06-20) ─────────────────
+    # Reuses the noise the agent already drops at stt_node: when recent STT
+    # traffic is dominated by garbage/empty transcripts (a noisy room), the
+    # tutor gently suggests moving somewhere quieter — at most a couple of
+    # times per session, throttled. AGENT-only, FE-impact=0. NOISE_* env-tunable.
+    _noise_monitor = NoiseMonitor()
+    agent._noise_monitor = _noise_monitor  # type: ignore[attr-defined]
+
+    async def _noise_watcher() -> None:
+        interval = poll_interval_s()
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                now = time.monotonic()
+                if _noise_monitor.should_nudge(now):
+                    log.info(
+                        "[noise] noisy environment (ratio=%.2f) → nudging learner",
+                        _noise_monitor.noise_ratio_now(now),
+                    )
+                    session.generate_reply(instructions=(
+                        "The learner's environment sounds noisy — background sound keeps "
+                        "interfering with what they say. In ONE short, warm sentence spoken "
+                        f"ONLY in {response_language}, gently suggest they move to a quieter "
+                        "spot so the session goes smoothly. Keep it light and caring, do not "
+                        "lecture, then continue naturally."
+                    ))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("[noise] watcher failed (ignored): %s", e)
+
+    _noise_task = asyncio.create_task(_noise_watcher())
+
+    async def _cancel_noise_watch() -> None:
+        _noise_task.cancel()
+        try:
+            await _noise_task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+
+    try:
+        ctx.add_shutdown_callback(_cancel_noise_watch)
+    except Exception as e:  # noqa: BLE001
+        log.warning("[noise] could not register shutdown cancel: %s", e)
 
     # ── Hook STT user transcripts → persist + first-user emit ─────────
     @session.on("user_input_transcribed")
