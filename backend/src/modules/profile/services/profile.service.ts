@@ -367,6 +367,14 @@ export class ProfileService {
       .getPremiumTrialState(userId)
       .catch(() => ({ active: false, downgraded: false }));
 
+    // Free-daily-limit (tươi, KHÔNG cache) — additive. Để FE check BẤT CỨ LÚC NÀO
+    // (vd khi bấm "Tiếp tục" trong popup review LearnPath/RolePlay) và bật popup
+    // hết-quota NGAY, KHÔNG cần gọi token-livekit để có thông tin. Mirror
+    // premiumTrial. Best-effort: lỗi → null (FE coi như chưa hết).
+    const freeDailyLimit = await this.userService
+      .getFreeDailyLimitState(userId)
+      .catch(() => null);
+
     const levelMaxScoreRange: Record<number, number> = {
       [Level.A1]: 32,
       [Level.A2]: 48,
@@ -408,6 +416,7 @@ export class ProfileService {
         },
         selected,
         premiumTrial,
+        freeDailyLimit,
       },
     };
   }

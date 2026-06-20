@@ -229,7 +229,12 @@ export class TokenLiveKitController {
       paymentStatus: profile.paymentStatus,
     });
 
-    return { token };
+    // Free-daily + premium-trial gate (mirror generate / learn-path / demo) so the
+    // FE can block RolePlay entry when the FREE daily quota is used up or the trial
+    // expired. RolePlay time DOES count toward the quota, so it must be gated too.
+    const premiumTrial = await this.userService.getPremiumTrialState(data.userId);
+    const freeDailyLimit = await this.userService.getFreeDailyLimitState(data.userId);
+    return { token, premiumTrial, freeDailyLimit };
   }
 
   @Post('generate-demo')
@@ -338,6 +343,11 @@ export class TokenLiveKitController {
       conversationId,
     });
 
-    return { token, conversationId };
+    // Free-daily + premium-trial gate (additive — mirror the other token endpoints).
+    // Does NOT touch the locked TRANSLATE agent/dispatch/bootstrap (§1.7); only adds
+    // fields to the response so the FE can gate LiveTranslate entry too.
+    const premiumTrial = await this.userService.getPremiumTrialState(user.id.toString());
+    const freeDailyLimit = await this.userService.getFreeDailyLimitState(user.id.toString());
+    return { token, conversationId, premiumTrial, freeDailyLimit };
   }
 }

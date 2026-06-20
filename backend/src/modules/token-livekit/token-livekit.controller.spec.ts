@@ -92,7 +92,9 @@ describe('TokenLiveKitController.generateTokenLiveKit — Freetalk bootstrap', (
      * bootstrapped id without doing a separate query.
      */
     const body = getHandlerBody();
-    expect(body).toMatch(/return\s*\{\s*token,\s*conversationId\s*\}/);
+    // additive-compatible: conversationId vẫn có mặt dù return thêm field
+    // (premiumTrial/freeDailyLimit gate — §1.1 cho phép thêm field).
+    expect(body).toMatch(/return\s*\{\s*token,\s*conversationId/);
   });
 
   it('controller injects FreetalkService via constructor', () => {
@@ -173,7 +175,9 @@ describe('TokenLiveKitController.generateTokenLivekitTranslate — Translate boo
 
   it('response includes conversationId (additive — iOS only decodes token)', () => {
     const body = getHandlerBody();
-    expect(body).toMatch(/return\s*\{\s*token,\s*conversationId\s*\}/);
+    // additive-compatible: conversationId vẫn có mặt dù return thêm field
+    // (premiumTrial/freeDailyLimit gate — §1.1 cho phép thêm field).
+    expect(body).toMatch(/return\s*\{\s*token,\s*conversationId/);
   });
 });
 

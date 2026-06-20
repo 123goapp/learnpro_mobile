@@ -42,12 +42,31 @@ describe('Free-daily-limit integration (source-lock)', () => {
     expect(body).toContain('freeDailyRemainingSeconds(');
   });
 
-  it('token-livekit trả freeDailyLimit ở CẢ 3 response (mirror premiumTrial) cho FE chặn', () => {
-    const occurrences = CTRL.split('getFreeDailyLimitState(data.userId)').length - 1;
-    expect(occurrences).toBe(3);
-    expect(CTRL).toContain('token, conversationId, premiumTrial, freeDailyLimit');
-    expect(CTRL).toContain('token, roomName, premiumTrial, freeDailyLimit');
-    expect(CTRL).toContain('token, premiumTrial, freeDailyLimit');
+  it('token-livekit trả freeDailyLimit ở TẤT CẢ 5 endpoint AI (2026-06-20: thêm RolePlay + LiveTranslate)', () => {
+    // 4 endpoint dùng data.userId (Freetalk/LearnPath/Demo/RolePlay); LiveTranslate
+    // dùng user.id.toString() → tổng getFreeDailyLimitState( = 5.
+    const byUserId = CTRL.split('getFreeDailyLimitState(data.userId)').length - 1;
+    expect(byUserId).toBe(4); // + RolePlay (trước 3)
+    const total = CTRL.split('getFreeDailyLimitState(').length - 1;
+    expect(total).toBe(5); // phủ HẾT 5 luồng AI
+    expect(CTRL).toContain('token, conversationId, premiumTrial, freeDailyLimit'); // Freetalk + Translate
+    expect(CTRL).toContain('token, roomName, premiumTrial, freeDailyLimit'); // LearnPath
+    expect(CTRL).toContain('token, premiumTrial, freeDailyLimit'); // Demo + RolePlay
+  });
+
+  it('updateTime build freeDailyLimit qua getFreeDailyLimitState (nhất quán override PAID/trial/lazy-reset)', () => {
+    expect(SVC).toContain('const freeDailyLimit = await this.getFreeDailyLimitState(id);');
+    // KHÔNG còn build thô từ `data` (trước: PAID/trial sau upgrade thấy limited=true cũ)
+    expect(SVC).not.toContain('limited: Boolean(data?.freeDailyLimited)');
+  });
+
+  it('profile API trả freeDailyLimit để FE check BẤT CỨ LÚC NÀO (popup ngay, không cần token)', () => {
+    const PROF = fs.readFileSync(
+      path.join(__dirname, '..', '..', 'profile', 'services', 'profile.service.ts'),
+      'utf8',
+    );
+    expect(PROF).toContain('getFreeDailyLimitState(userId)');
+    expect(PROF).toContain('freeDailyLimit,');
   });
 
   it('Entity có 4 cột free-daily (additive, default/nullable)', () => {

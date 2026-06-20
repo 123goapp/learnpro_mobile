@@ -452,23 +452,16 @@ export class UserService {
     const data = await this.userRepository.findOne({ where: { id } });
 
     await this.cacheInvalidation.invalidateUserAggregates(id);
-    const freeLimitSeconds = Number(process.env.FREE_DAILY_LIMIT_SECONDS ?? 300);
+    // Trạng thái free-daily để FE/agent đọc + chặn dùng AI khi hết quota. Dùng
+    // getFreeDailyLimitState (KHÔNG build từ `data` thô) để nhất quán override
+    // PAID/trial/lazy-reset với 3 token endpoint + profile (2026-06-20): user vừa
+    // upgrade PAID / qua mốc reset KHÔNG còn thấy limited=true cũ trong response.
+    const freeDailyLimit = await this.getFreeDailyLimitState(id);
     return {
       success: true,
       message: USER_MESSAGE.UPDATE_SUCCESS,
       data,
-      // Trạng thái free-daily để FE/agent đọc + chặn dùng AI khi hết quota.
-      freeDailyLimit: {
-        limited: Boolean(data?.freeDailyLimited),
-        limitedAt: data?.freeDailyLimitedAt ?? null,
-        usedSeconds: Number(data?.freeDailyUsedSeconds ?? 0),
-        limitSeconds: freeLimitSeconds,
-        remainingSeconds: freeDailyRemainingSeconds(
-          { usedSeconds: Number(data?.freeDailyUsedSeconds ?? 0) },
-          freeLimitSeconds,
-        ),
-        resetAt: data?.freeDailyResetAt ?? null,
-      },
+      freeDailyLimit,
     };
   }
 
