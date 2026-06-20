@@ -122,6 +122,18 @@ def test_poller_rebuilds_and_applies_new_prompt_live(agent_main_source):
     )
 
 
+def test_poller_forces_spoken_switch_to_break_inertia(agent_main_source):
+    """Bug 2026-06-20: prompt-update alone left the LLM speaking the PRIOR
+    language mid-session (conversation inertia). The poller must FORCE a spoken
+    switch ENTIRELY in the new language (session.generate_reply) to break it."""
+    poller = _func_source(agent_main_source, "_lang_poller")
+    assert "session.generate_reply(" in poller, (
+        "poller must force a spoken switch, not just update the prompt"
+    )
+    assert "switched your teaching language to" in poller
+    assert "speak ONLY in {new_lang}" in poller
+
+
 def test_helper_rebuilds_full_prompt_with_same_args(agent_main_source):
     """`_build_instructions(resp_lang)` must call build_system_prompt with the
     SAME structural args used at start, only varying response_language — so a

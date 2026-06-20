@@ -742,6 +742,22 @@ async def entrypoint(ctx: JobContext) -> None:
                     lang_holder["response_language"] = new_lang
                     new_prompt = _rebuild_system_prompt(new_lang)
                     await agent.update_instructions(new_prompt)
+                    # Updating the system prompt alone is NOT enough mid-session: the
+                    # LLM keeps speaking the PRIOR language (conversation inertia) even
+                    # though it now "knows" the new one (it can even SAY it switched
+                    # while still speaking the old language). Force the switch by making
+                    # the tutor speak a short acknowledgement ENTIRELY in the new
+                    # language — that anchors every following turn to it. Best-effort.
+                    try:
+                        session.generate_reply(instructions=(
+                            f"The learner just switched your speaking language to "
+                            f"{new_lang}. From now on speak ONLY in {new_lang}. Say one "
+                            f"short, warm line in {new_lang} acknowledging the switch, "
+                            f"then keep going ONLY in {new_lang}. Do NOT use the previous "
+                            f"language at all."
+                        ))
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("[LANG-SWITCH] forced switch reply failed: %s", e)
                     log.info("[LANG-SWITCH] applied new tutor language %r", new_lang)
             except asyncio.CancelledError:
                 raise

@@ -38,8 +38,8 @@ def _tutor(**overrides):
         "introMessage": "Hi! I'm Nova.",
         "responseLanguage": "ENGLISH",
         "responseMode": "CONVERSATIONAL",
-        "responseLength": "NORMAL",
-        "feedbackStyle": "GENTLE",
+        "responseLength": "MEDIUM",
+        "feedbackStyle": "BALANCED",
     }
     base.update(overrides)
     return base
@@ -121,9 +121,9 @@ def test_a1_uses_native_language_first_in_language_rules():
         tutor=_tutor(), user=_user(cefr="A1"), memory=_memory()
     )
     assert "60% Vietnamese + 40% simple English" in p
-    # A1 closing question rule: native first then English
+    # A1 closing question rule: native first then English (language-neutral format)
     assert "ask in Vietnamese first" in p
-    assert "[Same in simple English]" in p
+    assert "[same question in simple English]" in p
 
 
 def test_b1_pushes_english_heavily():
@@ -184,9 +184,9 @@ def test_response_length_long_overrides_cefr_default():
     assert "Up to 60 words per reply" in p
 
 
-def test_response_length_normal_keeps_cefr_default():
+def test_response_length_medium_keeps_cefr_default():
     p = build_freetalk_prompt(
-        tutor=_tutor(responseLength="NORMAL"),
+        tutor=_tutor(responseLength="MEDIUM"),
         user=_user(cefr="A1"),
         memory=_memory(),
     )
@@ -194,19 +194,20 @@ def test_response_length_normal_keeps_cefr_default():
     assert "Max 45 words per reply" in p
 
 
-def test_feedback_style_direct_changes_correction_block():
+def test_feedback_style_strict_changes_correction_block():
+    """DB enum feedback_style_enum = SOFT / BALANCED / STRICT (2026-06-20)."""
     p = build_freetalk_prompt(
-        tutor=_tutor(feedbackStyle="DIRECT"),
+        tutor=_tutor(feedbackStyle="STRICT"),
         user=_user(),
         memory=_memory(),
     )
-    assert "Correction style: a touch more direct" in p
-    assert "Maximum 2 corrections per reply" in p
+    assert "Correction style: more thorough" in p
+    assert "Up to 2 corrections per reply" in p
 
 
-def test_feedback_style_gentle_is_the_default_path():
+def test_feedback_style_soft_is_very_gentle():
     p = build_freetalk_prompt(
-        tutor=_tutor(feedbackStyle="GENTLE"),
+        tutor=_tutor(feedbackStyle="SOFT"),
         user=_user(),
         memory=_memory(),
     )
@@ -397,12 +398,154 @@ def test_response_language_drives_tutor_speaking_language():
     # Session context now carries BOTH languages, distinctly labelled.
     assert "tutor_language (you SPEAK/TEACH/GREET in this): English" in p
     assert "translate English vocabulary meaning): Vietnamese" in p
-    # CEFR ratio binds to the tutor (response) language, NOT native.
-    assert "60% English + 40% simple English" in p
-    assert "ask in English first" in p
-    # Echo-method note + safety lines speak the tutor language.
+    # BUG 2026-06-20: when the tutor language IS English, the A1/A2 bilingual rules
+    # ("[lang] → same in English" / "60% English + 40% English") collapse into the
+    # SAME English sentence twice → must be replaced by single-language rules.
+    assert "60% English + 40% simple English" not in p
+    assert "ask in English first" not in p
+    assert "Speak in short, simple, clear English" in p
+    assert "say each thing ONCE" in p
+    assert "Ask it ONCE" in p
+    # Echo-method note + safety lines still speak the tutor language.
     assert "One short English note" in p
     assert "100% English, full empathy" in p
+
+
+def test_english_tutor_a2_no_duplicate_translation():
+    """Bug 2026-06-20: A2 + English tutor must NOT instruct adding an English
+    'translation in parentheses' (the user-reported repeated-identical sentence)."""
+    p = build_freetalk_prompt(
+        tutor=_tutor(), user=_user(cefr="A2", nativeLanguage="Vietnamese"),
+        memory=_memory(), response_language="English")
+    assert "add English translation in parentheses" not in p
+    assert "ask in English first" not in p
+    assert "Ask it ONCE" in p
+
+
+def test_kickoff_english_tutor_says_things_once():
+    """Bug 2026-06-20: greeting with English tutor language must not add an
+    English 'translation' (→ duplicate). It says everything once."""
+    k = build_kickoff_instructions(
+        tutor_name="Nova", cefr="A2", native_language="Vietnamese",
+        time_away_label_str="", is_first_session=True, response_language="English")
+    assert "translation in parentheses" not in k
+    assert "Say everything ONCE" in k
+
+
+def test_non_english_tutor_keeps_bilingual_ratio():
+    """The English-tutor guard must NOT touch other tutor languages: a non-English
+    tutor at A1 still binds the CEFR ratio to response_language (not native)."""
+    p = build_freetalk_prompt(
+        tutor=_tutor(), user=_user(cefr="A1", nativeLanguage="Vietnamese"),
+        memory=_memory(), response_language="Spanish")
+    assert "60% Spanish + 40% simple English" in p   # binds to response_language
+    assert "60% Vietnamese" not in p                  # NOT the learner's native
+
+
+def test_prompt_improvements_2026_06_20():
+    """Source-lock the 2026-06-20 prompt tuning (personality + naturalness)."""
+    p = build_freetalk_prompt(
+        tutor=_tutor(), user=_user(cefr="B2", nativeLanguage="Vietnamese"),
+        memory=_memory(), response_language="English")
+    # Problem 2: stronger, emotion-forward character identity.
+    assert "be UNMISTAKABLY" in p
+    assert "Feel things in real time and SHOW it" in p
+    # Issue 1: question rule softened (no more "every reply ends with a question").
+    assert "NOT on every reply" in p
+    assert "NEVER re-ask a question" in p
+    assert "Exactly 1 question per reply" not in p
+    assert "Every reply ends with the closing question" not in p
+    # Issue 3: only correct real errors, never fabricate/confirm correct English.
+    assert "ONLY correct a REAL error" in p
+    assert "Most replies have ZERO corrections" in p
+    # Issue 4 + option-menu ban + follow-the-learner.
+    assert "option-menus" in p
+    assert "FOLLOW it" in p
+
+
+# ── per-character differentiation (A) — style knobs are intentional ──────
+
+
+def test_feedback_style_balanced_is_intentional_not_gentle_fallback():
+    """DB ships feedback_style=BALANCED for every character; it must map to a
+    real, distinct style — NOT silently fall back to GENTLE (2026-06-20)."""
+    p = build_freetalk_prompt(
+        tutor=_tutor(feedbackStyle="BALANCED"),
+        user=_user(cefr="B1", nativeLanguage="Vietnamese"),
+        memory=_memory(), response_language="English")
+    assert "Correction style: balanced" in p
+    assert "Correction style: very gentle" not in p  # not the GENTLE fallback
+
+
+def test_response_length_medium_uses_cefr_default_not_override():
+    """response_length=MEDIUM is explicit (CEFR-default cap), not a SHORT/LONG
+    override and not a silent fallback."""
+    a1 = build_freetalk_prompt(tutor=_tutor(responseLength="MEDIUM"),
+        user=_user(cefr="A1"), memory=_memory(), response_language="Vietnamese")
+    b2 = build_freetalk_prompt(tutor=_tutor(responseLength="MEDIUM"),
+        user=_user(cefr="B2"), memory=_memory(), response_language="English")
+    assert "Max 45 words per reply" in a1   # A1 CEFR default
+    assert "Max 25 words per reply" in b2    # B2 CEFR default
+    assert "Be punchy" not in a1             # not SHORT
+    assert "Up to 60 words" not in a1        # not LONG
+
+
+def test_response_length_short_long_differentiate_pacing():
+    short = build_freetalk_prompt(tutor=_tutor(responseLength="SHORT"),
+        user=_user(cefr="B1"), memory=_memory(), response_language="English")
+    lng = build_freetalk_prompt(tutor=_tutor(responseLength="LONG"),
+        user=_user(cefr="B1"), memory=_memory(), response_language="English")
+    assert "Max 20 words per reply. Be punchy." in short
+    assert "Up to 60 words per reply" in lng
+
+
+def test_relational_anchor_surfaced_not_buried():
+    """A 'Like a …' personality entry becomes a prominent vibe line, and is kept
+    OUT of the comma-joined adjective list (Problem 2 / 20+ characters)."""
+    p = build_freetalk_prompt(
+        tutor=_tutor(personality=["Cute", "Fun", "like a best friend bear"]),
+        user=_user(cefr="A2"), memory=_memory(), response_language="English")
+    assert "You come across like a best friend bear" in p
+    assert "Your defining traits: Cute, Fun." in p
+
+
+def test_native_language_input_is_not_corrected():
+    """Bug 2026-06-20: agent ran the Echo Method on the learner's VIETNAMESE
+    sentence ("a more natural way is …" applied to native input + duplicated).
+    Corrections must apply ONLY to English; native-language input is never an
+    error to 'correct'."""
+    p = build_freetalk_prompt(
+        tutor=_tutor(), user=_user(cefr="A2", nativeLanguage="Vietnamese"),
+        memory=_memory(), response_language="English")
+    assert "Corrections apply ONLY to the learner's ENGLISH" in p
+    assert "When they speak in their NATIVE" in p
+    # the Echo Method numbered steps are explicitly scoped to English errors
+    assert "When there IS a genuine error (in the learner's ENGLISH)" in p
+
+
+# ── global app: no Vietnamese-centric hardcoding ────────────────────────
+
+
+def test_global_closing_examples_are_language_neutral():
+    """GLOBAL app: A1/A2 closing-question rules must NOT hardcode Vietnamese
+    examples — they use {native_language} so ANY native language works."""
+    es_a1 = build_freetalk_prompt(tutor=_tutor(), user=_user(cefr="A1", nativeLanguage="Spanish"),
+        memory=_memory(), response_language="Spanish")
+    es_a2 = build_freetalk_prompt(tutor=_tutor(), user=_user(cefr="A2", nativeLanguage="Spanish"),
+        memory=_memory(), response_language="Spanish")
+    assert "Bạn thích ăn gì" not in es_a1   # no hardcoded VN example
+    assert "Sau giờ làm" not in es_a2
+    # the rule itself is parameterised by the learner's language
+    assert "ask in Spanish first" in es_a1
+
+
+def test_global_default_native_language_is_english_not_vietnamese():
+    """GLOBAL app: with nativeLanguage unset, the gloss default is neutral
+    (English = target language), not Vietnamese."""
+    p = build_freetalk_prompt(tutor=_tutor(), user={"name": "X", "cefr": "A1"},
+        memory=_memory(), response_language="English")
+    assert "meaning): English" in p
+    assert "meaning): Vietnamese" not in p
 
 
 def test_response_language_defaults_to_native_when_unset():

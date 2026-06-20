@@ -23,10 +23,12 @@ class AgentConfig:
     #     teacher" persona). ENV `OPENAI_TTS_VOICE` overrides per
     #     deployment.
     openai_api_key: str
-    # 2026-06-16: gpt-4o → gpt-5-mini (reasoning model → temperature=1 only;
-    # agent_main bỏ temperature khi gpt-5*). ⚠️ cần cấp quyền gpt-5-mini cho project
-    # OpenAI (nếu chưa → 403 model_not_found). ⚠️ realtime voice — verify DEV.
-    openai_model: str = "gpt-5-mini"
+    # 2026-06-20: gpt-5-mini → gpt-4.1 (chat model). A/B test trên CHÍNH prompt
+    # Freetalk: chat model tự nhiên + gọn + thoại mượt (không reasoning latency) +
+    # rẻ hơn cho voice-chat thân mật personality-forward; reasoning gpt-5-mini dài
+    # dòng + sửa-lỗi kỹ-thuật-hơn + cost. agent_main GIỮ nhánh gpt-5* (reasoning_
+    # effort) forward-safe nếu set lại qua ENV; gpt-4.1 (non-gpt-5) → temperature.
+    openai_model: str = "gpt-4.1"
     openai_tts_voice: str = "nova"
 
     # Backend internal endpoint — used to fetch user/character/summary
@@ -93,7 +95,7 @@ def load_config() -> AgentConfig:
         livekit_api_key=req("LIVEKIT_API_KEY"),
         livekit_api_secret=req("LIVEKIT_API_SECRET"),
         openai_api_key=req("OPENAI_API_KEY"),
-        openai_model=os.environ.get("OPENAI_MODEL", "gpt-5-mini"),
+        openai_model=os.environ.get("OPENAI_MODEL", "gpt-4.1"),
         openai_tts_voice=os.environ.get("OPENAI_TTS_VOICE", "nova"),
         backend_base_url=os.environ.get(
             "BACKEND_BASE_URL", "http://learn-pro-backend:3000"

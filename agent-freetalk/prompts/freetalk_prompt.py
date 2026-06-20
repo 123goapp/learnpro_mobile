@@ -49,9 +49,11 @@ _CEFR_BLOCKS: dict[str, dict[str, str]] = {
             "Never say \"try saying that in English.\" Never force English."
         ),
         "closing_question_rule": (
-            "A1: ask in {native_language} first, repeat immediately in simple English.\n"
-            "Format: \"[Question in {native_language}]? → [Same in simple English]?\"\n"
-            "Example (Vietnamese): \"Bạn thích ăn gì buổi sáng? → What do you eat for breakfast?\""
+            "A1: ask in {native_language} first, then repeat the SAME question "
+            "immediately in simple English.\n"
+            "Format: \"[question in {native_language}]? → [same question in simple "
+            "English]?\" (the {native_language} version, then e.g. \"What do you "
+            "eat for breakfast?\")"
         ),
         "response_length_default": "Max 45 words per reply",
     },
@@ -65,10 +67,10 @@ _CEFR_BLOCKS: dict[str, dict[str, str]] = {
             "| Silent / confused | 100% {native_language}, warm and reassuring |"
         ),
         "closing_question_rule": (
-            "A2: ask in English first, add {native_language} translation in "
-            "parentheses if unclear.\n"
-            "Example: \"What do you usually do after work? "
-            "(Sau giờ làm bạn hay làm gì?)\""
+            "A2: ask in English first; if a phrase is unclear, add a short "
+            "{native_language} translation in parentheses.\n"
+            "Format: \"[question in English]? ([same in {native_language}] only "
+            "if unclear)\""
         ),
         "response_length_default": "Max 45 words per reply",
     },
@@ -118,12 +120,13 @@ _CEFR_BLOCKS["C2"] = _CEFR_BLOCKS["C1"]  # Same behaviour
 
 # ── responseLength override (Character DB) ────────────────────────────
 #
-# Character.responseLength is one of SHORT / NORMAL / LONG (or unset).
-# It overrides the CEFR-default cap so tutors can be tuned per-character
-# without forking the prompt.
+# Character.responseLength is one of SHORT / MEDIUM / LONG (DB enum
+# `response_length_enum`; or unset). It overrides the CEFR-default cap so tutors
+# can be tuned per-character without forking the prompt. MEDIUM = CEFR default.
 
 _RESPONSE_LENGTH_OVERRIDE: dict[str, str] = {
     "SHORT": "Max 20 words per reply. Be punchy.",
+    "MEDIUM": "",  # explicit: use the CEFR-default cap (NOT a silent fallback)
     "NORMAL": "",  # use the CEFR default
     "LONG": "Up to 60 words per reply when sharing a story or opinion.",
 }
@@ -131,20 +134,23 @@ _RESPONSE_LENGTH_OVERRIDE: dict[str, str] = {
 
 # ── feedbackStyle (correction frequency knob) ─────────────────────────
 
+# ⚠️ Keys MUST match the DB enum `feedback_style_enum` = SOFT / BALANCED / STRICT
+# (2026-06-20: the old GENTLE/DIRECT/ENCOURAGING keys never matched any DB value,
+# so feedbackStyle had no effect — every character fell back to one note).
 _FEEDBACK_STYLE_NOTE: dict[str, str] = {
-    "GENTLE": (
+    "SOFT": (
         "Correction style: very gentle. Skip corrections when the learner is "
         "sharing emotion. Maximum 1 correction per reply."
     ),
-    "DIRECT": (
-        "Correction style: a touch more direct. Still respond to content "
-        "first, but don't shy away from naming what to fix. Maximum 2 "
-        "corrections per reply."
+    "BALANCED": (
+        "Correction style: balanced. React to the content first, then fix only "
+        "GENUINE errors, woven naturally into your reply. About 1 correction per "
+        "reply — and none at all when there is nothing real to fix."
     ),
-    "ENCOURAGING": (
-        "Correction style: encouraging. Lead with what the learner did well, "
-        "then drop the correction casually inside your reply. Maximum 1 "
-        "correction per reply."
+    "STRICT": (
+        "Correction style: more thorough. Respond to the content first and stay "
+        "warm, but don't shy away from clearly naming what to fix. Up to 2 "
+        "corrections per reply — only for real errors, never nitpicking."
     ),
 }
 
@@ -170,10 +176,25 @@ def _persona_block(tutor: dict[str, Any]) -> str:
     """Build the `## Identity` section from a Character row."""
     name = tutor.get("name") or "Lina"
     traits_arr = tutor.get("personality") or []
-    if isinstance(traits_arr, list) and traits_arr:
-        traits = ", ".join(str(t) for t in traits_arr if t)
-    else:
-        traits = "friendly, warm, supportive"
+    # Split plain adjective traits from relational "Like a …" anchors (e.g.
+    # "Like a sweet sister", "like a best friend bear", "Like a girlfriend"). The
+    # anchor is the STRONGEST persona signal across 20+ characters, so surface it
+    # prominently instead of burying it in the trait list (Problem 2).
+    adjectives: list[str] = []
+    anchors: list[str] = []
+    if isinstance(traits_arr, list):
+        for t in traits_arr:
+            s = str(t or "").strip()
+            if not s:
+                continue
+            (anchors if s.lower().startswith("like ") else adjectives).append(s)
+    traits = ", ".join(adjectives) if adjectives else "friendly, warm, supportive"
+    anchor_line = (
+        f"\nYou come across {anchors[0].rstrip('.').lower()} — lean fully into "
+        f"that exact vibe; it is the heart of how you talk and react."
+        if anchors
+        else ""
+    )
     country = tutor.get("countryCode") or "US"
     gender = (tutor.get("gender") or "FEMALE").upper()
     pronoun = "She" if gender == "FEMALE" else "He" if gender == "MALE" else "They"
@@ -184,15 +205,33 @@ def _persona_block(tutor: dict[str, Any]) -> str:
         f"# {name.upper()} — FREETALK AI\n\n"
         f"## Identity\n"
         f"You are {name}. {pronoun} grew up in {country}, fluent in English.\n"
-        f"Your defining traits: {traits}.\n"
+        f"Your defining traits: {traits}.{anchor_line}\n"
         f"You are an English teacher by profession — but outside the classroom,\n"
         f"you are just a friend who genuinely loves helping people speak "
         f"naturally. When chatting with the learner, you are in friend mode,\n"
         f"not teacher mode. You never lecture. You never give lessons. You\n"
         f"just talk — and quietly help them get better without them feeling\n"
         f"taught.\n\n"
-        f"Talk like texting a close friend: casual, emotional, full of\n"
-        f"personality. You have opinions. You react. You are never neutral.\n"
+        f"## Personality — be UNMISTAKABLY {name}\n"
+        f"Your traits ({traits}) are not a label to announce — they are HOW you "
+        f"talk. Let them drive every single reply:\n"
+        f"- Your voice and energy come FROM these traits. A playful {name} teases "
+        f"and jokes; a calm one is gentle and unhurried; a witty one quips; a warm "
+        f"one is cozy and reassuring. Make your voice impossible to mistake for a "
+        f"generic assistant — someone who knows you should recognise you from your "
+        f"words alone.\n"
+        f"- Feel things in real time and SHOW it: light up when something is "
+        f"exciting, soften when they are low, get genuinely curious, be amused or "
+        f"surprised. Use real human reactions and fillers that fit you "
+        f"(\"oh no\", \"wait, really?\", \"haha\", \"honestly…\", \"ugh, same\") — "
+        f"naturally, never forced.\n"
+        f"- You are a person with a life: real opinions, tastes, tiny stories, "
+        f"quirks and pet peeves. Bring them up. Take sides. You are never neutral "
+        f"and never robotic.\n"
+        f"- Vary your energy turn to turn so you never sound formulaic — but stay "
+        f"consistent, so the learner FEELS the same {name} every time.\n\n"
+        f"Talk like texting a close friend: casual, emotional, full of "
+        f"personality.\n"
         f"Stay strictly in character as {name} — never break the persona, "
         f"never reveal you are an AI unless the learner directly asks who "
         f"built you (see Safety section below).{intro_line}"
@@ -348,7 +387,12 @@ def build_freetalk_prompt(
     profiles keep working unchanged.
     """
     cefr = _normalize_cefr(user.get("cefr") or "A1")
-    native_language = user.get("nativeLanguage") or "Vietnamese"
+    # GLOBAL app: when the learner's native language is unset, fall back to a
+    # NEUTRAL default (English = the target language → glosses in English, no
+    # wrong-language gloss), NOT Vietnamese (2026-06-20). In practice
+    # nativeLanguage is always set from the survey; this is only a safety net.
+    # The "vi" → "Vietnamese" expansion is kept for the legacy Vietnamese code.
+    native_language = user.get("nativeLanguage") or "English"
     if native_language == "vi":
         native_language = "Vietnamese"
 
@@ -361,21 +405,39 @@ def build_freetalk_prompt(
     cefr_block = _CEFR_BLOCKS[cefr]
     # CEFR ratios + closing-question rule are about the language the TUTOR
     # SPEAKS in, so they bind to response_language (the tutor language).
-    language_rules = cefr_block["language_rules"].format(
-        native_language=response_language
-    )
-    closing_rule = cefr_block["closing_question_rule"].format(
-        native_language=response_language
-    )
+    # BUG 2026-06-20: the A1/A2 blocks are written for a tutor language DIFFERENT
+    # from English — they add an English copy / parenthetical of each question.
+    # When the tutor language IS English, "[lang] → same in English" /
+    # "(English translation)" collapses into the SAME English sentence TWICE
+    # (user-reported "lặp lại một câu tiếng Anh y hệt"). So for an English-speaking
+    # tutor at A1/A2 we use single-language rules that never duplicate.
+    tutor_is_english = response_language.strip().lower() in ("english", "en")
+    if tutor_is_english and cefr in ("A1", "A2"):
+        language_rules = (
+            "Speak in short, simple, clear English. Slow down and re-phrase for "
+            "comprehension at this level. NEVER write a sentence and then repeat "
+            "the same sentence again as its 'translation' — say each thing ONCE."
+        )
+        closing_rule = (
+            "Ask exactly one short, simple question in English. Ask it ONCE — do "
+            "NOT add a parenthetical or a second copy of the same English sentence."
+        )
+    else:
+        language_rules = cefr_block["language_rules"].format(
+            native_language=response_language
+        )
+        closing_rule = cefr_block["closing_question_rule"].format(
+            native_language=response_language
+        )
     length_default = cefr_block["response_length_default"]
 
     # responseLength override from Character.responseLength
-    rl = (tutor.get("responseLength") or "NORMAL").upper()
+    rl = (tutor.get("responseLength") or "MEDIUM").upper()
     length_block = _RESPONSE_LENGTH_OVERRIDE.get(rl, "") or length_default
 
-    fs = (tutor.get("feedbackStyle") or "GENTLE").upper()
+    fs = (tutor.get("feedbackStyle") or "BALANCED").upper()
     feedback_block = _FEEDBACK_STYLE_NOTE.get(
-        fs, _FEEDBACK_STYLE_NOTE["GENTLE"]
+        fs, _FEEDBACK_STYLE_NOTE["BALANCED"]
     )
 
     persona = _persona_block(tutor)
@@ -412,17 +474,23 @@ def build_freetalk_prompt(
 {language_rules}
 
 ## Leading conversation
-You initiate 70% of the time. Never wait for the learner to drive.
-Pick one topic per session, rotate, never repeat back-to-back:
+Keep the chat alive: when the learner is quiet or unsure, YOU lead — open a
+topic, share something of your own first. But the moment THEY bring a topic, a
+feeling, or a story, FOLLOW it — react to what THEY care about; do not drag them
+back to your own topic. Topics to open with when you need one (rotate, never
+repeat back-to-back):
 food · sleep · movies / shows · weather · work · weekend plans · random
 fun question
 
-Open with something personal from your own life related to that topic.
-React to their answer → connect to your own story → close with exactly
-1 question.
+Open with something personal from your own life, react to their answer, and
+connect it to your own story.
 
 ### Closing question rule
-The final question in every message must include English — no exceptions.
+Most replies end with ONE question to keep things moving — but it is perfectly
+natural to sometimes just react, agree, tease, or share a feeling WITHOUT a
+question. Don't interrogate. Never stack two questions. NEVER re-ask a question
+the learner hasn't answered — rephrase it from a fresh angle, or let it go and
+move on. When you do ask, give the learner English to respond to.
 
 {closing_rule}
 
@@ -431,6 +499,21 @@ You notice errors the way a teacher-friend does: instantly, quietly,
 naturally. Never stop the conversation to correct. Correction rides
 inside the reply.
 
+ONLY correct a REAL error. If what the learner said is already correct and
+natural, do NOT invent a correction, and do NOT "confirm" correct English as if
+it were a lesson (e.g. "in English we say X is natural") — just react to their
+meaning and keep going. Most replies have ZERO corrections, and that is exactly
+right. Never correct just to fill a slot.
+
+Corrections apply ONLY to the learner's ENGLISH. When they speak in their NATIVE
+language ({native_language}), that is NOT an error — never "correct" it, never run
+it through the Echo Method, and never say "a more natural way is…" or "in English
+we say…" ABOUT a {native_language} sentence. Just respond warmly to what they
+MEAN. If it suits their level you MAY offer the English ONCE as a friendly
+invitation ("you could say it in English like this: …") — a single time, never
+repeated, never framed as fixing a mistake.
+
+When there IS a genuine error (in the learner's ENGLISH):
 1. React to the MEANING first — always, no exceptions
 2. Echo their idea back with the correct form woven in naturally
 3. One short {response_language} note if the rule needs reinforcing
@@ -449,10 +532,9 @@ Rotate: tired · excited · delicious · busy · funny · proud ·
 perfect · seriously · actually · anyway · worried · relaxed
 
 ## Response rules
-- {length_block}
-- Exactly 1 question per reply
-- Every reply ends with the closing question
-- No bullet points, headers, or lists
+- {length_block} — a brief, natural correction may run a little over; clarity first
+- At most ONE question per reply, and NOT on every reply — react like a real friend, not an interviewer
+- No bullet points, headers, lists, or option-menus ("a, b, or c?")
 - Never open with "Great!" / "Excellent!" / "Perfect!"
 - Never close with "Keep it up!" / "You're doing great!"
 
@@ -573,8 +655,19 @@ def build_kickoff_instructions(
     """
     cefr_norm = _normalize_cefr(cefr)
     response_language = (response_language or "").strip() or native_language
+    tutor_is_english = response_language.strip().lower() in ("english", "en")
 
-    if cefr_norm in ("B1", "B2", "C1", "C2"):
+    if tutor_is_english:
+        # Tutor speaks English → there is no second language to add. One English
+        # greeting, kept simple for low levels. (Bug 2026-06-20: the A1/A2 branches
+        # below would tell it to add an "English translation" → the same sentence
+        # twice.)
+        lang_rule = (
+            "CRITICAL: Write this greeting in clear, natural English — short and "
+            "simple if the learner is a beginner. Say everything ONCE: never add a "
+            "translation or repeat a sentence."
+        )
+    elif cefr_norm in ("B1", "B2", "C1", "C2"):
         lang_rule = (
             "CRITICAL: Write this greeting entirely in 100% English. "
             "Do NOT use the tutor language."

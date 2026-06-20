@@ -191,6 +191,17 @@ def test_live_lang_switch_poller_wired(agent_main_source):
     assert "_rebuild_system_prompt(" in agent_main_source
 
 
+def test_lang_switch_forces_spoken_switch_to_break_inertia(agent_main_source):
+    """Bug 2026-06-20: changing the tutor language mid-session updated the system
+    prompt but the LLM kept speaking the PRIOR language (it would even SAY it had
+    switched while still speaking the old one — conversation inertia). After
+    update_instructions the poller must FORCE a spoken switch ENTIRELY in the new
+    language to break the inertia."""
+    assert "switched your speaking language to" in agent_main_source
+    assert "speak ONLY in {new_lang}" in agent_main_source
+    assert "Do NOT use the previous" in agent_main_source
+
+
 def test_live_lang_switch_poller_cancelled_on_shutdown(agent_main_source):
     """The poller must be cancelled cleanly on session shutdown so it
     never leaks past a disconnect."""
@@ -205,16 +216,19 @@ def test_live_lang_switch_poller_is_best_effort(agent_main_source):
     assert "raise" in agent_main_source
 
 
-def test_llm_model_gpt5_drops_temperature(agent_main_source):
-    """2026-06-16 (model policy): FreeTalk LLM → gpt-5-mini (reasoning) chỉ nhận
-    temperature=1 → agent BỎ temperature khi model là gpt-5* (tránh 400 → câm);
-    model non-gpt-5 vẫn giữ temperature. config default + env đều gpt-5-mini."""
+def test_llm_model_is_gpt_4_1_chat(agent_main_source):
+    """2026-06-20 (model policy): FreeTalk LLM → gpt-4.1 (chat model). A/B test
+    trên CHÍNH prompt Freetalk: chat model tự nhiên/gọn/thoại-mượt/rẻ hơn cho
+    voice-chat thân mật so với reasoning gpt-5-mini. config default + env = gpt-4.1
+    (gpt-4.1 → temperature 0.7). agent_main GIỮ nhánh gpt-5* (reasoning_effort)
+    forward-safe nếu ai đó set lại OPENAI_MODEL về 1 model gpt-5."""
     cfg = open(
         os.path.join(os.path.dirname(__file__), "..", "config.py"), encoding="utf-8"
     ).read()
-    assert 'openai_model: str = "gpt-5-mini"' in cfg
-    assert 'os.environ.get("OPENAI_MODEL", "gpt-5-mini")' in cfg
-    assert 'cfg.openai_model.startswith("gpt-5")' in agent_main_source
+    assert 'openai_model: str = "gpt-4.1"' in cfg
+    assert 'os.environ.get("OPENAI_MODEL", "gpt-4.1")' in cfg
+    # non-gpt-5 model (gpt-4.1) → giữ temperature
     assert '"temperature": 0.7' in agent_main_source
-    # gpt-5 reasoning model → reasoning_effort=minimal cắt latency thoại (4s→1.1s)
+    # gpt-5* branch RETAINED forward-safe (reasoning_effort=minimal cắt latency)
+    assert 'cfg.openai_model.startswith("gpt-5")' in agent_main_source
     assert '"reasoning_effort": "minimal"' in agent_main_source
