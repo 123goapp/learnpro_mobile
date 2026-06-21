@@ -59,7 +59,7 @@ export class AzurePronunciationController {
   @ApiOperation({ summary: 'Assess pronunciation using Azure (raw result)' })
   @ApiConsumes('multipart/form-data')
   @ApiResponse({ status: 200, type: ApiResponseDto })
-  @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage }))
+  @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage, limits: { fileSize: 15 * 1024 * 1024 } })) // P4: giới hạn 15MB audio
   async assess(@UploadedFile() file: Express.Multer.File, @Body() body: AssessPronunciationDto) {
     if (!file) {
       throw new BadRequestException('Audio file is required');

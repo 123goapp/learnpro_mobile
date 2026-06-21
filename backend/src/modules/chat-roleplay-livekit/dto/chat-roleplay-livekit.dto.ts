@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsArray, IsBoolean, IsNumber, IsOptional, IsString } from 'class-validator';
+import { IsArray, IsBoolean, IsNumber, IsOptional, IsString, MaxLength } from 'class-validator';
 
 export class CheckAndImproveDto {
   @ApiProperty({ example: 1 })
@@ -15,10 +15,12 @@ export class CheckAndImproveDto {
 
   @ApiProperty({ example: 'Hello! What is your name?' })
   @IsString()
+  @MaxLength(4000) // P4: chống bơm prompt khổng lồ vào OpenAI (cost-amplification)
   aiResponse: string;
 
   @ApiProperty({ example: 'My name are Linh' })
   @IsString()
+  @MaxLength(4000) // P4: chống bơm prompt khổng lồ vào OpenAI (cost-amplification)
   userResponse: string;
 }
 
@@ -35,10 +37,12 @@ export class ImproveDto {
 
   @ApiProperty({ example: 'Hello! What is your name?' })
   @IsString()
+  @MaxLength(4000) // P4: chống bơm prompt khổng lồ vào OpenAI (cost-amplification)
   aiResponse: string;
 
   @ApiProperty({ example: 'My name are Linh' })
   @IsString()
+  @MaxLength(4000) // P4: chống bơm prompt khổng lồ vào OpenAI (cost-amplification)
   userResponse: string;
 
   @ApiProperty({ example: 1 })
@@ -60,6 +64,7 @@ export class HintDto {
 
   @ApiProperty({ example: 'Hello! What is your name?' })
   @IsString()
+  @MaxLength(4000) // P4: chống bơm prompt khổng lồ vào OpenAI (cost-amplification)
   aiResponse: string;
 }
 
@@ -71,6 +76,7 @@ export class CheckTaskDto {
 
   @ApiProperty({ example: 'Hello, my name is Linh' })
   @IsString()
+  @MaxLength(4000) // P4: chống bơm prompt khổng lồ vào OpenAI (cost-amplification)
   userResponse: string;
 }
 
@@ -82,6 +88,7 @@ export class CharacterReplyDto {
 
   @ApiProperty({ example: 'Hello, my name is Linh' })
   @IsString()
+  @MaxLength(4000) // P4: chống bơm prompt khổng lồ vào OpenAI (cost-amplification)
   userResponse: string;
 }
 

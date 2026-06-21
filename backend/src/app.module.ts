@@ -18,7 +18,8 @@ import { TokenLiveKitModule } from '@modules/token-livekit/token-livekit.module'
 import { TokenUsageModule } from '@modules/token-usage/token-usage.module';
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { APP_GUARD } from '@nestjs/core';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
+import { SessionRevocationInterceptor } from './common/interceptors/session-revocation.interceptor';
 import { JwtModule } from '@nestjs/jwt';
 import { ScheduleModule } from '@nestjs/schedule';
 import { EventEmitterModule } from '@nestjs/event-emitter';
@@ -134,6 +135,11 @@ import { AgentContextModule } from '@modules/agent-context/agent-context.module'
     {
       provide: APP_GUARD,
       useClass: ThrottlerGuard,
+    },
+    // Mục 4b 2026-06-21: session-revocation (SHADOW mặc định) — revoke access token qua session Redis.
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: SessionRevocationInterceptor,
     },
   ],
 })

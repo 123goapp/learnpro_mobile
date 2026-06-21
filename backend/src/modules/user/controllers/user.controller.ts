@@ -97,7 +97,7 @@ export class UserController {
   @UseGuards(SelfUserGuard)
   @ApiOperation({ summary: 'Update avatar user' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
-  @UseInterceptors(FileInterceptor('avatar'))
+  @UseInterceptors(FileInterceptor('avatar', { limits: { fileSize: 5 * 1024 * 1024 } })) // P4: giới hạn 5MB avatar
   @ApiConsumes('multipart/form-data')
   @ApiBody({
     schema: {

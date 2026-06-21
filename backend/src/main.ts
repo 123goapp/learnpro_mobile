@@ -113,7 +113,8 @@ async function bootstrap() {
   });
 
   // Log CORS config để debug (tùy chọn)
-  app.use(express.json({ limit: '10mb' }));
+  // P4 2026-06-21: hạ 10mb→1mb (request JSON thường <50kb; prompt đã @MaxLength) — chống cost-amplification.
+  app.use(express.json({ limit: '1mb' }));
 
   //Nếu server/tường lửa/nginx đóng kết nối sau mỗi request, mỗi request phải re-open TCP và TLS:
   app.use((req, res, next) => {

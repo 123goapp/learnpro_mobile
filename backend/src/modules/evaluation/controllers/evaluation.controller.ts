@@ -96,7 +96,7 @@ export class EvaluationController {
     },
   })
   @ApiResponse({ status: 200, type: ApiResponseDto })
-  @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage }))
+  @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage, limits: { fileSize: 15 * 1024 * 1024 } }))
   assessSpeak(
     @UploadedFile() file: Express.Multer.File,
     @Body() body: SpeakEvaluationDto,
@@ -160,7 +160,7 @@ export class EvaluationController {
     },
   })
   @ApiResponse({ status: 200, type: ApiResponseDto })
-  @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage }))
+  @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage, limits: { fileSize: 15 * 1024 * 1024 } }))
   assessRoleplay(
     @UploadedFile() file: Express.Multer.File,
     @Body() body: RoleplayEvaluationDto,
@@ -185,7 +185,7 @@ export class EvaluationController {
     },
   })
   @ApiResponse({ status: 200, type: ApiResponseDto })
-  @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage }))
+  @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage, limits: { fileSize: 15 * 1024 * 1024 } }))
   assessDemo(
     @UploadedFile() file: Express.Multer.File,
     @Body() body: DemoEvaluationDto,
@@ -213,7 +213,7 @@ export class EvaluationController {
   //   },
   // })
   // @ApiResponse({ status: 200, type: ApiResponseDto })
-  // @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage }))
+  // @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage, limits: { fileSize: 15 * 1024 * 1024 } }))
   // assessSpeakFolder(
   //   @UploadedFile() file: Express.Multer.File,
   //   @Body() body: SpeakEvaluationFolderDto,
