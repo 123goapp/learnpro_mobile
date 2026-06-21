@@ -15,6 +15,8 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Profile } from '@modules/profile/entities/profile.entity';
 import { AuthGuard } from 'src/common/guards/auth.guard';
+import { SelfUserGuard } from 'src/common/guards/self-user.guard';
+import { FreeUsageGuard } from 'src/common/guards/free-usage.guard';
 import { LivekitDTO, TokenLivekitTranslate } from './dto/token-livekit.dto';
 
 /**
@@ -65,7 +67,12 @@ function buildDefaultTranslateName(now: Date = new Date()): string {
 
 @Controller('token-livekit')
 @ApiBearerAuth()
-@UseGuards(AuthGuard)
+// Bảo mật 2026-06-21 (P1 — chặn trộm usage AI):
+//  - SelfUserGuard: `data.userId` (body) PHẢI khớp `req.user.sub` → chặn IDOR mint token
+//    + dispatch agent voice HỘ user khác (trước đây chỉ AuthGuard nên đổi userId là mint hộ).
+//  - FreeUsageGuard: user FREE hết hạn mức ngày → 403 TRƯỚC khi mint (server là nguồn-sự-thật,
+//    không còn để FE tự chặn). 5 route đều tiêu quota nên gác chung ở class-level.
+@UseGuards(AuthGuard, SelfUserGuard, FreeUsageGuard)
 @ApiTags('Token LiveKit')
 export class TokenLiveKitController {
   constructor(

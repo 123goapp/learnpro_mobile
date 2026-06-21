@@ -53,6 +53,38 @@ describe('SelfUserGuard (IDOR ownership)', () => {
   });
 });
 
+describe('SelfUserGuard — userId ở body/query (token-livekit, endpoint AI) [2026-06-21]', () => {
+  const guard = new SelfUserGuard();
+  const UID = 'fd0819fa-ecfb-41ab-9b33-8bc9f64692ca';
+  const OTHER = 'a24f031f-2b34-4430-9336-77ca0a3f6520';
+  const ctxBQ = (user: unknown, body?: unknown, query?: unknown): ExecutionContext =>
+    ({
+      switchToHttp: () => ({ getRequest: () => ({ user, params: {}, body, query }) }),
+    }) as unknown as ExecutionContext;
+
+  it('cho qua khi sub === body.userId (FE gửi đúng userId của mình)', () => {
+    expect(guard.canActivate(ctxBQ({ sub: UID }, { userId: UID }))).toBe(true);
+  });
+
+  it('CHẶN khi sub !== body.userId (mint token / thao tác HỘ người khác) → Forbidden', () => {
+    expect(() => guard.canActivate(ctxBQ({ sub: UID }, { userId: OTHER }))).toThrow(ForbiddenException);
+  });
+
+  it('cho qua khi sub === query.userId', () => {
+    expect(guard.canActivate(ctxBQ({ sub: UID }, undefined, { userId: UID }))).toBe(true);
+  });
+
+  it('CHẶN khi sub !== query.userId → Forbidden', () => {
+    expect(() => guard.canActivate(ctxBQ({ sub: UID }, undefined, { userId: OTHER }))).toThrow(
+      ForbiddenException,
+    );
+  });
+
+  it('admin (keyadmin) bypass dù body.userId lệch', () => {
+    expect(guard.canActivate(ctxBQ({ role: 'admin' }, { userId: OTHER }))).toBe(true);
+  });
+});
+
 describe('SelfUserGuard wiring trên UserController (source-lock)', () => {
   const CTRL = fs.readFileSync(
     path.join(__dirname, '..', '..', 'modules', 'user', 'controllers', 'user.controller.ts'),
