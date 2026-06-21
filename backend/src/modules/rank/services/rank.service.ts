@@ -130,6 +130,38 @@ export class RankService {
       return this.computeLiveRankInfo(userId);
     }
 
+    // Top-3 podium với điểm LIVE, đã sort theo điểm live (bug 2026-06-21 follow-up):
+    // nếu user nằm trong top-3, podium phải hiện điểm live (= Home/own-row) VÀ đúng
+    // thứ tự. Việc CHỌN ra top-3 vẫn theo snapshot (định kỳ).
+    const topRankers = await this.getTopRankers(3, latest.cefrLevel, latest.createdAt);
+
+    // 2026-06-14: name + avatar của chính user (hàng "vị trí của bạn"). + 2026-06-21:
+    // điểm own-row LIVE = `getEvaluationSnapshot(userId, level).totalScoreCurrent`
+    // (= ĐÚNG hàm Home → Process khớp Home TỨC THÌ), thay `latest.score` snapshot —
+    // triệu chứng: vừa học xong điểm Home tăng nhưng leaderboard đứng yên tới cron
+    // `snapshotDailyRank` kế (lag ~1h), refetch/đổi màn cũng trả snapshot.
+    const selfProfile = await this.profileRepo.findOne({
+      where: { userId },
+      select: ['userId', 'name', 'level'],
+    });
+    const selfAvatar = (await this.resolveAvatarMap([userId])).get(userId) ?? null;
+    let selfScore = latest.score ?? 0;
+    if (selfProfile?.level) {
+      const liveSnapshot = (await this.evaluationService
+        .getEvaluationSnapshot(userId, selfProfile.level)
+        .catch(() => null)) as { totalScoreCurrent?: number } | null;
+      if (liveSnapshot && liveSnapshot.totalScoreCurrent != null) {
+        selfScore = Math.round(Number(liveSnapshot.totalScoreCurrent));
+      }
+    }
+
+    // Position: nếu user nằm trong top-3 (đã sort theo điểm LIVE) → lấy vị trí đó để
+    // own-row KHỚP podium; nếu không → giữ vị trí snapshot (xếp hạng định kỳ). User
+    // ngoài top-3 (đa số) KHÔNG đổi: position = latest.rankPosition như cũ.
+    const selfInTop = topRankers.find((t) => t.userId === userId);
+    const position = selfInTop ? selfInTop.position : latest.rankPosition;
+
+    // deltaRank so với snapshot 7 ngày trước, đo theo vị trí (live) hiện tại.
     const sevenDaysAgo = moment.utc(latest.createdAt).subtract(7, 'days').toDate();
     const prev = await this.rankRepo
       .createQueryBuilder('r')
@@ -137,43 +169,39 @@ export class RankService {
       .andWhere('r.createdAt <= :ts', { ts: sevenDaysAgo })
       .orderBy('r.createdAt', 'DESC')
       .getOne();
-
-    const deltaRank = prev && prev.rankPosition ? prev.rankPosition - latest.rankPosition : null;
+    const deltaRank = prev && prev.rankPosition ? prev.rankPosition - position : null;
 
     const percentile =
       latest.totalUsers > 0
-        ? Math.max(0, Math.min(1, 1 - (latest.rankPosition - 1) / latest.totalUsers))
+        ? Math.max(0, Math.min(1, 1 - (position - 1) / latest.totalUsers))
         : 0;
 
-    const next = await this.rankRepo.findOne({
-      where: {
-        cefrLevel: latest.cefrLevel,
-        createdAt: latest.createdAt,
-        rankPosition: latest.rankPosition - 1,
-      },
-      order: { createdAt: 'DESC' },
-    });
-
-    const nextMilestoneScore = next?.score ?? null;
-
-    const topRankers = await this.getTopRankers(3, latest.cefrLevel, latest.createdAt);
-
-    // 2026-06-14: trả name + avatar của chính user (hàng "vị trí của bạn") để FE
-    // hiển thị mà không phải tự ghép từ session. Additive, FE-impact=0.
-    const selfProfile = await this.profileRepo.findOne({
-      where: { userId },
-      select: ['userId', 'name'],
-    });
-    const selfAvatar = (await this.resolveAvatarMap([userId])).get(userId) ?? null;
+    // Mốc kế = điểm LIVE của hạng ngay trên. Trong top-3 lấy từ podium đã sort;
+    // ngoài top-3 lấy snapshot của user liền trên (như cũ).
+    let nextMilestoneScore: number | null = null;
+    if (selfInTop) {
+      const above = topRankers.find((t) => t.position === position - 1);
+      nextMilestoneScore = above ? above.score : null;
+    } else {
+      const next = await this.rankRepo.findOne({
+        where: {
+          cefrLevel: latest.cefrLevel,
+          createdAt: latest.createdAt,
+          rankPosition: latest.rankPosition - 1,
+        },
+        order: { createdAt: 'DESC' },
+      });
+      nextMilestoneScore = next?.score ?? null;
+    }
 
     return {
       userId,
       name: selfProfile?.name ?? null,
       avatar: selfAvatar,
       cefrLevel: latest.cefrLevel,
-      position: latest.rankPosition,
+      position,
       totalUsers: latest.totalUsers,
-      score: latest.score ?? 0,
+      score: selfScore,
       deltaRank,
       percentile,
       nextMilestoneScore,
@@ -286,16 +314,35 @@ export class RankService {
     // Resolve avatar từ users.avatar_url theo userId (additive, FE-impact=0).
     const avatarMap = await this.resolveAvatarMap(userIds);
 
-    return rows.map((r) => ({
-      userId: r.userId,
-      name: nameMap.get(r.userId) ?? null,
-      avatar: avatarMap.get(r.userId) ?? null,
-      cefrLevel: r.cefrLevel,
-      position: r.rankPosition,
-      totalUsers: r.totalUsers,
-      score: r.score ?? 0,
-      snapshotAt: r.createdAt,
-    }));
+    // Bug 2026-06-21 (follow-up — user trong top-3): điểm trên podium cũng phải
+    // LIVE (= Home / điểm own-row), KHÔNG phải snapshot — nếu không, user vừa học
+    // xong sẽ thấy điểm own-row (live) ≠ điểm podium (snapshot) của chính mình. Tính
+    // live cho ≤3 user (rẻ) rồi SORT theo điểm live + đánh lại vị trí 1..N (podium
+    // đúng thứ tự). Việc CHỌN RA top-3 vẫn theo snapshot (xếp hạng định kỳ — không
+    // tính live toàn level-group). `position` của getRankInfo cũng lấy theo đây khi
+    // user nằm trong top-3 → own-row khớp podium.
+    const withLive = await Promise.all(
+      rows.map(async (r) => {
+        const live = (await this.evaluationService
+          .getEvaluationSnapshot(r.userId, cefrLevel as Level)
+          .catch(() => null)) as { totalScoreCurrent?: number } | null;
+        const score =
+          live && live.totalScoreCurrent != null
+            ? Math.round(Number(live.totalScoreCurrent))
+            : r.score ?? 0;
+        return {
+          userId: r.userId,
+          name: nameMap.get(r.userId) ?? null,
+          avatar: avatarMap.get(r.userId) ?? null,
+          cefrLevel: r.cefrLevel,
+          totalUsers: r.totalUsers,
+          score,
+          snapshotAt: r.createdAt,
+        };
+      }),
+    );
+    withLive.sort((a, b) => b.score - a.score);
+    return withLive.map((t, i) => ({ ...t, position: i + 1 }));
   }
 
   /** Map userId → avatar URL (users.avatar_url). Best-effort; null khi thiếu. */

@@ -21,8 +21,22 @@ function buildService(opts: {
   // điểm PER-LEVEL theo userId (= getEvaluationSnapshot(userId, level).totalScoreCurrent)
   scores: Record<string, number>;
   names?: Record<string, string>;
+  // các row snapshot top-3 mà getTopRankers fetch (rankQb.getMany).
+  topRows?: any[];
 }) {
-  const rankRepo: any = { findOne: jest.fn().mockResolvedValue(opts.snapshot) };
+  const rankQb: any = {
+    where: jest.fn().mockReturnThis(),
+    andWhere: jest.fn().mockReturnThis(),
+    orderBy: jest.fn().mockReturnThis(),
+    addOrderBy: jest.fn().mockReturnThis(),
+    limit: jest.fn().mockReturnThis(),
+    getOne: jest.fn().mockResolvedValue(null),
+    getMany: jest.fn().mockResolvedValue(opts.topRows ?? []),
+  };
+  const rankRepo: any = {
+    findOne: jest.fn().mockResolvedValue(opts.snapshot),
+    createQueryBuilder: jest.fn(() => rankQb),
+  };
   const userEvalRepo: any = { find: jest.fn().mockResolvedValue([]) };
   const profileRepo: any = {
     // computeCurrentScores gọi find KHÔNG where (lấy level); computeLiveRankInfo
@@ -83,6 +97,59 @@ describe('RankService — live-fallback + group theo profile.level + điểm per
     expect(res.topRankers).toHaveLength(2);
     expect(res.topRankers[0].userId).toBe('u-top');
     expect(res.topRankers[0].score).toBe(80);
+  });
+
+  it('2026-06-21: CÓ snapshot cũ → điểm own-row trả LIVE (getEvaluationSnapshot=Home), KHÔNG latest.score', async () => {
+    // Triệu chứng: vừa học xong điểm Home tăng nhưng leaderboard đứng yên tới cron kế.
+    // Gốc: getRankInfo trả latest.score (snapshot hàng giờ). Fix: own-row = live.
+    const svc = buildService({
+      snapshot: {
+        userId: 'u-x',
+        cefrLevel: 1,
+        rankPosition: 5,
+        totalUsers: 30,
+        score: 51, // snapshot CŨ (lúc cron 04:05)
+        createdAt: new Date('2026-06-21T04:05:00Z'),
+      },
+      levelProfiles: [{ userId: 'u-x', level: 1 }],
+      scores: { 'u-x': 74 }, // live per-level (= Home) sau khi học = 74 > snapshot 51
+      names: { 'u-x': 'Vinh Anh' },
+    });
+
+    const res: any = await svc.getRankInfo('u-x');
+    expect(res.score).toBe(74); // LIVE (= Home), KHÔNG 51 (snapshot cũ)
+    expect(res.position).toBe(5); // vị trí GIỮ theo snapshot (xếp hạng định kỳ)
+    expect(res.snapshotAt).toEqual(new Date('2026-06-21T04:05:00Z'));
+  });
+
+  it('2026-06-21 follow-up: user TRONG top-3 → podium điểm LIVE + sort lại + position own-row khớp podium', async () => {
+    const at = new Date('2026-06-21T04:05:00Z');
+    const svc = buildService({
+      snapshot: { userId: 'u-x', cefrLevel: 1, rankPosition: 2, totalUsers: 30, score: 50, createdAt: at },
+      // snapshot top-3 (cron): u-top #1 (88), u-x #2 (50). getTopRankers fetch các row này.
+      topRows: [
+        { userId: 'u-top', cefrLevel: 1, rankPosition: 1, totalUsers: 30, score: 88, createdAt: at },
+        { userId: 'u-x', cefrLevel: 1, rankPosition: 2, totalUsers: 30, score: 50, createdAt: at },
+      ],
+      levelProfiles: [
+        { userId: 'u-x', level: 1 },
+        { userId: 'u-top', level: 1 },
+      ],
+      // u-x vừa học → điểm live 95 > u-top 88 (snapshot u-x mới 50).
+      scores: { 'u-x': 95, 'u-top': 88 },
+      names: { 'u-x': 'Vinh Anh', 'u-top': 'TopA1' },
+    });
+
+    const res: any = await svc.getRankInfo('u-x');
+    expect(res.score).toBe(95); // own-row LIVE
+    // podium: điểm LIVE + SORT lại → u-x (95) lên #1, u-top (88) #2 (KHÔNG còn snapshot 50)
+    expect(res.topRankers[0].userId).toBe('u-x');
+    expect(res.topRankers[0].score).toBe(95);
+    expect(res.topRankers[0].position).toBe(1);
+    expect(res.topRankers[1].userId).toBe('u-top');
+    expect(res.topRankers[1].score).toBe(88);
+    // own-row position KHỚP podium (#1, KHÔNG phải snapshot #2)
+    expect(res.position).toBe(1);
   });
 
   it('Case 3: new user (chưa có điểm, score 0) vẫn vào nhóm profile.level + thấy user cùng level', async () => {
