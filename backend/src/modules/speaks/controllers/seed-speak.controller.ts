@@ -2,12 +2,13 @@ import { Body, Controller, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { responseSuccess } from '@share/utils/response-schema';
 import { AuthGuard } from 'src/common/guards/auth.guard';
+import { AdminGuard } from 'src/common/guards/admin.guard';
 import { ImportSpeakJsonDto } from '../dto/seed-speak.dto';
 import { SeedSpeakService } from '../services/seed-speak.service';
 
 @Controller('speak/seed')
 @ApiBearerAuth()
-@UseGuards(AuthGuard)
+@UseGuards(AuthGuard, AdminGuard) // P2c: admin-only (import = replace ALL speak data)
 @ApiTags('Seed Speak')
 export class SeedSpeakController {
   constructor(private readonly seedSpeakService: SeedSpeakService) {}

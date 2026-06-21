@@ -1,13 +1,14 @@
 import { Body, Controller, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from 'src/common/guards/auth.guard';
+import { AdminGuard } from 'src/common/guards/admin.guard';
 import { responseSuccess } from '@share/utils/response-schema';
 import { ImportCharacterCsvDto, ImportCharacterJsonDto } from '../dtos/seed-character.dto';
 import { SeedCharacterService } from '../services/seed-character.service';
 
 @Controller('characters/seed')
 @ApiBearerAuth()
-@UseGuards(AuthGuard)
+@UseGuards(AuthGuard, AdminGuard) // P2c: admin-only (import = replace ALL character data)
 @ApiTags('Seed Character')
 export class SeedCharacterController {
   constructor(private readonly seedCharacterService: SeedCharacterService) {}

@@ -28,6 +28,7 @@ import { ApiResponseDto } from 'src/common/dto/api-response.dto';
 import { PaginatedResponseDto } from 'src/common/dto/paginated-response.dto';
 import { AuthGuard } from 'src/common/guards/auth.guard';
 import { SelfUserBodyGuard } from 'src/common/guards/self-user-body.guard';
+import { assertSelfOrThrow } from 'src/common/guards/self-user.util';
 import { DemoEvaluationDto } from '../dtos/demo-evaluation.dto';
 import { LearningEvaluationDto } from '../dtos/learning-evaluation.dto';
 import { QueryEvaluationHistoryDto } from '../dtos/query-evaluation-history.dto';
@@ -102,6 +103,8 @@ export class EvaluationController {
     @Req() req: Request,
     @Res() res: Response,
   ) {
+    // P2c: route MULTIPART — guard không đọc được body (multer chạy sau guard) → check TRONG handler.
+    assertSelfOrThrow((req as Request & { user?: { sub?: string; role?: string } }).user, body.userId);
     const wantsStream = true;
 
     if (!wantsStream) {
@@ -158,7 +161,13 @@ export class EvaluationController {
   })
   @ApiResponse({ status: 200, type: ApiResponseDto })
   @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage }))
-  assessRoleplay(@UploadedFile() file: Express.Multer.File, @Body() body: RoleplayEvaluationDto) {
+  assessRoleplay(
+    @UploadedFile() file: Express.Multer.File,
+    @Body() body: RoleplayEvaluationDto,
+    @Req() req: Request,
+  ) {
+    // P2c: route MULTIPART — check ownership trong handler (multer parse sau guard).
+    assertSelfOrThrow((req as Request & { user?: { sub?: string; role?: string } }).user, body.userId);
     return this.evaluationService.assessRoleplay(body, file);
   }
 
@@ -177,7 +186,13 @@ export class EvaluationController {
   })
   @ApiResponse({ status: 200, type: ApiResponseDto })
   @UseInterceptors(FileInterceptor('file', { storage: tempAudioStorage }))
-  assessDemo(@UploadedFile() file: Express.Multer.File, @Body() body: DemoEvaluationDto) {
+  assessDemo(
+    @UploadedFile() file: Express.Multer.File,
+    @Body() body: DemoEvaluationDto,
+    @Req() req: Request,
+  ) {
+    // P2c: route MULTIPART — check ownership trong handler (multer parse sau guard).
+    assertSelfOrThrow((req as Request & { user?: { sub?: string; role?: string } }).user, body.userId);
     return this.evaluationService.assessDemo(body, file);
   }
 

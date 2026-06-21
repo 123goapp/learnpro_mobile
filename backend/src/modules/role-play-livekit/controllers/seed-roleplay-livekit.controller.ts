@@ -2,12 +2,13 @@ import { Controller, Get, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { convertCsvToRoleplayJson } from '@share/utils/export-json.roleplay.util';
 import { AuthGuard } from 'src/common/guards/auth.guard';
+import { AdminGuard } from 'src/common/guards/admin.guard';
 import { RoleplaySeederService } from '../services/seeding-roleplay.service';
 
 @Controller('seed-roleplay-livekit')
 @ApiTags('Seed Roleplay Livekit')
 @ApiBearerAuth()
-@UseGuards(AuthGuard)
+@UseGuards(AuthGuard, AdminGuard) // P2c: admin-only (import = clear ROLEPLAY and insert)
 export class SeedRoleplayLivekitController {
   constructor(private seedingRoleplayService: RoleplaySeederService) {}
 
