@@ -27,6 +27,7 @@ import * as path from 'path';
 import { ApiResponseDto } from 'src/common/dto/api-response.dto';
 import { PaginatedResponseDto } from 'src/common/dto/paginated-response.dto';
 import { AuthGuard } from 'src/common/guards/auth.guard';
+import { SelfUserBodyGuard } from 'src/common/guards/self-user-body.guard';
 import { DemoEvaluationDto } from '../dtos/demo-evaluation.dto';
 import { LearningEvaluationDto } from '../dtos/learning-evaluation.dto';
 import { QueryEvaluationHistoryDto } from '../dtos/query-evaluation-history.dto';
@@ -72,6 +73,7 @@ export class EvaluationController {
     },
   })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserBodyGuard) // P2b: body.userId === sub (JSON body — multer-routes speak/roleplay/demo để P2c)
   assessLearning(@Body() body: LearningEvaluationDto) {
     return this.evaluationService.assessLearning(body);
   }
@@ -252,6 +254,7 @@ export class EvaluationController {
   @Get('history/summary')
   @ApiOperation({ summary: 'Get lesson evaluation summary' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserBodyGuard) // P2b: query.userId === sub
   getLessonSummary(@Query('userId') userId: string, @Query('lessonId') lessonId: string) {
     return this.evaluationHistoryService.getLessonSummary(userId, Number(lessonId));
   }

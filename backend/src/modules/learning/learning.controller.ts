@@ -21,6 +21,7 @@ import {
 import { promises as fs } from 'fs';
 import path from 'path';
 import { AuthGuard } from 'src/common/guards/auth.guard';
+import { SelfUserBodyGuard } from 'src/common/guards/self-user-body.guard';
 import { IRootLearning } from 'src/database/seeds/dto/learning-path.interfaces';
 import { IResponse, responseSuccess } from '../../share/utils/response-schema';
 import { LearningQueryDto } from './dtos/learning.dto';
@@ -142,6 +143,7 @@ export class LearningController {
     status: 200,
     description: 'Returns latest AI messages for the latest user turn if resumable.',
   })
+  @UseGuards(SelfUserBodyGuard) // P2b: query.userId === sub
   async resumeLearning(@Query() query: LearningResumeQueryDto): Promise<IResponse<unknown>> {
     const resumeState = await this.resumeService.getLearningResumeState(
       query.userId,
@@ -192,12 +194,14 @@ export class LearningController {
       },
     },
   })
+  @UseGuards(SelfUserBodyGuard) // P2b: data.userId === sub
   async hintDemo(@Body() data: HintDemoDto) {
     return responseSuccess(await this.hintService.hintDemo(data.userId, data.aiMessage));
   }
 
   @Post('hint/:id')
   @ApiOperation({ summary: 'Hint learning' })
+  @UseGuards(SelfUserBodyGuard) // P2b: query.userId === sub (chặn hint AI hộ người khác)
   async hint(@Param('id') lessonId: number, @Query('userId') userId: string) {
     return responseSuccess(await this.hintService.hintLearning(userId, lessonId));
   }

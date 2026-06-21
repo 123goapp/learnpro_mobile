@@ -71,3 +71,28 @@ describe('P2a IDOR wiring (source-lock)', () => {
     expect(src).toContain('new OwnershipShadowInterceptor()');
   });
 });
+
+describe('P2b IDOR wiring (source-lock)', () => {
+  const m = (...p: string[]) => read('..', '..', 'modules', ...p);
+  it('chat-roleplay-livekit: 7 route userId có SelfUserBodyGuard', () => {
+    const src = m('chat-roleplay-livekit', 'controllers', 'chat-roleplay-livekit.controller.ts');
+    expect((src.match(/@UseGuards\(SelfUserBodyGuard\)/g) || []).length).toBe(7);
+  });
+  it('payment: class-level AuthGuard + SelfUserGuard (:userId)', () => {
+    expect(m('payment', 'controllers', 'payment.controller.ts')).toMatch(
+      /@UseGuards\(AuthGuard,\s*SelfUserGuard\)/,
+    );
+  });
+  it('learning: 3 route userId có SelfUserBodyGuard (resume/demo/hint)', () => {
+    expect((m('learning', 'learning.controller.ts').match(/@UseGuards\(SelfUserBodyGuard\)/g) || []).length).toBe(3);
+  });
+  it('evaluation: 2 route JSON có SelfUserBodyGuard (KHÔNG gắn multipart speak/roleplay/demo)', () => {
+    const src = m('evaluation', 'controllers', 'evaluation.controller.ts');
+    expect((src.match(/@UseGuards\(SelfUserBodyGuard\)/g) || []).length).toBe(2);
+    // multipart routes (FileInterceptor) KHÔNG được gắn (multer chạy sau guard → body chưa parse)
+    expect(src).toContain("FileInterceptor('file'");
+  });
+  it('folder: 3 route userId-required có SelfUserBodyGuard', () => {
+    expect((m('folder', 'controllers', 'folder.controller.ts').match(/@UseGuards\(SelfUserBodyGuard\)/g) || []).length).toBe(3);
+  });
+});

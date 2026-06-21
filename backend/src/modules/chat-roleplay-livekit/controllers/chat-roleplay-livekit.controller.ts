@@ -33,6 +33,7 @@ import {
 import { ChatRoleplayLivekitService } from '../services/chat-roleplay-livekit.service';
 import { PromptRoleplayLivekitService } from '../services/prompt-roleplay-livekit.service';
 import { AuthGuard } from 'src/common/guards/auth.guard';
+import { SelfUserBodyGuard } from 'src/common/guards/self-user-body.guard';
 import { CoinService } from '@modules/coin/services/coin.service';
 import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
 
@@ -60,6 +61,7 @@ export class ChatRoleplayLivekitController {
     description: 'Returns true or false',
     schema: { example: { result: true } },
   })
+  @UseGuards(SelfUserBodyGuard) // P2b: body.userId === sub
   async checkImprove(@Body() body: CheckAndImproveDto) {
     return await this.promptService.buildPromptCheckImprove(
       body.userId,
@@ -85,6 +87,7 @@ export class ChatRoleplayLivekitController {
       },
     },
   })
+  @UseGuards(SelfUserBodyGuard) // P2b: body.userId === sub
   async improve(@Body() body: ImproveDto) {
     return await this.promptService.buildPromptImprove(
       body.userId,
@@ -276,6 +279,7 @@ export class ChatRoleplayLivekitController {
   @ApiOperation({ summary: 'Mark tasks as done in a lesson' })
   @ApiBody({ type: SaveTaskDoneDto })
   @ApiOkResponse({ description: 'Tasks saved successfully' })
+  @UseGuards(SelfUserBodyGuard) // P2b: data.userId === sub
   async saveTaskDoneInLesson(@Body() data: SaveTaskDoneDto) {
     return await this.chatRoleplayLivekitService.saveTaskDoneInLesson(
       data.lessonId,
@@ -288,6 +292,7 @@ export class ChatRoleplayLivekitController {
   @ApiOperation({ summary: 'Save lesson progress messages' })
   @ApiBody({ type: SaveProgressLessonDto })
   @ApiOkResponse({ description: 'Progress saved successfully' })
+  @UseGuards(SelfUserBodyGuard) // P2b: data.userId === sub
   async saveProgressLesson(@Body() data: SaveProgressLessonDto) {
     return await this.chatRoleplayLivekitService.saveProgressLesson(
       data.lessonId,
@@ -301,6 +306,7 @@ export class ChatRoleplayLivekitController {
   @Get('history')
   @ApiOperation({ summary: 'Get roleplay history by userId' })
   @ApiOkResponse({ description: 'History list with pagination' })
+  @UseGuards(SelfUserBodyGuard) // P2b: query.userId === sub
   async getHistory(@Query() query: GetHistoryDto) {
     return await this.chatRoleplayLivekitService.getHistory(
       query.userId,
@@ -313,6 +319,7 @@ export class ChatRoleplayLivekitController {
   @Get('progress')
   @ApiOperation({ summary: 'Get progress by userId and lessonId' })
   @ApiOkResponse({ description: 'Progress list with pagination' })
+  @UseGuards(SelfUserBodyGuard) // P2b: query.userId === sub
   async getProgress(@Query() query: GetProgressDto) {
     return await this.chatRoleplayLivekitService.getProgress(
       query.userId,
@@ -325,6 +332,7 @@ export class ChatRoleplayLivekitController {
   @Post('/reset')
   @ApiOperation({ summary: 'Reset progress Learning Roleplay with UserId and LessonId' })
   @ApiOkResponse({ description: 'Reset progress success' })
+  @UseGuards(SelfUserBodyGuard) // P2b: query.userId === sub (chặn reset roleplay người khác)
   async resetProgress(@Query() query: ResetProgressDTO) {
     const result = await this.chatRoleplayLivekitService.resetProgress(
       query.userId,

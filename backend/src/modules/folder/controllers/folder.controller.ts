@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '../../../common/guards/auth.guard';
+import { SelfUserBodyGuard } from '../../../common/guards/self-user-body.guard';
 import { FolderService } from '../services/folder.service';
 import { CreateFolderDto } from '../dtos/create-folder.dto';
 import { UpdateFolderDto } from '../dtos/update-folder.dto';
@@ -26,6 +27,7 @@ export class FolderController {
   constructor(private readonly folderService: FolderService) {}
 
   @Post()
+  @UseGuards(SelfUserBodyGuard) // P2b: body.userId === sub
   @ApiOperation({ summary: 'Create folder' })
   @ApiResponse({ status: 201 })
   create(@Body() payload: CreateFolderDto) {
@@ -61,6 +63,7 @@ export class FolderController {
   }
 
   @Post(':id/items')
+  @UseGuards(SelfUserBodyGuard) // P2b: query.userId === sub
   @ApiOperation({ summary: 'Add item to folder' })
   @ApiBody({ type: AddFolderItemEntryDto, isArray: true })
   @ApiResponse({ status: 200 })
@@ -86,6 +89,7 @@ export class FolderController {
   }
 
   @Delete(':id/items/:itemId')
+  @UseGuards(SelfUserBodyGuard) // P2b: query.userId === sub
   @ApiOperation({ summary: 'delete item of folder' })
   @ApiResponse({ status: 200 })
   removeItem(
