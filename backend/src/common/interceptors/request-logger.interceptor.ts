@@ -3,6 +3,46 @@ import { Observable } from 'rxjs';
 import { catchError, tap } from 'rxjs/operators';
 import { WinstonLoggerService } from '@modules/logger/services/logger.service';
 
+// P3 2026-06-21: REDACT thông tin nhạy cảm TRƯỚC khi log. request-logger ghi ra file (DailyRotateFile,
+// giữ 14 ngày) + stdout → Loki/Grafana. TRƯỚC: log NGUYÊN `authorization: Bearer <JWT>` + `keyadmin`
+// (admin master key) + `x-internal-key` + body (refreshToken/idToken/password) → ai đọc được log/Loki/
+// volume `logs/` LẤY ĐƯỢC token đăng nhập của user bất kỳ (impersonate) + admin bypass + internal key.
+const SENSITIVE_HEADERS = new Set([
+  'authorization',
+  'keyadmin',
+  'x-internal-key',
+  'cookie',
+  'set-cookie',
+]);
+const SENSITIVE_BODY_KEYS = new Set([
+  'password',
+  'passwordhash',
+  'refreshtoken',
+  'idtoken',
+  'accesstoken',
+  'token',
+  'firebasetoken',
+  'secret',
+]);
+
+function redactHeaders(headers: unknown): unknown {
+  if (!headers || typeof headers !== 'object') return headers;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    out[k] = SENSITIVE_HEADERS.has(k.toLowerCase()) ? '[REDACTED]' : v;
+  }
+  return out;
+}
+
+function redactBody(body: unknown): unknown {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(body as Record<string, unknown>)) {
+    out[k] = SENSITIVE_BODY_KEYS.has(k.toLowerCase()) ? '[REDACTED]' : v;
+  }
+  return out;
+}
+
 @Injectable()
 export class RequestLoggerInterceptor implements NestInterceptor {
   private readonly logger = new WinstonLoggerService();
@@ -16,8 +56,8 @@ export class RequestLoggerInterceptor implements NestInterceptor {
     const url = req?.originalUrl ?? req?.url;
     const handler = `${context.getClass().name}.${context.getHandler().name}`;
     const query = req?.query;
-    const body = req?.body;
-    const headers = req?.headers;
+    const body = redactBody(req?.body);
+    const headers = redactHeaders(req?.headers);
 
     const safeStringify = (value: unknown, maxLen = 5000) => {
       try {

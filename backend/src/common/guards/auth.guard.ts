@@ -2,6 +2,15 @@ import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
+import { timingSafeEqual } from 'crypto';
+
+// P3 2026-06-21: so khớp chuỗi TIMING-SAFE (tránh dò admin master key qua side-channel của `===`).
+function timingSafeStrEq(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ab.length !== bb.length) return false;
+  return timingSafeEqual(ab, bb);
+}
 
 @Injectable()
 export class AuthGuard implements CanActivate {
@@ -21,8 +30,17 @@ export class AuthGuard implements CanActivate {
     }
 
     const request = context.switchToHttp().getRequest();
+    // P3 2026-06-21: CHỈ bypass admin khi GUARD_ADMIN được cấu hình (non-empty) + header keyadmin CÓ
+    // giá trị + khớp TIMING-SAFE. Trước đây `adminKey === process.env.GUARD_ADMIN`: nếu GUARD_ADMIN
+    // rỗng/unset → `undefined === undefined` = bypass admin KHÔNG cần header (lỗ "thiếu env = tắt auth").
+    const expectedAdmin = process.env.GUARD_ADMIN;
     const adminKey = request.headers?.keyadmin ?? request.headers?.keyAdmin;
-    if (adminKey === process.env.GUARD_ADMIN) {
+    if (
+      expectedAdmin &&
+      typeof adminKey === 'string' &&
+      adminKey.length > 0 &&
+      timingSafeStrEq(adminKey, expectedAdmin)
+    ) {
       request.user = {
         role: 'admin',
         authBypass: 'keyadmin-header',
