@@ -97,6 +97,38 @@ describe('LearningService — sticky unlock (one-way) via everCompleted', () => 
     expect(row.roleplayCompletionPercentage).toBe(0);
   });
 
+  it('Bug 2026-06-21: lesson vừa đạt 100% (everCompleted CHƯA set) → response everCompleted=TRUE NGAY + vẫn upsert sticky', async () => {
+    // Triệu chứng: học xong 3 tab nhưng Home chưa Done, ~5 phút sau mới tự Done +
+    // không next được lesson kế. Gốc: GET ĐẦU sau hoàn thành trả everCompleted=false
+    // (chỉ queue upsert cho lần đọc SAU) → FE badge Done + unlock đều CẦN
+    // everCompleted → not-Done tới GET thứ 2 / hết TTL. Fix: lesson đạt 100% trên
+    // CHÍNH read này → everCompleted=true ngay.
+    const { getLessonSummaries, queryCalls } = buildService([
+      {
+        lessonId: 3,
+        learningCompletionPercentage: 100,
+        speakCompletionPercentage: 100,
+        roleplayCompletionPercentage: 100,
+        completionStatus: true,
+        everCompleted: false, // stored CHƯA set (vừa hoàn thành, upsert chưa kịp)
+      },
+    ]);
+
+    const [row] = await getLessonSummaries(USER, [3]);
+
+    // FIX: phản ánh completion NGAY trong response đầu tiên (không lag 1 GET).
+    expect((row as unknown as { everCompleted: boolean }).everCompleted).toBe(true);
+    expect(row.completionPercentage).toBe(100);
+    expect((row as unknown as { completionStatus: boolean }).completionStatus).toBe(
+      true,
+    );
+    // Upsert sticky VẪN chạy (gate theo storedEverCompleted=false) → persist cờ bền.
+    const upsert = queryCalls.find((c) =>
+      /INSERT INTO "lesson_history_summary"/.test(c.sql),
+    );
+    expect(upsert).toBeTruthy();
+  });
+
   it('lesson chưa từng hoàn thành, chưa bắt đầu → 0% + everCompleted=false (slot lockable kế)', async () => {
     const { getLessonSummaries } = buildService([
       {

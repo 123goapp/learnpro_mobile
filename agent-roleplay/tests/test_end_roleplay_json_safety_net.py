@@ -134,6 +134,32 @@ def test_scenario_prompt_handles_ask_tasks_and_forbids_repetition():
     assert "Never re-prompt" in prompt
 
 
+def test_lesson_prompt_steers_situation_setup_tasks():
+    """2026-06-20 bug: LearnPath lesson 2 (roleplay 32, EMPTY scenario) has
+    Task 2 "Confirm the appointment date" then Task 3 "Suggest an alternative
+    time". With no scenario setting up a time conflict, the AI confirmed the
+    appointment and never gave the learner a reason to suggest an alternative →
+    Task 3 never completed → the agent looped the wrap-up until time ran out at
+    67%. The prompt must teach the model to FIRST create the obstacle for
+    react/resolve-type tasks so the task has a natural trigger (the AI/Receptionist
+    says the requested slot is booked → the learner suggests an alternative)."""
+    prompt = lesson_roleplay.build_prompt(_ctx(), learner_name="Mai")
+    assert "REACT TO or RESOLVE a situation" in prompt
+    assert "Suggest an alternative time" in prompt  # the rp32 task that stalled
+    assert "you must FIRST create that situation" in prompt
+    assert "fully booked" in prompt
+    assert "never resolve it FOR them" in prompt
+
+
+def test_scenario_prompt_steers_situation_setup_tasks():
+    """Standalone ROLEPLAY shares the same situation-setup risk; identical guard."""
+    prompt = scenario_roleplay.build_prompt(_ctx(), learner_name="Mai")
+    assert "REACT TO or RESOLVE a situation" in prompt
+    assert "you must FIRST create that situation" in prompt
+    assert "fully booked" in prompt
+    assert "never resolve it FOR them" in prompt
+
+
 def test_agent_main_time_watcher_mentions_no_json_in_text(agent_main_source):
     """The time-up generate_reply instruction must also remind the model
     NOT to write JSON as text — that's the moment the bug surfaced."""

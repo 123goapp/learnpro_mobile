@@ -24,6 +24,22 @@ class AgentContextClient:
         self.internal_key = internal_key
         self.timeout = timeout
 
+    async def post_token_usage(self, payload: dict) -> None:
+        """Best-effort: ghi token usage 1 phiên agent (dashboard 'Chi phí AI').
+        1 POST/phiên lúc đóng. Lỗi -> nuốt, KHÔNG chặn agent (mirror
+        refresh_user_summary)."""
+        url = f"{self.base_url}/learn-pro/v1/internal/token-usage"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(
+                    url,
+                    json=payload,
+                    headers={"X-Internal-Key": self.internal_key},
+                )
+                resp.raise_for_status()
+        except Exception as e:  # noqa: BLE001
+            logging.warning("[token-usage] post failed: %s", e)
+
     async def get_demo_context(self, user_id: str) -> dict[str, Any]:
         """Resolve the trial lesson for `user_id`.
 

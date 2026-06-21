@@ -10,11 +10,34 @@ import {
   AzurePronunciationAssessRequest,
   AzurePronunciationAssessResponse,
 } from '../interfaces/azure-pronunciation.interface';
+import { TokenUsageService } from '@modules/token-usage/services/token-usage.service';
 @Injectable()
 export class AzurePronunciationService {
   private readonly logger = new Logger(AzurePronunciationService.name);
 
-  constructor(private readonly configService: ConfigService) {}
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly tokenUsage: TokenUsageService,
+  ) {}
+
+  /**
+   * Best-effort Azure-pron usage telemetry (HANDOFF v3 Nguồn #5). Azure Speech
+   * bills per audio → record seconds (PCM16 mono = bytes/(sampleRate*2)) under
+   * kind='azure'. Fire-and-forget, never throws.
+   */
+  private recordAzureUsage(audioSeconds: number): void {
+    try {
+      void this.tokenUsage.record({
+        feature: 'speak_pron',
+        kind: 'azure',
+        sttModel: 'azure-pronunciation',
+        sttAudioSeconds:
+          Number.isFinite(audioSeconds) && audioSeconds > 0 ? audioSeconds : 0,
+      });
+    } catch {
+      /* best-effort telemetry */
+    }
+  }
 
   async assess(
     request: AzurePronunciationAssessRequest,
@@ -106,6 +129,9 @@ export class AzurePronunciationService {
           `[AzurePronunciation] zero-offset-or-duration mode=${request.mode} audio_bytes=${audioBytes} sampleRate=${request.sampleRate ?? 'n/a'} offset=${data.Offset ?? 'n/a'} duration=${data.Duration ?? 'n/a'}`,
         );
       }
+
+      const audioSeconds = sampleRate > 0 ? audioBytes / (sampleRate * 2) : 0;
+      this.recordAzureUsage(audioSeconds);
 
       return { raw: data };
     } catch (error) {

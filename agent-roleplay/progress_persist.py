@@ -97,6 +97,7 @@ def invalidate_learning_cache(user_id: str, lesson_id: int | None = None) -> Non
         r.delete(*keys)
         # Pattern sweeps. `cache:learning:list:*` is THE key the LearnPath Home
         # reads (findAllLevel, keyed by a per-query hash).
+        swept = 0
         for pattern in (
             "cache:learning:list:*",
             f"cache:lesson_history:list:{user_id}:*",
@@ -106,8 +107,18 @@ def invalidate_learning_cache(user_id: str, lesson_id: int | None = None) -> Non
                 cursor, batch = r.scan(cursor=cursor, match=pattern, count=200)
                 if batch:
                     r.delete(*batch)
+                    swept += len(batch)
                 if cursor == 0:
                     break
+        # Observability (bug 2026-06-21): log how many Home/learning-list keys were
+        # actually swept, so a REAL completion is verifiable in the logs ("did the
+        # Home cache get cleared the moment RolePlay went Done?"). swept=0 just means
+        # nothing was cached at that instant (a later GET re-caches fresh = Done).
+        log.info(
+            "[cache] invalidate_learning_cache user=%s swept %d learning/history key(s)",
+            user_id,
+            swept,
+        )
     except Exception as e:  # noqa: BLE001
         log.warning("invalidate_learning_cache failed: %s", e)
 

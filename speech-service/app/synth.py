@@ -10,7 +10,7 @@ there to avoid an API 400.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable, Optional
 
 log = logging.getLogger("speech.synth")
 
@@ -54,6 +54,7 @@ async def synthesize(
     instructions: str,
     response_format: str,
     timeout: float,
+    usage_sink: Optional[Callable[[int], None]] = None,
 ) -> bytes:
     """Synthesize `text` → audio bytes. Raises on failure (caller maps to 502)."""
     kwargs: dict[str, Any] = {
@@ -67,4 +68,12 @@ async def synthesize(
         kwargs["instructions"] = instructions
 
     resp = await client.audio.speech.create(**kwargs)
-    return await _extract_bytes(resp)
+    audio = await _extract_bytes(resp)
+    # Token-usage telemetry (#3) — TTS bills per character; only a real synth
+    # (cache-miss) reaches here, so we never over-count cache hits. Best-effort.
+    try:
+        if usage_sink is not None:
+            usage_sink(len(text or ""))
+    except Exception:  # noqa: BLE001
+        pass
+    return audio

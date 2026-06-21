@@ -15,6 +15,7 @@ import { SpeaksModule } from '@modules/speaks/speaks.module';
 import { StepModule } from '@modules/step/step.module';
 import { StreakModule } from '@modules/streak/streak.module';
 import { TokenLiveKitModule } from '@modules/token-livekit/token-livekit.module';
+import { TokenUsageModule } from '@modules/token-usage/token-usage.module';
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
@@ -108,6 +109,7 @@ import { AgentContextModule } from '@modules/agent-context/agent-context.module'
     HistoryModule,
     RoleplayLivekitModule,
     TokenLiveKitModule,
+    TokenUsageModule,
     ChatRoleplayLivekitModule,
     AzurePronunciationModule,
     EvaluationModule,

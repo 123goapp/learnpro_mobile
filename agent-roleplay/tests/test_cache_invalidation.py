@@ -137,10 +137,43 @@ def test_agent_imports_and_calls_invalidate_inside_persist_on_completion():
     src = _agent_src()
     # Imported from progress_persist.
     assert "invalidate_learning_cache" in src
-    # The call lives INSIDE persist() and is guarded by all-tasks-complete, so
-    # it fires only the moment the lesson flips Done — not on every turn.
-    start = src.index("def persist(self)")
+    # The call lives INSIDE persist() and is guarded by `done` (all tasks complete
+    # OR a force_complete finalize on time-up — 2026-06-20), so it fires only the
+    # moment the lesson flips Done — never on an intermediate turn.
+    start = src.index("def persist(self, force_complete")
     end = src.index("\n    def ", start + 1)  # next method boundary
     persist_body = src[start:end]
     assert "invalidate_learning_cache(self.user_id)" in persist_body
-    assert "if self.state.all_tasks_completed:" in persist_body
+    # the gate still REQUIRES completion (force_complete OR all tasks) → never every-turn
+    assert "done = bool(force_complete or self.state.all_tasks_completed)" in persist_body
+    assert "if done:" in persist_body
+
+
+def test_persist_schedules_delayed_reinvalidate_for_race():
+    """Bug 2026-06-21 (Home Done trễ): read-then-cache race — an in-flight GET
+    /learning re-caches the pre-completion (not-Done) value just AFTER persist()'s
+    immediate invalidate, so Home serves not-Done for the full ~5 min TTL. persist()
+    must ALSO schedule a delayed SECOND invalidate inside the `done` block so the
+    stale entry is cleared before the learner's next Home refetch."""
+    src = _agent_src()
+    start = src.index("def persist(self, force_complete")
+    end = src.index("\n    def ", start + 1)
+    persist_body = src[start:end]
+    assert "_reinvalidate_learning_after_settle(self.user_id)" in persist_body
+    assert "create_task(" in persist_body
+    # immediate invalidate MUST precede the scheduled re-invalidate
+    assert persist_body.index("invalidate_learning_cache(self.user_id)") < persist_body.index(
+        "_reinvalidate_learning_after_settle(self.user_id)"
+    )
+
+
+def test_reinvalidate_helper_sleeps_then_invalidates():
+    src = _agent_src()
+    start = src.index("async def _reinvalidate_learning_after_settle(")
+    end = src.index("\nasync def _emit_completion_summary", start)
+    body = src[start:end]
+    assert "asyncio.sleep(_LEARNING_REINVALIDATE_DELAY_S)" in body
+    assert "invalidate_learning_cache(user_id)" in body
+    # env-tunable delay + best-effort (propagate cancellation, swallow other errors)
+    assert 'os.environ.get("LEARNING_REINVALIDATE_DELAY_S"' in src
+    assert "except asyncio.CancelledError:" in body

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Callable, Optional
 
 log = logging.getLogger("translate.translator")
 
@@ -102,6 +102,7 @@ async def translate_batch(
     tgt: str,
     timeout: float = 30.0,
     cache: Any | None = None,
+    usage_sink: Optional[Callable[[int, int], None]] = None,
 ) -> list[str]:
     """Translate `texts`, returning a list of the SAME length and order.
 
@@ -146,6 +147,16 @@ async def translate_batch(
                 timeout=timeout,
             )
             content = resp.choices[0].message.content or ""
+            # Token-usage telemetry (#2) — best-effort, only on a real model call.
+            try:
+                _u = getattr(resp, "usage", None)
+                if usage_sink is not None and _u is not None:
+                    usage_sink(
+                        int(getattr(_u, "prompt_tokens", 0) or 0),
+                        int(getattr(_u, "completion_tokens", 0) or 0),
+                    )
+            except Exception:  # noqa: BLE001
+                pass
             translated = parse_translations(content, len(misses))
             for pos, orig in enumerate(misses):
                 val = translated[pos]

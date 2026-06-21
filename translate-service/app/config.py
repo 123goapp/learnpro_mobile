@@ -75,6 +75,11 @@ class Settings:
     cache_enabled: bool = True
     cache_ttl_seconds: int = 2592000  # 30 days — UI strings are stable.
 
+    # Token-usage telemetry (HANDOFF v3 #2) → backend internal endpoint.
+    # No-op when either is empty (unit tests / not yet wired).
+    internal_agent_key: str = ""
+    backend_internal_url: str = ""
+
 
 def load_settings() -> Settings:
     def req(k: str) -> str:
@@ -105,4 +110,6 @@ def load_settings() -> Settings:
         redis_password=os.environ.get("REDIS_PASSWORD", ""),
         cache_enabled=os.environ.get("TRANSLATE_CACHE_ENABLED", "true").lower() != "false",
         cache_ttl_seconds=int(os.environ.get("TRANSLATE_CACHE_TTL", "2592000")),
+        internal_agent_key=os.environ.get("INTERNAL_AGENT_KEY", ""),
+        backend_internal_url=os.environ.get("BACKEND_INTERNAL_URL", ""),
     )

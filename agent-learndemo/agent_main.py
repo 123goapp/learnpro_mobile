@@ -36,6 +36,8 @@ from typing import Any
 from dotenv import load_dotenv
 from livekit import rtc
 from livekit.agents import (
+    MetricsCollectedEvent,
+    metrics,
     Agent,
     AgentSession,
     AutoSubscribe,
@@ -711,6 +713,42 @@ async def entrypoint(ctx: JobContext) -> None:
             pass
 
     ctx.add_shutdown_callback(_cancel_noise_watch)
+
+    # ── Token-usage telemetry (2026-06-20, dashboard "Chi phí AI") ───
+    # Aggregate LLM/TTS/STT cho cả phiên rồi POST 1 lần lúc đóng (best-effort,
+    # qua context_client — KHÔNG đụng _cursor/DB). HANDOFF kiến trúc B.
+    _usage = metrics.UsageCollector()
+
+    @session.on("metrics_collected")
+    def _on_metrics(ev: MetricsCollectedEvent) -> None:  # type: ignore[no-untyped-def]
+        try:
+            _usage.collect(ev.metrics)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[token-usage] collect failed: %s", e)
+
+    async def _persist_token_usage() -> None:
+        try:
+            _s = _usage.get_summary()
+            await context_client.post_token_usage({
+                "feature": "learndemo",
+                "kind": "agent",
+                "userId": user_id,
+                "lessonId": None,
+                "conversationId": None,
+                "llmModel": cfg.openai_model,
+                "llmPromptTokens": getattr(_s, "llm_prompt_tokens", 0),
+                "llmCompletionTokens": getattr(_s, "llm_completion_tokens", 0),
+                "llmCachedTokens": getattr(_s, "llm_prompt_cached_tokens", 0),
+                "ttsModel": "gpt-4o-mini-tts",
+                "ttsCharacters": getattr(_s, "tts_characters_count", 0),
+                "sttModel": "gpt-4o-transcribe",
+                "sttAudioSeconds": getattr(_s, "stt_audio_duration", 0.0),
+                "sessionStartedAt": None,
+            })
+        except Exception as e:  # noqa: BLE001
+            log.warning("[token-usage] persist failed: %s", e)
+
+    ctx.add_shutdown_callback(_persist_token_usage)
 
     # ── Audio capture for Azure pronunciation ─────────────────────────
     audio_capture = UserAudioCapture(max_seconds=15.0)

@@ -141,8 +141,18 @@ class RoleplayState:
                 for t in data.get("tasks", [])
             ],
             turn_count=data.get("turn_count", 0),
-            started_at=data.get("started_at", time.time()),
-            is_finished=data.get("is_finished", False),
+            # Bug 2026-06-20 (RolePlay re-entry kẹt): started_at + is_finished là
+            # cờ RUNTIME của TỪNG phiên, KHÔNG phải tiến trình bền. Khôi phục từ
+            # phiên trước làm vỡ resume bài đang dở:
+            #   • started_at cũ → time_remaining_seconds=0 → guard "chặn end sớm
+            #     khi time>60s" của end_roleplay TẮT → AI vừa định wrap-up là end
+            #     luôn ở cs=false (vào lại không học tiếp được).
+            #   • is_finished=True → _time_watcher (while not is_finished) chết →
+            #     re-entry mất luôn auto wrap-up khi hết giờ.
+            # Reset cả 2 → mỗi lần resume có cửa sổ thời gian MỚI; tiến trình bền
+            # (task đã hoàn thành trong `tasks`) vẫn giữ nguyên.
+            started_at=time.time(),
+            is_finished=False,
             history_roleplay_id=data.get("history_roleplay_id"),
         )
 

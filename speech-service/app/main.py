@@ -35,6 +35,7 @@ from .cache import AudioCache
 from .config import Settings, load_settings
 from .ratelimit import RateLimiter
 from .synth import synthesize
+from .token_usage import fire_token_usage
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("speech.main")
@@ -140,6 +141,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 log.info("[speech] user=%s cache-hit chars=%d voice=%s", user_id, len(text), voice)
                 return Response(content=cached, media_type="audio/mpeg")
 
+        # Token-usage telemetry (#3): recorded at SYNTH (only a cache-miss
+        # reaches the synth call) so cache hits are never counted.
+        def _usage_sink(char_count: int) -> None:
+            fire_token_usage(cfg, {
+                "feature": "speech",
+                "kind": "tts",
+                "userId": None if user_id == "anonymous" else user_id,
+                "ttsModel": cfg.model,
+                "ttsCharacters": char_count,
+                "requestCount": 1,
+            })
+
         try:
             audio = await synthesize(
                 request.app.state.openai,
@@ -149,6 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 instructions=instructions,
                 response_format=fmt,
                 timeout=cfg.openai_timeout,
+                usage_sink=_usage_sink,
             )
         except Exception as e:  # noqa: BLE001 — any synth failure ⇒ 502
             log.error("[speech] synth failed user=%s: %s", user_id, e)

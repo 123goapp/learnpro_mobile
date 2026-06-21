@@ -40,6 +40,8 @@ from typing import Any
 from dotenv import load_dotenv
 from livekit import rtc
 from livekit.agents import (
+    MetricsCollectedEvent,
+    metrics,
     Agent,
     AgentSession,
     AutoSubscribe,
@@ -289,7 +291,9 @@ async def _force_end_from_text(sess: Any, room: Any, text: str) -> None:
     sess.roleplay_end_triggered = True
     s.is_finished = True
     try:
-        sess.persist()
+        # Past the early-end guard above → legitimate end → finalize as Done
+        # (bug 2026-06-20: time-up / wrap-up at partial tasks still = Done).
+        sess.persist(force_complete=True)
     except Exception as e:  # noqa: BLE001
         log.warning("[safety-net] persist failed: %s", e)
 
@@ -321,6 +325,33 @@ async def _force_end_from_text(sess: Any, room: Any, text: str) -> None:
         log.info("[safety-net] emitted lesson.completed from extracted text")
     except Exception as e:  # noqa: BLE001
         log.warning("[safety-net] emit_lesson_completed failed: %s", e)
+
+
+# Delay (s) before the post-completion settle re-invalidate (bug 2026-06-21).
+_LEARNING_REINVALIDATE_DELAY_S = float(
+    os.environ.get("LEARNING_REINVALIDATE_DELAY_S", "5.0")
+)
+
+
+async def _reinvalidate_learning_after_settle(user_id: str) -> None:
+    """Second, delayed invalidate of the Home learning-list cache after a roleplay
+    is persisted Done — closes a read-then-cache race (bug 2026-06-21).
+
+    persist() invalidates `cache:learning:list:*` the instant the roleplay is Done,
+    but a GET /learning that was already in-flight (it read the pre-completion
+    roleplay %) can re-WRITE the cache with the STALE not-Done value just AFTER that
+    invalidate → Home serves not-Done for the full ~5 min TTL. Re-invalidate once
+    more after a short settle (after any racing GET has finished re-caching, before
+    the learner navigates back to Home) so the next Home refetch computes fresh =
+    Done. Best-effort; cancellation on session shutdown is propagated."""
+    try:
+        await asyncio.sleep(_LEARNING_REINVALIDATE_DELAY_S)
+        invalidate_learning_cache(user_id)
+        log.info("[cache] post-completion settle re-invalidate done (user=%s)", user_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log.warning("[cache] post-completion re-invalidate failed: %s", e)
 
 
 async def _emit_completion_summary(sess: Any) -> None:
@@ -465,6 +496,14 @@ class SessionState:
         # if the learner re-enters an already-completed roleplay (bug 2026-06-20) —
         # see the kickoff completed-branch.
         self.completed_summary: dict[str, Any] | None = history.get("summaryFeedback")
+        # Persisted completion flag — True when the roleplay was FINALIZED: all 3
+        # tasks done OR finalized on time-up at partial tasks (bug 2026-06-20,
+        # force_complete). The kickoff completed-branch keys off THIS (not
+        # all_tasks_completed) so a time-up-Done roleplay (e.g. 2/3) re-enters
+        # SILENTLY like a 3/3-Done one — view history, no re-teaching — and the
+        # learner explicitly RESETs to redo. A genuinely interrupted session
+        # (left before time-up) stays cs=false → resumes normally (§6 2026-06-19).
+        self.history_completion_status: bool = bool(history.get("completionStatus"))
 
         # Bug 2026-06-19 (RolePlay resume): CONTINUE the turn sequence from the
         # last persisted turn instead of restarting at 0. Same history row is
@@ -493,38 +532,58 @@ class SessionState:
 
     # ── DB writes ─────────────────────────────────────────────────────
 
-    def persist(self) -> None:
+    def persist(self, force_complete: bool = False) -> None:
+        # Bug 2026-06-20 (RolePlay hết-giờ phải Done): force_complete=True báo đây là
+        # 1 đường KẾT THÚC (hết giờ / xong hết task) đang finalize → đánh roleplay
+        # Done DÙ chưa đủ 3 task (ghi nhận số task đã xong). Lượt giữa phiên
+        # (check_tasks) gọi force_complete=False → chỉ Done khi all_tasks_completed.
+        # (Thay model cũ §6 2026-06-12 "hết giờ giữ cs=false để resume tích luỹ":
+        # nay hết-giờ = Done + vào-lại = im-lặng/reset theo yêu cầu user; AN TOÀN vì
+        # §6 2026-06-20 đã có completed-fallback + ta ÉP 100% → KHÔNG tái phát bug
+        # "row split 67%". Phiên DỞ thật chưa hết giờ KHÔNG qua đường end → vẫn
+        # cs=false → resume bình thường, §6 2026-06-19.)
+        done = bool(force_complete or self.state.all_tasks_completed)
+        # Khi Done: tab RolePlay phải đọc 100% (cổng Home Done = roleplay
+        # completionPercentage); task chips vẫn hiện completed_task_orders thật (2/3).
+        pct = 100 if done else self.state.completion_percentage
         try:
             update_history(
                 self.db_cfg,
                 history_id=self.state.history_roleplay_id,  # type: ignore[arg-type]
                 tasks=self.state.completed_task_orders,
-                # Bug 2026-06-12: chỉ "completed" khi XONG HẾT task — KHÔNG dùng
-                # is_finished (kết thúc/hết giờ/disconnect ở 2/3 task vẫn cs=true).
-                # Trước đây phiên dở (vd 2/3) bị đánh cs=true → get_or_create_history
-                # bỏ qua row đó → resume tạo row MỚI → task chia rời nhiều row, KHÔNG
-                # row nào đủ 3 → backend (MAX 1 row) thấy 67% → lesson không Done.
-                # Giờ phiên dở giữ cs=false → resume TÁI DÙNG row + tích luỹ task →
-                # đủ 3 task mới cs=true/100% → lesson Done.
-                completion_status=self.state.all_tasks_completed,
-                completion_percentage=self.state.completion_percentage,
+                completion_status=done,
+                completion_percentage=pct,
                 agent_state=self.state.to_dict(),
             )
         except Exception as e:  # noqa: BLE001
             log.warning("persist failed: %s", e)
-        # Evict the backend's Home/learning-list Redis cache the moment all
-        # tasks are done. RolePlay is the LAST tab gating a LearnPath lesson's
-        # Done, and we just wrote completionStatus directly (bypassing the
-        # backend), so GET /learning would otherwise keep serving a stale
-        # not-Done snapshot until its ~5 min TTL → "Done chỉ chuyển sau 2-5'".
-        # Only when complete: on intermediate turns the lesson is genuinely
-        # not-Done so there is nothing to refresh. Best-effort, mirrors
-        # agent-learnpath.persist_state.
-        if self.state.all_tasks_completed:
+        # Evict the backend's Home/learning-list Redis cache the moment the
+        # roleplay is Done (3/3 tasks OR finalized on time-up). RolePlay is the
+        # LAST tab gating a LearnPath lesson's Done, and we just wrote
+        # completionStatus directly (bypassing the backend), so GET /learning
+        # would otherwise keep serving a stale not-Done snapshot until its ~5 min
+        # TTL → "Done chỉ chuyển sau 2-5'". On intermediate turns (not Done) there
+        # is nothing to refresh. Best-effort, mirrors agent-learnpath.
+        if done:
             try:
                 invalidate_learning_cache(self.user_id)
             except Exception as e:  # noqa: BLE001
                 log.warning("invalidate_learning_cache failed: %s", e)
+            # Bug 2026-06-21 (Home Done trễ — read-then-cache race): the immediate
+            # invalidate above clears the cache, but a GET /learning that was already
+            # in-flight (it READ the pre-completion roleplay %) can re-WRITE the cache
+            # with the STALE not-Done value just AFTER it → Home keeps serving not-Done
+            # for the full ~5 min TTL ("vài phút sau mới tự Done"). Schedule ONE more
+            # invalidate a few seconds later — after any such racing GET has finished
+            # re-caching, and before the learner navigates back to Home — so the next
+            # Home refetch computes fresh = Done. Best-effort; every persist() caller
+            # runs inside the agent's async loop.
+            try:
+                asyncio.get_running_loop().create_task(
+                    _reinvalidate_learning_after_settle(self.user_id)
+                )
+            except RuntimeError:
+                pass  # no running loop (shouldn't happen) — immediate invalidate ran
 
     def record_user_turn(self, text: str, current_task: int | None = None) -> int:
         self.turn_sequence += 1
@@ -707,7 +766,10 @@ async def end_roleplay(
     # before emitting so iOS does not pop Result mid-speech.
     sess.roleplay_end_triggered = True
     s.is_finished = True
-    sess.persist()
+    # Reaching the NORMAL PATH means a legitimate end (the early-end guard above
+    # only lets us past when all tasks are done OR time is up) → finalize as Done
+    # (bug 2026-06-20: hết giờ ở 2/3 vẫn chuyển Done).
+    sess.persist(force_complete=True)
     try:
         await asyncio.wait_for(ctx.wait_for_playout(), timeout=60.0)
         log.info("[end_roleplay] TTS playout finished — emitting lesson.completed")
@@ -1254,11 +1316,22 @@ async def entrypoint(ctx: JobContext) -> None:
                 break
             remaining = sess_state.state.time_remaining_seconds
             if remaining <= 0:
-                log.info("[time] up — instructing agent to wrap up")
+                log.info("[time] up — marking Done + instructing agent to wrap up")
                 # The model is told to SPEAK the goodbye first here, so the
                 # subsequent end_roleplay should take the normal wait-then-emit
                 # path (not the forced task-completion wrap-up).
                 sess_state.closing_spoken = True
+                # Deterministic floor (bug 2026-06-20: hết-giờ = Done): mark the
+                # roleplay Done NOW (cs=true, 100%) even at partial tasks, so time-up
+                # = Done regardless of whether the LLM then calls end_roleplay. The
+                # agent stays alive after the learner disconnects
+                # (close_on_disconnect=False) so this watcher always fires ~30s of
+                # time-up. A following end_roleplay re-persists idempotently + adds
+                # the spoken goodbye, scores and the lesson.completed emit.
+                try:
+                    sess_state.persist(force_complete=True)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("[time] force-complete persist failed: %s", e)
                 try:
                     session.generate_reply(
                         instructions=(
@@ -1333,6 +1406,43 @@ async def entrypoint(ctx: JobContext) -> None:
     except Exception as e:  # noqa: BLE001
         log.warning("[noise] could not register shutdown cancel: %s", e)
 
+    # ── Token-usage telemetry (2026-06-20, dashboard "Chi phí AI") ───
+    # Aggregate LLM/TTS/STT cho cả phiên rồi POST 1 lần lúc đóng (best-effort,
+    # qua context_client — KHÔNG đụng _cursor/DB). HANDOFF kiến trúc B.
+    _usage = metrics.UsageCollector()
+
+    @session.on("metrics_collected")
+    def _on_metrics(ev: MetricsCollectedEvent) -> None:  # type: ignore[no-untyped-def]
+        try:
+            _usage.collect(ev.metrics)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[token-usage] collect failed: %s", e)
+
+    async def _persist_token_usage() -> None:
+        try:
+            _s = _usage.get_summary()
+            _conv = getattr(sess_state.state, "history_roleplay_id", None)
+            await context_client.post_token_usage({
+                "feature": "roleplay",
+                "kind": "agent",
+                "userId": user_id,
+                "lessonId": roleplay_id,
+                "conversationId": str(_conv) if _conv else None,
+                "llmModel": cfg.openai_model,
+                "llmPromptTokens": getattr(_s, "llm_prompt_tokens", 0),
+                "llmCompletionTokens": getattr(_s, "llm_completion_tokens", 0),
+                "llmCachedTokens": getattr(_s, "llm_prompt_cached_tokens", 0),
+                "ttsModel": "gpt-4o-mini-tts",
+                "ttsCharacters": getattr(_s, "tts_characters_count", 0),
+                "sttModel": "azure",
+                "sttAudioSeconds": getattr(_s, "stt_audio_duration", 0.0),
+                "sessionStartedAt": None,
+            })
+        except Exception as e:  # noqa: BLE001
+            log.warning("[token-usage] persist failed: %s", e)
+
+    ctx.add_shutdown_callback(_persist_token_usage)
+
     # ── Kickoff: AI speaks the opening line ──────────────────────────
     opening = sess_state.state.opening_line or "Hello!"
 
@@ -1344,7 +1454,12 @@ async def entrypoint(ctx: JobContext) -> None:
     # the stored summaryFeedback → the FE finishes the transition to Result. Stay
     # silent (no spoken kickoff) so iOS's "tutor finished speaking" navigation gate
     # fires immediately ("done thì dừng, không nói thêm"). Re-practice = RESET.
-    if sess_state.resuming and sess_state.state.all_tasks_completed:
+    # Bug 2026-06-20: fire on the PERSISTED Done flag (history_completion_status),
+    # not all_tasks_completed — so a time-up-Done roleplay finalized at partial
+    # tasks (e.g. 2/3) ALSO re-enters silently here, exactly like a 3/3-Done one.
+    if sess_state.resuming and (
+        sess_state.state.all_tasks_completed or sess_state.history_completion_status
+    ):
         # Block every other completion path from double-firing (the time-watcher
         # wrap-up, end_roleplay) and stop the agent replying to any stray user turn
         # (on_user_turn_completed raises StopResponse on these flags).

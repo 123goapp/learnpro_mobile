@@ -40,6 +40,8 @@ from livekit import rtc
 from livekit.agents import (
     Agent,
     AgentSession,
+    MetricsCollectedEvent,
+    metrics,
     AutoSubscribe,
     JobContext,
     JobProcess,
@@ -541,6 +543,43 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     log.info("=== Pipeline ready: %s + %s + %s ===",
              cfg.stt_model, cfg.llm_model, cfg.tts_model)
+
+    # ── Token-usage telemetry (2026-06-20, dashboard "Chi phí AI") ───
+    # Aggregate LLM/TTS/STT cho cả phiên rồi POST 1 lần lúc đóng (best-effort,
+    # qua TranslateBackendClient — chỉ THÊM telemetry, KHÔNG đụng pipeline/
+    # dispatch/data-message §1.7). HANDOFF kiến trúc B.
+    _usage = metrics.UsageCollector()
+
+    @session.on("metrics_collected")
+    def _on_metrics(ev: MetricsCollectedEvent) -> None:  # type: ignore[no-untyped-def]
+        try:
+            _usage.collect(ev.metrics)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[token-usage] collect failed: %s", e)
+
+    async def _persist_token_usage() -> None:
+        try:
+            _s = _usage.get_summary()
+            await client.post_token_usage({
+                "feature": "livetranslate",
+                "kind": "agent",
+                "userId": user_id,
+                "lessonId": None,
+                "conversationId": str(conversation_id) if conversation_id else None,
+                "llmModel": cfg.llm_model,
+                "llmPromptTokens": getattr(_s, "llm_prompt_tokens", 0),
+                "llmCompletionTokens": getattr(_s, "llm_completion_tokens", 0),
+                "llmCachedTokens": getattr(_s, "llm_prompt_cached_tokens", 0),
+                "ttsModel": cfg.tts_model,
+                "ttsCharacters": getattr(_s, "tts_characters_count", 0),
+                "sttModel": cfg.stt_model,
+                "sttAudioSeconds": getattr(_s, "stt_audio_duration", 0.0),
+                "sessionStartedAt": None,
+            })
+        except Exception as e:  # noqa: BLE001
+            log.warning("[token-usage] persist failed: %s", e)
+
+    ctx.add_shutdown_callback(_persist_token_usage)
 
     @session.on("close")
     def _on_session_close(ev):  # type: ignore[no-untyped-def]

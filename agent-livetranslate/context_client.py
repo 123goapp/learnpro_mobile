@@ -32,6 +32,21 @@ class TranslateBackendClient:
         self.internal_key = internal_key
         self.timeout = timeout
 
+    async def post_token_usage(self, payload: dict) -> None:
+        """Best-effort: ghi token usage 1 phiên agent (dashboard 'Chi phí AI').
+        1 POST/phiên lúc đóng. Lỗi -> nuốt, KHÔNG chặn agent."""
+        url = f"{self.base_url}/learn-pro/v1/internal/token-usage"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(
+                    url,
+                    json=payload,
+                    headers={"X-Internal-Key": self.internal_key},
+                )
+                resp.raise_for_status()
+        except Exception as e:  # noqa: BLE001
+            logging.warning("[token-usage] post failed: %s", e)
+
     @property
     def _headers(self) -> dict[str, str]:
         return {"X-Internal-Key": self.internal_key, "Content-Type": "application/json"}

@@ -512,16 +512,30 @@ export class LearningService {
           3,
       );
 
-      const everCompleted =
+      const storedEverCompleted =
         row.everCompleted === true ||
         row.everCompleted === 'true' ||
         row.everCompleted === 1 ||
         row.everCompleted === '1';
 
       const lessonId = Number(row.lessonId ?? 0);
-      if (realCompletionPercentage >= 100 && !everCompleted && lessonId > 0) {
+      if (realCompletionPercentage >= 100 && !storedEverCompleted && lessonId > 0) {
         lessonIdsToMarkUnlocked.push(lessonId);
       }
+
+      // Bug 2026-06-21 (Home "Done" trễ — everCompleted LAG 1 GET): the FE gates the
+      // "Done" badge AND the next-lesson unlock on everCompleted
+      // (`LearningViewModel.mapUnitsToUIModel`: `.completed` cần
+      // `completionStatus && pct>=100 && isEverCompleted`; `currentIndex` = lesson
+      // đầu tiên `everCompleted==false`). Trả về CHỈ cờ STORED nghĩa là GET ĐẦU TIÊN
+      // sau khi học xong report everCompleted=false (nó chỉ QUEUE upsert ở trên cho
+      // lần đọc SAU) → Home đứng not-Done + lesson kế chưa unlock cho tới GET thứ 2 /
+      // hết TTL cache → đúng triệu chứng "học xong 3 tab chưa Done, ~5' sau mới tự
+      // Done". Một lesson đạt 100% trên CHÍNH read này = ĐÃ từng hoàn thành → report
+      // ngay. (Upsert ở trên VẪN persist cờ sticky — gate theo storedEverCompleted
+      // nên vẫn chạy; one-way unlock cho reset không đổi vì storedEverCompleted giữ
+      // true sau reset.)
+      const everCompleted = storedEverCompleted || realCompletionPercentage >= 100;
 
       // Bug 2026-06-19 (reset lesson đã ✓ → màn Home hiện .LOCKED): completionPercentage
       // giờ trả % THẬT, KHÔNG ép 100 khi everCompleted.

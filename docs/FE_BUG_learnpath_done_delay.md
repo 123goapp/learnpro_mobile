@@ -87,6 +87,42 @@ NotificationCenter.default.publisher(for: .learningProgressDidChange)
 
 ---
 
+## 4bis. (QUAN TRỌNG — case "ẩn app rồi mở lại") Refetch Home khi app trở lại foreground
+
+**Triệu chứng user (2026-06-21):** hoàn thành đủ 3 tab → Home chưa Done → **ẩn app (background) → chờ rất lâu (>5 phút) → mở lại app → Home VẪN không Done.**
+
+**Nguyên nhân (thuần FE, đã verify code):** Home **chỉ** refetch ở 2 chỗ:
+- `LearningViewController.viewWillAppear` → `LearningViewModel.swift:111` (chỉ chạy khi **điều hướng** vào lại màn, `hasAppeared == true`).
+- *(KHÔNG có chỗ nào khác.)*
+
+→ **Ẩn/mở lại app KHÔNG gọi `viewWillAppear`** (Home VC vẫn là màn trên cùng, không có navigation) → **không refetch** → Home giữ snapshot cũ trong bộ nhớ **vô thời hạn**. Cache backend hết TTL cũng vô nghĩa vì FE **không hề gọi lại API**.
+
+> ⚠️ **`home_pull_to_refresh` (`LearningViewController.swift:282`) CHỈ `log()` analytics — KHÔNG refetch.** Kéo-xuống không làm mới Home. (Nếu muốn pull-to-refresh thật → wire thêm `loadUnits()` vào `UIRefreshControl`.)
+
+**Cách user thấy Done hiện tại (workaround):** điều hướng rời Home rồi quay lại (vd mở Profile → back Home, hoặc mở 1 lesson → back). KHÔNG phải ẩn/mở app.
+
+### Patch đề xuất — refetch khi app active trở lại
+
+`SceneDelegate.sceneDidBecomeActive` (`Application/AppDelegate/SceneDelegate.swift:35`) đang để trống/`// TODO`. Cho `LearningViewModel` nghe `UIApplication.didBecomeActiveNotification` và refetch khi Home đã từng hiển thị:
+
+```swift
+// LearningViewModel — init / nơi set up Combine
+NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+    .receive(on: DispatchQueue.main)
+    .sink { [weak self] _ in
+        guard let self, self.hasAppeared else { return }   // chỉ khi Home đã load
+        self.isInitialLoad = false
+        self.loadUnits(isInitialLoad: false)                // GET /learning → fresh = Done
+    }
+    .store(in: &cancellables)
+```
+
+→ Mỗi lần mở lại app, nếu đang ở Home (hoặc quay về Home), list được refetch → backend trả **fresh = Done** (cache lúc này đã sạch nhờ agent invalidate + delayed re-invalidate). Bù đúng case "ẩn app rồi mở lại".
+
+> Kết hợp 3 lớp: `viewWillAppear` (điều hướng) + `learningProgressDidChange` (lesson.completed, §4) + `didBecomeActive` (foreground, §4bis) → Home luôn cập nhật Done kịp thời mọi đường vào.
+
+---
+
 ## 5. Verify sau khi áp (cả 2 phía)
 
 1. Hoàn thành đủ 3 tab 1 lesson (tab cuối RolePlay) → **đứng yên trên Home** → trong vài giây Home chuyển **Done** + lesson kế **unlock** (không chờ 2-5 phút, không cần rời màn).

@@ -77,7 +77,13 @@ def test_session_state_captures_completed_summary():
 
 def test_kickoff_reemits_completion_for_already_completed_roleplay():
     src = _agent_src()
-    assert "if sess_state.resuming and sess_state.state.all_tasks_completed:" in src
+    # 2026-06-20: branch now fires on all_tasks_completed OR the PERSISTED Done flag
+    # (history_completion_status), so a time-up-Done roleplay finalized at partial
+    # tasks (e.g. 2/3) ALSO re-enters silently here — not just 3/3-Done.
+    assert (
+        "sess_state.state.all_tasks_completed or sess_state.history_completion_status"
+        in src
+    )
     # re-emit lesson.completed with the stored payload, then RETURN (no restart)
     assert "emit_lesson_completed(" in src
     assert "sess_state.completed_summary" in src
@@ -86,7 +92,9 @@ def test_kickoff_reemits_completion_for_already_completed_roleplay():
 def test_completed_branch_sets_guards_against_double_completion():
     """The completed branch must block every other completion/answer path."""
     src = _agent_src()
-    branch = src[src.index("if sess_state.resuming and sess_state.state.all_tasks_completed:"):]
+    branch = src[src.index(
+        "sess_state.state.all_tasks_completed or sess_state.history_completion_status"
+    ):]
     branch = branch[: branch.index("if sess_state.resuming:")]  # up to the normal kickoff
     assert "sess_state.roleplay_end_triggered = True" in branch
     assert "sess_state.closing_spoken = True" in branch
@@ -102,3 +110,14 @@ def test_completed_branch_precedes_normal_kickoff():
     i_resume = src.index("The learner is RESUMING this roleplay.")
     i_fresh = src.index("Start the roleplay NOW.")
     assert i_completed < i_resume < i_fresh
+
+
+def test_session_state_captures_persisted_completion_status():
+    """Bug 2026-06-20: SessionState must capture the PERSISTED completionStatus so
+    the kickoff completed-branch can fire on a time-up-Done roleplay (finalized at
+    partial tasks, all_tasks_completed=False) — re-entering silently like 3/3-Done
+    instead of resuming + re-teaching the unfinished task. A genuinely interrupted
+    session (cs=false) → history_completion_status=False → resumes (§6 2026-06-19)."""
+    src = _agent_src()
+    assert "self.history_completion_status" in src
+    assert 'bool(history.get("completionStatus"))' in src

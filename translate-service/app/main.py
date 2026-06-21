@@ -31,6 +31,7 @@ from .auth import AuthError, verify_user_id
 from .cache import TranslationCache
 from .config import Settings, load_settings
 from .ratelimit import RateLimiter
+from .token_usage import fire_token_usage
 from .translator import translate_batch
 
 logging.basicConfig(level=logging.INFO)
@@ -144,6 +145,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 },
             )
 
+        # Token-usage telemetry (#2): translate_batch surfaces the model usage
+        # ONLY on a real (cache-miss) model call → we POST per model call.
+        def _usage_sink(prompt_tokens: int, completion_tokens: int) -> None:
+            fire_token_usage(cfg, {
+                "feature": "translate",
+                "kind": "llm",
+                "userId": None if user_id == "anonymous" else user_id,
+                "llmModel": cfg.model,
+                "llmPromptTokens": prompt_tokens,
+                "llmCompletionTokens": completion_tokens,
+                "requestCount": 1,
+            })
+
         translated = await translate_batch(
             request.app.state.openai,
             cfg.model,
@@ -152,6 +166,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             body.targetLang,
             timeout=cfg.openai_timeout,
             cache=request.app.state.cache,
+            usage_sink=_usage_sink,
         )
 
         translated_list = [
