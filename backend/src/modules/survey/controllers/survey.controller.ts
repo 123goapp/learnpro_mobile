@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '../../../common/guards/auth.guard';
+import { SelfUserGuard } from '../../../common/guards/self-user.guard';
 import { ApiResponseDto } from '../../../common/dto/api-response.dto';
 import { PaginatedResponseDto } from '../../../common/dto/paginated-response.dto';
 import { CreateSurveyDto } from '../dtos/create-survey.dto';
@@ -50,6 +51,7 @@ export class SurveyController {
   @Get('user/:userId')
   @ApiOperation({ summary: 'Get survey by userId' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserGuard) // P2: survey của CHÍNH mình
   findByUserId(@Param('userId') userId: string) {
     return this.surveyService.findByUserId(userId);
   }
@@ -57,6 +59,7 @@ export class SurveyController {
   @Patch('user/:userId/combined')
   @ApiOperation({ summary: 'Update survey and profile (combined)' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserGuard) // P2: chỉ sửa survey+profile của CHÍNH mình
   update(@Param('userId') userId: string, @Body() payload: UpdateSurveyProfileDto) {
     return this.surveyService.update(userId, payload);
   }
@@ -64,6 +67,7 @@ export class SurveyController {
   @Post('/create-plan/:userId')
   @ApiOperation({ summary: 'Create plan for user' })
   @ApiResponse({ status: 200 })
+  @UseGuards(SelfUserGuard) // P2: tạo plan cho CHÍNH mình
   createPlan(@Param('userId') userId: string) {
     return this.surveyService.createPlan(userId);
   }
@@ -71,6 +75,7 @@ export class SurveyController {
   @Patch('user/:userId')
   @ApiOperation({ summary: 'Update survey by userId' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserGuard) // P2: chỉ sửa survey của CHÍNH mình
   updateByUserId(@Param('userId') userId: string, @Body() payload: UpdateSurveyDto) {
     return this.surveyService.updateByUserId(userId, payload);
   }

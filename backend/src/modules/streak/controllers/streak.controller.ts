@@ -1,6 +1,7 @@
 import { Body, Controller, Get, Param, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from 'src/common/guards/auth.guard';
+import { SelfUserGuard } from 'src/common/guards/self-user.guard';
 import { StreakService } from '../services/streak.service';
 import { ApiResponseDto } from 'src/common/dto/api-response.dto';
 import { Request } from 'express';
@@ -8,7 +9,8 @@ import { FreezeStreakDto } from '../dtos/freeze-streak.dto';
 
 @ApiTags('streak')
 @ApiBearerAuth()
-@UseGuards(AuthGuard)
+// P2 2026-06-21: + SelfUserGuard chặn IDOR — mọi route `:id`(=userId)/streak PHẢI = token sub.
+@UseGuards(AuthGuard, SelfUserGuard)
 @Controller('users')
 export class StreakController {
   constructor(private readonly streakService: StreakService) {}

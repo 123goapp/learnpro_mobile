@@ -1,13 +1,15 @@
 import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from 'src/common/guards/auth.guard';
+import { SelfUserGuard } from 'src/common/guards/self-user.guard';
 import { responseSuccess } from '@share/utils/response-schema';
 import { LessonHistoryService } from '../services/lesson-history.service';
 import { QueryLessonHistoryDto } from '../dtos/query-history.dto';
 
 @ApiTags('Lesson-History')
 @ApiBearerAuth()
-@UseGuards(AuthGuard)
+// P2 2026-06-21: + SelfUserGuard — `:userId` (ưu tiên hơn `:lessonId`) PHẢI = token sub.
+@UseGuards(AuthGuard, SelfUserGuard)
 @Controller('history')
 export class LessonHistoryController {
   constructor(private readonly lessonHistoryService: LessonHistoryService) {}

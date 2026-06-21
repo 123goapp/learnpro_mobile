@@ -13,6 +13,7 @@ import { appConfig, databaseConfig } from './configs/configs.constants';
 import validationOptions from '@share/validators/validation-options';
 import { AppLoggerMiddleware } from './share/utils/middleware/logger.middleware';
 import { RequestLoggerInterceptor } from './common/interceptors/request-logger.interceptor';
+import { OwnershipShadowInterceptor } from './common/interceptors/ownership-shadow.interceptor';
 import { HttpMetricsInterceptor } from './observability/metrics/http-metrics.interceptor';
 import { initTracing } from './observability/tracing/tracing';
 import { CorrelationIdMiddleware } from './common/middleware/correlation-id.middleware';
@@ -142,6 +143,9 @@ async function bootstrap() {
   app.useGlobalInterceptors(new ClassSerializerInterceptor(app.get(Reflector)));
   app.useGlobalInterceptors(new HttpMetricsInterceptor());
   app.useGlobalInterceptors(new RequestLoggerInterceptor());
+  // P2 2026-06-21 SHADOW (quan sát, KHÔNG chặn): log `[IDOR-SHADOW]` khi userId client gửi ≠ token sub
+  // → bắt luồng cross-user bất ngờ của FE trước khi bật enforce diện rộng. Đã verify FE: kỳ vọng 0 log.
+  app.useGlobalInterceptors(new OwnershipShadowInterceptor());
   const httpLogger = new AppLoggerMiddleware();
   app.use(httpLogger.use.bind(httpLogger));
   const correlationIdMiddleware = new CorrelationIdMiddleware();

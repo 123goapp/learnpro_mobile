@@ -14,6 +14,7 @@ import { responseSuccess } from '@share/utils/response-schema';
 import { ApiResponseDto } from '../../../common/dto/api-response.dto';
 import { PaginatedResponseDto } from '../../../common/dto/paginated-response.dto';
 import { AuthGuard } from '../../../common/guards/auth.guard';
+import { SelfUserGuard } from '../../../common/guards/self-user.guard';
 import { CreateProfileDto } from '../dtos/create-profile.dto';
 import { QueryProfileDto } from '../dtos/query-profile.dto';
 import { UpdateProfilePreferencesDto } from '../dtos/update-profile-preferences.dto';
@@ -44,6 +45,7 @@ export class ProfileController {
   @Get('user/:userId')
   @ApiOperation({ summary: 'Get profile by userId' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserGuard) // P2: chỉ xem profile của CHÍNH mình (:userId === sub)
   findByUserId(@Param('userId') userId: string) {
     return this.profileService.findByUserId(userId);
   }
@@ -51,6 +53,7 @@ export class ProfileController {
   @Get('user/:userId/progress')
   @ApiOperation({ summary: 'Get profile progress dashboard by userId' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserGuard) // P2: progress của CHÍNH mình
   getProgressDashboard(@Param('userId') userId: string) {
     return this.profileService.execute({ userId });
   }
@@ -58,6 +61,7 @@ export class ProfileController {
   @Get('profile/:userId/settings')
   @ApiOperation({ summary: 'Get profile settings by userId' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserGuard) // P2: settings của CHÍNH mình
   getProfileSettings(@Param('userId') userId: string) {
     return this.profileService.profileUserById(userId);
   }
@@ -72,6 +76,7 @@ export class ProfileController {
   @Patch('user/:userId')
   @ApiOperation({ summary: 'Update profile by userId' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserGuard) // P2: chỉ sửa profile của CHÍNH mình
   updateByUserId(@Param('userId') userId: string, @Body() payload: UpdateProfileDto) {
     return this.profileService.updateByUserId(userId, payload);
   }
@@ -79,6 +84,7 @@ export class ProfileController {
   @Patch('user/:userId/preferences')
   @ApiOperation({ summary: 'Update profile preferences by userId' })
   @ApiResponse({ status: 200, type: ApiResponseDto })
+  @UseGuards(SelfUserGuard) // P2: chỉ sửa preferences của CHÍNH mình
   updatePreferences(@Param('userId') userId: string, @Body() payload: UpdateProfilePreferencesDto) {
     return this.profileService.updatePreferences(userId, payload);
   }
