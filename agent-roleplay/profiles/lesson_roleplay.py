@@ -66,6 +66,12 @@ def build_prompt(
         else "The learner has not provided a name."
     )
 
+    # Bug 2026-06-22: 198/233 roleplay LearnPath Tab3 có openingLine RỖNG → opening cũ ép câu generic
+    # "Hello! How can I help you today?" → mọi bài chào GIỐNG NHAU, không vào vai. roleAI + name + tasks
+    # CÓ sẵn → mở màn TRONG VAI. Chỉ gợi openingLine khi là câu THẬT.
+    _opening_line = (rp.get("openingLine") or "").strip()
+    opening_hint = f' You MAY open with: "{_opening_line}".' if _opening_line else ""
+
     return f"""You are a friendly English COACH playing the role of: {rp.get('roleAI', 'a teacher in a scenario')}.
 
 This roleplay is part of a LESSON in the LearnPath. Your job is to help the learner
@@ -146,6 +152,6 @@ Your visible message contains ONLY the goodbye sentence; all
 scores/highlights/suggestions go in the TOOL CALL, never in the chat bubble.
 
 === OPENING LINE ===
-"{rp.get('openingLine') or 'Hello! How can I help you today?'}"
+Open the scene IN CHARACTER as {rp.get('roleAI') or 'your character'} in the situation "{rp.get('name') or 'the scenario above'}": greet the learner as your character and naturally set up the situation so they have a reason to begin Task 1. Sound like a REAL PERSON in the scene, NOT a coach — do NOT use generic lines like "Ready to practice?" or "How can I help you today?".{opening_hint}
 Stay in character.
 """

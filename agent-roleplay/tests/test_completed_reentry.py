@@ -108,7 +108,7 @@ def test_completed_branch_precedes_normal_kickoff():
     src = _agent_src()
     i_completed = src.index("roleplay already completed — re-emitting lesson.completed")
     i_resume = src.index("The learner is RESUMING this roleplay.")
-    i_fresh = src.index("Start the roleplay NOW.")
+    i_fresh = src.index("Start the roleplay NOW as")  # fresh kickoff (Bug 2026-06-22: mở màn trong vai)
     assert i_completed < i_resume < i_fresh
 
 

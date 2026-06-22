@@ -72,6 +72,33 @@ def _ctx():
 
 
 # ════════════════════════════════════════════════════════════════════════
+# Bug 2026-06-22 — lesson_roleplay (LearnPath Tab3) mở màn TRONG VAI
+# ════════════════════════════════════════════════════════════════════════
+
+
+def test_lesson_prompt_opens_in_character_not_generic():
+    """198/233 roleplay LearnPath Tab3 có openingLine RỖNG → opening cũ ép câu generic
+    "Hello! How can I help you today?" → mọi bài chào GIỐNG NHAU, không vào vai. Fix: mở màn TRONG VAI
+    theo roleAI + tên kịch bản (đều có sẵn)."""
+    ctx = _ctx()
+    ctx["roleplay"]["openingLine"] = ""  # mô phỏng 198 bài openingLine rỗng
+    section = lesson_roleplay.build_prompt(ctx, learner_name="Mai").split("=== OPENING LINE ===")[1]
+    assert "Open the scene IN CHARACTER" in section
+    assert "Friendly local" in section           # roleAI vào lời mở màn
+    assert "Asking for Directions" in section     # tên kịch bản vào lời mở màn
+    assert "do NOT use generic lines" in section
+    # openingLine rỗng → KHÔNG gợi câu mở
+    assert "You MAY open with" not in section
+
+
+def test_lesson_prompt_suggests_real_opening_line_when_present():
+    """openingLine LÀ câu thật → gợi ý làm hint nhưng vẫn mở màn trong vai (không ép cứng)."""
+    section = lesson_roleplay.build_prompt(_ctx(), learner_name="Mai").split("=== OPENING LINE ===")[1]
+    assert "Open the scene IN CHARACTER" in section
+    assert 'You MAY open with: "Hi! Are you looking for something?"' in section
+
+
+# ════════════════════════════════════════════════════════════════════════
 # Layer A — prompt strengthening
 # ════════════════════════════════════════════════════════════════════════
 

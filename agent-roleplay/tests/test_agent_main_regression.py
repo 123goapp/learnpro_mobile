@@ -243,6 +243,20 @@ def test_kickoff_uses_generate_reply(agent_main_source):
     assert "session.generate_reply(instructions=kickoff_instructions)" in agent_main_source
 
 
+def test_fresh_kickoff_learning_opens_in_character(agent_main_source):
+    """Bug 2026-06-22: LearnPath Tab3 (profile LEARNING, openingLine rỗng ở 198/233) → kickoff cũ ép nói
+    "Hello!" → MỌI roleplay chào giống nhau + không vào vai. Fix: profile LEARNING mở màn TRONG VAI theo
+    roleAI + scenario. CHỈ áp LEARNING — bottom-bar (ROLEPLAY) + CUSTOM giữ nhánh ép-câu cũ (bug CHỈ ở
+    LearnPath Tab3, KHÔNG đụng bottom-bar)."""
+    src = agent_main_source
+    assert "Start the roleplay NOW as" in src
+    assert "OPEN THE SCENE in character" in src
+    # gate theo profile LEARNING (chỉ LearnPath Tab3)
+    assert "elif sess_state.profile == RoleplayProfileType.LEARNING:" in src
+    # nhánh else (bottom-bar ROLEPLAY + CUSTOM) VẪN giữ ép-câu cũ → KHÔNG đụng bottom-bar
+    assert "Speak this opening line in character" in src
+
+
 def test_user_away_timeout_long(agent_main_source):
     m = re.search(r"user_away_timeout\s*=\s*([0-9.]+)", agent_main_source)
     assert m, "user_away_timeout missing — defaults to 15s, too short"

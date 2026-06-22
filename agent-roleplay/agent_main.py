@@ -1519,6 +1519,26 @@ async def entrypoint(ctx: JobContext) -> None:
             f"Do NOT re-introduce the scenario and do NOT re-ask completed tasks."
         )
         log.info("[kickoff] resume completed=%s remaining=%s", _done, _remaining)
+    elif sess_state.profile == RoleplayProfileType.LEARNING:
+        # Bug 2026-06-22: LearnPath Tab3 (profile LEARNING) — rp.openingLine RỖNG ở 198/233 bài → kickoff
+        # cũ ép nói "Hello!" → MỌI roleplay chào GIỐNG NHAU + không vào vai. roleAI + scenario_name +
+        # tasks CÓ sẵn → để LLM TỰ mở màn TRONG VAI. CHỈ áp cho LEARNING; bottom-bar (ROLEPLAY, có
+        # openingLine thật) + CUSTOM giữ NGUYÊN nhánh else (user: bug CHỈ ở LearnPath Tab3).
+        _scene = sess_state.state.context or sess_state.state.scenario_name or ""
+        _real_open = (
+            sess_state.state.opening_line
+            if sess_state.state.opening_line and sess_state.state.opening_line != "Hello!"
+            else ""
+        )
+        _open_hint = f' You may begin with: "{_real_open}".' if _real_open else ""
+        kickoff_instructions = (
+            f"Start the roleplay NOW as {sess_state.state.ai_persona!r}"
+            + (f" in this situation: {_scene}." if _scene else ".")
+            + " OPEN THE SCENE in character — greet the learner AS your character and naturally set up"
+            " the situation so they can begin the first task."
+            + _open_hint
+            + " Speak ONLY your in-character opening — no explanation or meta-commentary."
+        )
     else:
         kickoff_instructions = (
             f"Start the roleplay NOW. Speak this opening line in character "
