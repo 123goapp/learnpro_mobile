@@ -28,6 +28,8 @@ export enum CoinTransactionSource {
   COMPLETE_LESSON_ROLEPLAY = 'complete_lesson_roleplay', // hoàn thành tab Roleplay
   COMPLETE_ALL_TABS = 'complete_all_tabs', // hoàn thành cả 3 tabs trong 1 lesson
   PRONUNCIATION_MILESTONE_80 = 'pronunciation_milestone_80',
+  // 2026-06-22: đạt điểm TỔNG (overallScore Home) >= 90 lần đầu → +20 coin.
+  SCORE_MILESTONE_90 = 'score_milestone_90',
 }
 @Entity('coin_transactions')
 @Index('idx_coin_tx_user', ['userId'])

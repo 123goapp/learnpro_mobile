@@ -106,6 +106,16 @@ export class User extends AppBaseEntity {
   })
   isPronunciationMilestoneRewarded: boolean;
 
+  // 2026-06-22: cờ one-time cho milestone "đạt điểm TỔNG (overallScore Home) >= 90
+  // lần đầu" → +20 coin (SCORE_MILESTONE_90). Tách RIÊNG cờ pronunciation cũ (giữ
+  // data lịch sử) — đây là milestone điểm tổng, không phải phát âm.
+  @Column({
+    name: 'is_total_score_milestone_rewarded',
+    type: 'boolean',
+    default: false,
+  })
+  isTotalScoreMilestoneRewarded: boolean;
+
   @Column({
     name: 'response_length',
     type: 'enum',

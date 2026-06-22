@@ -2348,23 +2348,27 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
 
     const userRepo = this.dataSource.getRepository(User);
     const rewardUser = await userRepo.findOne({ where: { id: userId } });
+    // 2026-06-22: Milestone "đạt điểm TỔNG >= 90 lần đầu" → +20 coin.
+    // SỬA bug: trigger cũ = điểm PHÁT ÂM (dimension) > 80 → +80, KHÔNG khớp thiết kế
+    // "đạt 90 điểm tổng → +20". overallScore = điểm tổng Home (dòng ~2276). Dùng cờ
+    // RIÊNG isTotalScoreMilestoneRewarded (one-time); giữ nguyên cờ/source pronunciation
+    // cũ cho data lịch sử (additive, §1.2).
     if (
       rewardUser &&
-      !rewardUser.isPronunciationMilestoneRewarded &&
-      typeof pronunciation === 'number' &&
-      pronunciation > 80
+      !rewardUser.isTotalScoreMilestoneRewarded &&
+      typeof overallScore === 'number' &&
+      overallScore >= 90
     ) {
       await this.coinService.applyBySource(
         userId,
-        CoinTransactionSource.PRONUNCIATION_MILESTONE_80,
+        CoinTransactionSource.SCORE_MILESTONE_90,
       );
-      // Bug 2026-06-11: trước đây `userRepo.save(rewardUser)` GHI ĐÈ CẢ entity
-      // bằng `rewardUser` đã load TỪ TRƯỚC applyBySource (balance cũ) → xoá mất
-      // +80 mà applyBySource vừa cộng (balance lệch SUM(tx) đúng 80). Chỉ update
-      // ĐÚNG cột cờ, KHÔNG đụng balance.
+      // Bug 2026-06-11 (GIỮ): chỉ update ĐÚNG cột cờ qua userRepo.update, TUYỆT ĐỐI
+      // KHÔNG userRepo.save(rewardUser) (sẽ ghi đè balance cũ đã load → xoá mất coin
+      // applyBySource vừa cộng).
       await userRepo.update(
         { id: userId },
-        { isPronunciationMilestoneRewarded: true },
+        { isTotalScoreMilestoneRewarded: true },
       );
     }
 

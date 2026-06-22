@@ -143,6 +143,7 @@ export class CoinService {
     [CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY]: 10,
     [CoinTransactionSource.COMPLETE_ALL_TABS]: 20,
     [CoinTransactionSource.PRONUNCIATION_MILESTONE_80]: 80,
+    [CoinTransactionSource.SCORE_MILESTONE_90]: 20,
   };
 
   private resolveAmount(source: CoinTransactionSource, amountOverride?: number) {
