@@ -34,6 +34,20 @@ def _agent_src() -> str:
     return (AGENT_DIR / "agent_main.py").read_text(encoding="utf-8")
 
 
+def test_task_completion_persists_summary_before_spoken_wrapup():
+    """Bug 2026-06-22: xong 3 task nhưng ẩn app TRƯỚC khi agent nói tổng kết → _emit_completion_summary
+    (persist summaryFeedback SAU wait_for_playout) không chạy tới → summaryFeedback rỗng → reconnect
+    (completed-reentry im lặng) re-emit placeholder → màn Kết quả TRỐNG. Fix: task-completion path persist
+    summaryFeedback NGAY (trước spawn wrap-up nói) → ẩn app vẫn còn summary trong DB."""
+    src = _agent_src()
+    idx_persist = src.find("early persist feedback failed")
+    idx_spawn = src.find("asyncio.create_task(_emit_completion_summary(sess))")
+    assert idx_persist != -1, "thiếu early-persist summaryFeedback trong task-completion path"
+    assert idx_spawn != -1, "thiếu spawn _emit_completion_summary"
+    assert idx_persist < idx_spawn, "early-persist PHẢI trước spawn wrap-up (để summary có sẵn nếu ẩn app)"
+    assert "update_roleplay_feedback(" in src
+
+
 def test_persist_has_force_complete_param():
     src = _agent_src()
     assert "def persist(self, force_complete: bool = False)" in src

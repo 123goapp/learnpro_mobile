@@ -45,11 +45,35 @@ describe('getOverallScoreMap — id-space mapping (điểm lesson toàn 89)', ()
     expect(body).toContain(
       'eh.evaluation_type = $3 AND eh.lesson_id = lb."learningLessonId"',
     );
-    expect(body).toContain('GROUP BY lb."id"');
+    // bundle id vẫn là khóa lesson (giờ qua alias CTE "lessonId" thay GROUP BY lb."id" trực tiếp)
+    expect(body).toContain('lb."id" AS "lessonId"');
   });
 
   it('KHÔNG còn lọc mù `eh.lesson_id = ANY($2` (id-space mismatch cũ)', () => {
     const body = overallScoreMapBody();
     expect(body).not.toContain('eh.lesson_id = ANY($2');
+  });
+});
+
+/**
+ * 2026-06-22 — Bug [điểm Item lesson Home LỆCH Results, rõ từ lesson 4]. Verify DB user 747fb6e9:
+ * lesson 4 LEARNING 17 row / 8 NULL final_score (bước vocab/grammar không có điểm phát âm). Home cũ
+ * `AVG(COALESCE(final_score,0))` biến null→0 → 87 tụt 46; Results `avg(finalScore)` BỎ null = 87.
+ * Fix: `AVG(s.fs)` (SQL AVG bỏ null) + chỉ AVG session MỚI NHẤT (gap 10' = SESSION_GAP_MS) cho khớp
+ * tuyệt đối Results. (verify: lesson 4 Home 75 = Results 75; lesson 1-3 không đổi.)
+ */
+describe('getOverallScoreMap — 2026-06-22 khớp Results (bỏ null + latest-session)', () => {
+  it('per-tab AVG BỎ null (AVG(s.fs)) — KHÔNG còn COALESCE→0 (null kéo điểm xuống)', () => {
+    const body = overallScoreMapBody();
+    expect(body).toContain('AVG(s.fs)');
+    expect(body).not.toContain('AVG(COALESCE(eh.final_score, 0))');
+    expect(body).not.toContain('COALESCE(s.fs, 0)');
+  });
+  it('chỉ session MỚI NHẤT — gom session per (bundle,tab) theo gap 10 phút', () => {
+    const body = overallScoreMapBody();
+    expect(body).toContain("interval '10 minutes'");
+    expect(body).toContain('gapped AS');
+    expect(body).toContain('sessioned AS');
+    expect(body).toContain('MAX(session_idx)');
   });
 });

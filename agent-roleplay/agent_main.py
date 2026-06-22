@@ -751,6 +751,19 @@ async def end_roleplay(
         sess.pending_summary = summary
         s.is_finished = True
         sess.persist()
+        # Bug 2026-06-22: persist summaryFeedback NGAY (TRƯỚC khi nói wrap-up). Nếu user ẩn app giữa
+        # lúc agent đang nói tổng kết → _emit_completion_summary (persist SAU playout, dòng ~401) KHÔNG
+        # chạy tới → summaryFeedback rỗng → reconnect (completed-reentry im lặng) re-emit placeholder →
+        # màn Kết quả trống. Persist sớm ở đây để summary đã nằm DB trước event client có thể lỡ;
+        # _emit_completion_summary vẫn re-persist sau playout (idempotent, cùng data).
+        try:
+            update_roleplay_feedback(
+                sess.db_cfg,
+                history_id=s.history_roleplay_id,  # type: ignore[arg-type]
+                feedback=summary,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("[end_roleplay] early persist feedback failed: %s", e)
         if not sess.completion_wrapup_started:
             sess.completion_wrapup_started = True
             asyncio.create_task(_emit_completion_summary(sess))

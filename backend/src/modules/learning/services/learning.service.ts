@@ -735,21 +735,47 @@ export class LearningService {
     // lesson_bundle, match eval theo ĐÚNG cột id của từng tab (discriminate bằng
     // evaluation_type để KHÔNG đụng id-space chéo — vd roleplayId trùng learningLessonId
     // của bundle khác), rồi gộp về bundle id để overall = blend đủ 3 tab.
+    // Bug 2026-06-22 (điểm Item lesson Home LỆCH điểm tổng kết Results, rõ từ lesson 4 — verify DB
+    // user 747fb6e9): 2 chỗ khác Results. (1) GỐC CHÍNH: Home cũ `AVG(COALESCE(final_score,0))` biến
+    // utterance NULL-score (bước vocab/grammar KHÔNG có điểm phát âm) thành 0 → lesson 4 có 8/17 row null
+    // → kéo LEARNING 87→46; còn Results dùng `avg(finalScore)` BỎ null (=87). → đổi `AVG(final_score)`
+    // (SQL AVG tự bỏ null) cho khớp Results. (2) Phụ: Home avg MỌI session, Results chỉ session MỚI NHẤT
+    // → gom theo time-gap 10' (= SESSION_GAP_MS session-delta.util) cho khớp tuyệt đối khi học lại.
+    // Lesson 1-3 (0 null, 1 session) → giữ nguyên.
     const rows = await this.dataSource.query(
       `
-        SELECT
-          lb."id" AS "lessonId",
-          eh.evaluation_type AS "evaluationType",
-          AVG(COALESCE(eh.final_score, 0)) AS "avgScore"
-        FROM "lesson_bundle" lb
-        JOIN "evaluation_histories" eh ON (
-          (eh.evaluation_type = $3 AND eh.lesson_id = lb."learningLessonId")
-          OR (eh.evaluation_type = $4 AND eh.lesson_id = lb."speakId")
-          OR (eh.evaluation_type = $5 AND eh.lesson_id = lb."roleplayId")
+        WITH matched AS (
+          SELECT lb."id" AS "lessonId", eh.evaluation_type AS et,
+                 eh.final_score AS fs, eh.created_at AS ca
+          FROM "lesson_bundle" lb
+          JOIN "evaluation_histories" eh ON (
+            (eh.evaluation_type = $3 AND eh.lesson_id = lb."learningLessonId")
+            OR (eh.evaluation_type = $4 AND eh.lesson_id = lb."speakId")
+            OR (eh.evaluation_type = $5 AND eh.lesson_id = lb."roleplayId")
+          )
+          WHERE eh.user_id = $1 AND lb."id" = ANY($2::int[])
+        ),
+        gapped AS (
+          SELECT "lessonId", et, fs, ca,
+                 CASE WHEN ca - LAG(ca) OVER (PARTITION BY "lessonId", et ORDER BY ca)
+                      > interval '10 minutes' THEN 1 ELSE 0 END AS new_session
+          FROM matched
+        ),
+        sessioned AS (
+          SELECT "lessonId", et, fs,
+                 SUM(new_session) OVER (PARTITION BY "lessonId", et ORDER BY ca) AS session_idx
+          FROM gapped
+        ),
+        latest AS (
+          SELECT "lessonId", et, MAX(session_idx) AS max_idx
+          FROM sessioned GROUP BY "lessonId", et
         )
-        WHERE eh.user_id = $1
-          AND lb."id" = ANY($2::int[])
-        GROUP BY lb."id", eh.evaluation_type
+        SELECT s."lessonId" AS "lessonId", s.et AS "evaluationType",
+               AVG(s.fs) AS "avgScore"
+        FROM sessioned s
+        JOIN latest l ON l."lessonId" = s."lessonId" AND l.et = s.et
+                     AND s.session_idx = l.max_idx
+        GROUP BY s."lessonId", s.et
       `,
       [
         userId,
