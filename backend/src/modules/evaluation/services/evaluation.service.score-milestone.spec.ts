@@ -1,16 +1,16 @@
 /**
- * 2026-06-22 — Bug [đạt 90 điểm TỔNG lần đầu thưởng SAI coin: +80 thay vì +20].
+ * 2026-06-22 — Bug [đạt 90 điểm TỔNG lần đầu thưởng SAI coin: +80 thay vì +20] + [milestone gift FE lỗi].
  *
- * Milestone cũ trong `updateOverallUserSummary` trigger theo điểm PHÁT ÂM (dimension)
- * `pronunciation > 80` → source `PRONUNCIATION_MILESTONE_80` = +80 coin. Thiết kế đúng
- * (user chốt): đạt điểm TỔNG (`overallScore` Home) >= 90 lần đầu → +20 coin.
+ * Milestone cũ trigger theo điểm PHÁT ÂM (dimension) `pronunciation > 80` → +80. Thiết kế đúng
+ * (user chốt): đạt điểm TỔNG (`overallScore` Home) >= 90 lần đầu → +20.
  *
- * Fix: trigger `overallScore >= 90` + source MỚI `SCORE_MILESTONE_90` (=20) + cờ one-time
- * `isTotalScoreMilestoneRewarded`. GIỮ source/cờ pronunciation cũ cho data lịch sử (additive §1.2).
+ * Fix: trigger `overallScore >= 90` + cờ one-time `isTotalScoreMilestoneRewarded` + grant ĐÚNG
+ * source `PRONUNCIATION_MILESTONE_80` (amount 80→20). ⚠️ Phải dùng `pronunciation_milestone_80`
+ * (KHÔNG phải `score_milestone_90` của f849ffc) vì FE màn "nhận coin" check/poll ĐÚNG source này
+ * (LearningViewModel.loadCoinHistoryForPronMilestone + receive(.pronunciationMilestone), threshold
+ * total≥90, reward 20) → grant đúng source = gift hiện đúng, hết lỗi mismatch.
  *
- * Source-lock (grant nằm trong updateOverallUserSummary DB-heavy → scan source, như các
- * spec evaluation khác). FAIL trên code cũ (overallScore>=90 / SCORE_MILESTONE_90 chưa có),
- * PASS sau fix.
+ * Source-lock (grant trong updateOverallUserSummary DB-heavy → scan source).
  */
 import * as fs from 'fs';
 import * as path from 'path';
@@ -22,18 +22,23 @@ const COIN_SRC = fs.readFileSync(
 );
 
 describe('Score milestone — đạt điểm TỔNG >= 90 lần đầu → +20 (Bug 2026-06-22)', () => {
-  it('coin.service: SCORE_MILESTONE_90 thưởng 20 coin', () => {
-    expect(COIN_SRC).toContain('[CoinTransactionSource.SCORE_MILESTONE_90]: 20');
+  it('coin.service: PRONUNCIATION_MILESTONE_80 = 20 coin (đổi từ 80 — FE poll đúng source này)', () => {
+    expect(COIN_SRC).toContain('[CoinTransactionSource.PRONUNCIATION_MILESTONE_80]: 20');
+    expect(COIN_SRC).not.toContain('[CoinTransactionSource.PRONUNCIATION_MILESTONE_80]: 80');
   });
 
-  it('grant: trigger overallScore>=90 + source SCORE_MILESTONE_90 + cờ isTotalScoreMilestoneRewarded', () => {
+  it('grant: trigger overallScore>=90 + source PRONUNCIATION_MILESTONE_80 (FE-polled) + cờ isTotalScoreMilestoneRewarded', () => {
     expect(EVAL_SRC).toContain('!rewardUser.isTotalScoreMilestoneRewarded');
     expect(EVAL_SRC).toContain('overallScore >= 90');
-    expect(EVAL_SRC).toContain('CoinTransactionSource.SCORE_MILESTONE_90');
+    expect(EVAL_SRC).toContain('CoinTransactionSource.PRONUNCIATION_MILESTONE_80');
     expect(EVAL_SRC).toContain('isTotalScoreMilestoneRewarded: true');
   });
 
-  it('KHÔNG còn grant milestone CŨ phát-âm>80 (+80 PRONUNCIATION_MILESTONE_80) trong evaluation.service', () => {
-    expect(EVAL_SRC).not.toContain('CoinTransactionSource.PRONUNCIATION_MILESTONE_80');
+  it('KHÔNG còn grant CoinTransactionSource.SCORE_MILESTONE_90 trong evaluation.service (FE không poll source đó)', () => {
+    expect(EVAL_SRC).not.toContain('CoinTransactionSource.SCORE_MILESTONE_90');
+  });
+
+  it('KHÔNG còn grant milestone theo phát-âm>80 (pronunciation > 80) trong evaluation.service', () => {
+    expect(EVAL_SRC).not.toContain('pronunciation > 80');
   });
 });

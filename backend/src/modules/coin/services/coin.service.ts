@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, Like, Repository } from 'typeorm';
 
 const DAILY_LOGIN_REWARD = 2;
 import { User } from '@modules/user/entities/user.entity';
@@ -142,8 +142,9 @@ export class CoinService {
     [CoinTransactionSource.COMPLETE_LESSON_SPEAK]: 5,
     [CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY]: 10,
     [CoinTransactionSource.COMPLETE_ALL_TABS]: 20,
-    [CoinTransactionSource.PRONUNCIATION_MILESTONE_80]: 80,
-    [CoinTransactionSource.SCORE_MILESTONE_90]: 20,
+    // 2026-06-22: milestone "đạt điểm TỔNG >= 90 lần đầu" → +20 (đổi từ 80; FE poll source này).
+    [CoinTransactionSource.PRONUNCIATION_MILESTONE_80]: 20,
+    [CoinTransactionSource.SCORE_MILESTONE_90]: 20, // deployed f849ffc, nay KHÔNG dùng (giữ additive)
   };
 
   private resolveAmount(source: CoinTransactionSource, amountOverride?: number) {
@@ -301,6 +302,54 @@ export class CoinService {
     amountOverride?: number,
   ) {
     return this.applyBySource(userId, source, amountOverride, undefined, idempotencyKey);
+  }
+
+  /**
+   * 2026-06-22: Trạng thái thưởng HOÀN THÀNH cho FE màn "nhận coin".
+   *
+   * Bug: FE cũ poll getCoins tìm "tx MỚI kể từ receive()" → RACE với grant ở choke-point
+   * (grant nằm ở request/thời điểm KHÁC + idempotent + buffer 5') → lúc lỗi lúc không.
+   *
+   * READ-ONLY + DETERMINISTIC: kiểm tra coin của (source, lessonId) ĐÃ grant chưa (qua
+   * idempotency_key `complete_*:${userId}:${lessonId}:a%` — khớp key choke-point MỌI attempt).
+   * Grant vẫn nằm ở choke-point (đã verify hoàn thành) → endpoint KHÔNG tự grant → an toàn,
+   * KHÔNG exploit "claim coin bài chưa học". FE đọc `rewarded` → biết CHẮC coin đã cộng.
+   */
+  async getCompletionRewardStatus(
+    userId: string,
+    source: CoinTransactionSource,
+    lessonId?: number,
+  ): Promise<{ rewarded: boolean; amount: number; balanceAfter: number }> {
+    const amount = this.sourceAmountMap[source] ?? 0;
+
+    // Milestone "đạt điểm TỔNG >= 90" — one-time/user, grant qua applyBySource (idempotency_key NULL)
+    // → check theo SOURCE (không lesson-keyed). FE màn nhận coin gọi không cần lessonId.
+    if (source === CoinTransactionSource.PRONUNCIATION_MILESTONE_80) {
+      const hit = await this.txRepo.findOne({ where: { userId, source }, select: ['id'] });
+      const { balance } = await this.getUserBalance(userId);
+      return { rewarded: !!hit, amount, balanceAfter: balance };
+    }
+
+    const prefixBySource: Partial<Record<CoinTransactionSource, string>> = {
+      [CoinTransactionSource.COMPLETE_LESSON_LEARN]: 'complete_learn',
+      [CoinTransactionSource.COMPLETE_LESSON_SPEAK]: 'complete_speak',
+      [CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY]: 'complete_roleplay',
+      [CoinTransactionSource.COMPLETE_ALL_TABS]: 'complete_all_tabs',
+    };
+    const prefix = prefixBySource[source];
+    if (!prefix) {
+      throw new BadRequestException('UNSUPPORTED_REWARD_SOURCE');
+    }
+    if (!lessonId) {
+      throw new BadRequestException('lessonId required for completion reward');
+    }
+    // `:${lessonId}:a%` khớp ĐÚNG lessonId (12 KHÔNG match 123) ở mọi attempt.
+    const existing = await this.txRepo.findOne({
+      where: { userId, source, idempotencyKey: Like(`${prefix}:${userId}:${lessonId}:a%`) },
+      select: ['id'],
+    });
+    const { balance } = await this.getUserBalance(userId);
+    return { rewarded: !!existing, amount, balanceAfter: balance };
   }
 
   private isUniqueViolation(err: unknown): boolean {

@@ -2349,10 +2349,11 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
     const userRepo = this.dataSource.getRepository(User);
     const rewardUser = await userRepo.findOne({ where: { id: userId } });
     // 2026-06-22: Milestone "đạt điểm TỔNG >= 90 lần đầu" → +20 coin.
-    // SỬA bug: trigger cũ = điểm PHÁT ÂM (dimension) > 80 → +80, KHÔNG khớp thiết kế
-    // "đạt 90 điểm tổng → +20". overallScore = điểm tổng Home (dòng ~2276). Dùng cờ
-    // RIÊNG isTotalScoreMilestoneRewarded (one-time); giữ nguyên cờ/source pronunciation
-    // cũ cho data lịch sử (additive, §1.2).
+    // Trigger = overallScore (điểm tổng Home, ~2276) >= 90; cờ one-time isTotalScoreMilestoneRewarded.
+    // ⚠️ DÙNG source PRONUNCIATION_MILESTONE_80 (KHÔNG phải score_milestone_90) vì FE màn "nhận coin"
+    // check/poll ĐÚNG source này (LearningViewModel.loadCoinHistoryForPronMilestone +
+    // receive(.pronunciationMilestone), trigger total≥90 + reward 20). Grant đúng source = gift hiện
+    // đúng, hết mismatch (sửa f849ffc). amount đổi 80→20 ở sourceAmountMap.
     if (
       rewardUser &&
       !rewardUser.isTotalScoreMilestoneRewarded &&
@@ -2361,7 +2362,7 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
     ) {
       await this.coinService.applyBySource(
         userId,
-        CoinTransactionSource.SCORE_MILESTONE_90,
+        CoinTransactionSource.PRONUNCIATION_MILESTONE_80,
       );
       // Bug 2026-06-11 (GIỮ): chỉ update ĐÚNG cột cờ qua userRepo.update, TUYỆT ĐỐI
       // KHÔNG userRepo.save(rewardUser) (sẽ ghi đè balance cũ đã load → xoá mất coin
