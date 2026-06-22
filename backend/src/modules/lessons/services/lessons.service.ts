@@ -540,7 +540,12 @@ export class LessonsService {
           score: percentVocabs,
         },
       ],
-      deltaAverageScore: previousAverageScore !== null ? averageScore - previousAverageScore : null,
+      // Bug 2026-06-22: previous=0 (cluster bước vocab/grammar final_score NULL → avgBy=0) KHÔNG phải
+      // lần học trước THẬT → delta null (tránh delta = current − 0 = full score ở lesson học lần đầu có vocab).
+      deltaAverageScore:
+        previousAverageScore !== null && previousAverageScore > 0
+          ? averageScore - previousAverageScore
+          : null,
       // deltaAverageScore: 11,
     };
   }
@@ -1157,7 +1162,11 @@ Yêu cầu:
           true,
         );
 
-      const hasPrevious = previousHistories.length > 0;
+      // Bug 2026-06-22 (delta = full score ở lesson học lần đầu): "previous session" có thể là cluster
+      // bước vocab/grammar (final_score=NULL → avg 0), KHÔNG phải lần học trước THẬT (splitLatestSessions
+      // gom theo time-gap nên tách phase vocab khỏi phase speak). Chỉ coi là có-previous khi previous CÓ
+      // điểm thật (>0); nếu không → delta = current − 0 = full score (sai). Lesson 1-3 (0 null) không dính.
+      const hasPrevious = previousHistories.length > 0 && previousAverageTabScore > 0;
 
       return {
         lessonBundleId,
