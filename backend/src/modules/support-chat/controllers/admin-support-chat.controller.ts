@@ -56,7 +56,9 @@ export class AdminSupportChatController {
     @Param('conversationId') conversationId: string,
     @Query() query: PaginationQueryDto,
   ) {
-    return this.supportChatService.getConversationMessages(conversationId, query);
+    // Bug 2026-06-23: markSeenByUser=false — admin xem thread KHÔNG được đánh dấu tin admin là
+    // "user đã xem" (làm badge unread của user về 0 sai). Admin "đã xem" track riêng qua mark-seen.
+    return this.supportChatService.getConversationMessages(conversationId, query, false);
   }
 
   @Post('conversations/mark-seen')

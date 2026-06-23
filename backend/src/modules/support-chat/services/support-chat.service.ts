@@ -282,18 +282,29 @@ export class SupportChatService {
     });
   }
 
-  async getConversationMessages(conversationId: string, query: PaginationQueryDto) {
+  // Bug 2026-06-23: `markSeenByUser` CHỈ true khi CHÍNH USER mở hội thoại (support-chat.controller).
+  // ADMIN xem thread (admin panel, admin-support-chat.controller) PHẢI truyền false — nếu không, admin
+  // mở để đọc/trả lời sẽ đánh dấu CHÍNH tin admin là "user đã xem" (isSeenByUser=true) →
+  // countUnreadAdminMessages = 0 → badge `unreadAdminMessages` (getProfileSettings) của user LUÔN 0
+  // dù user chưa đọc.
+  async getConversationMessages(
+    conversationId: string,
+    query: PaginationQueryDto,
+    markSeenByUser = true,
+  ) {
     const conversation = await this.conversationRepo.findOne({ where: { id: conversationId } });
     if (!conversation) throw new NotFoundException('Conversation not found');
 
-    await this.messageRepo.update(
-      {
-        conversationId,
-        senderType: SupportSenderType.ADMIN,
-        isSeenByUser: false,
-      },
-      { isSeenByUser: true },
-    );
+    if (markSeenByUser) {
+      await this.messageRepo.update(
+        {
+          conversationId,
+          senderType: SupportSenderType.ADMIN,
+          isSeenByUser: false,
+        },
+        { isSeenByUser: true },
+      );
+    }
 
     await this.cacheInvalidation.invalidateSupportChat(conversation.userId, conversationId);
 
