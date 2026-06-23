@@ -24,6 +24,8 @@ import { JwtModule } from '@nestjs/jwt';
 import { ScheduleModule } from '@nestjs/schedule';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { AppAttestModule } from './modules/app-attest/app-attest.module';
+import { AppAttestGuard } from './modules/app-attest/guards/app-attest.guard';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { PrometheusModule } from '@willsoto/nestjs-prometheus';
 import { DataSource, DataSourceOptions } from 'typeorm';
@@ -129,12 +131,19 @@ import { AgentContextModule } from '@modules/agent-context/agent-context.module'
     SupportChatModule,
     HealthModule,
     AgentContextModule,
+    AppAttestModule,
   ],
   controllers: [AppController],
   providers: [
     {
       provide: APP_GUARD,
       useClass: ThrottlerGuard,
+    },
+    // 2026-06-23: App Attest guard GLOBAL (mục 3) — MONITOR mặc định (chỉ log; enforce qua env
+    // APP_ATTEST_ENFORCE). Chưa cấu hình Team/Bundle ID → no-op (fail-open).
+    {
+      provide: APP_GUARD,
+      useClass: AppAttestGuard,
     },
     // Mục 4b 2026-06-21: session-revocation (SHADOW mặc định) — revoke access token qua session Redis.
     {
