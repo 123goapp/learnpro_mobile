@@ -102,31 +102,21 @@ export class AuthService {
     return { accessToken, refreshToken, sessionId };
   }
 
-  private async evictIfExists(userId: string) {
-    const sessionCache = await this.redisService.getCache<SessionCache>(this.sessionKey(userId));
-
-    if (sessionCache?.sessionId) {
-      await Promise.all([
-        sessionCache.pushToken
-          ? this.firebaseService.sendSilentLogout(sessionCache.pushToken, sessionCache.sessionId)
-          : Promise.resolve(),
-        this.redisService.clearCache(this.sessionKey(userId)),
-        this.redisService.clearCache(this.refreshKey(sessionCache.sessionId)),
-      ]);
-    }
-  }
-
-  private async assertSessionOwnerOrThrow(userId: string, deviceId: string, isNew: boolean) {
-    if (isNew) return;
-
+  /**
+   * 2026-06-23 — SINGLE-DEVICE (yêu cầu user): 1 thiết bị/lúc, máy ĐĂNG NHẬP TRƯỚC giữ session.
+   * Login máy MỚI (deviceId KHÁC) khi đã có session active → throw ACCOUNT_IN_USE (405) → FE hiện
+   * `SessionConflictPopup` "Only one active session is allowed" + CHẶN (KHÔNG force-login/takeover —
+   * user chốt). Muốn dùng máy mới: ĐĂNG XUẤT máy cũ trước (⚠️ FE logout PHẢI gọi `POST /auth/logout`
+   * để xoá session BE — hiện FE chỉ Firebase/Google signOut + clear local → handoff FE).
+   * KHÔNG skip theo isNew → chặn STRICT kể cả user mới; cùng deviceId (re-login chính máy đó) vẫn qua.
+   */
+  private async assertSessionOwnerOrThrow(userId: string, deviceId: string) {
     const activeSession = await this.redisService.getCache<SessionCache>(this.sessionKey(userId));
-    if (!activeSession?.sessionId) {
-      return;
-    }
-
+    if (!activeSession?.sessionId) return; // chưa có session → cho login (máy đầu tiên)
     if (activeSession.deviceId !== deviceId) {
       throw new HttpException(AUTH_ERROR.ACCOUNT_IN_USE, HttpStatus.METHOD_NOT_ALLOWED);
     }
+    // cùng deviceId (re-login chính máy đó) → qua; issueTokens cấp session mới đè session cũ.
   }
 
   private async withAuthLock<T>(key: string, ttlSeconds: number, action: () => Promise<T>) {
@@ -342,7 +332,8 @@ export class AuthService {
     const { accessToken, refreshToken } = await this.withUserLoginLock(finalUserId, async () => {
       const currentUser = await this.userRepository.findOne({ where: { id: finalUserId } });
       const currentIsNew = Boolean(currentUser?.isNew);
-      await this.assertSessionOwnerOrThrow(finalUserId, payload.deviceId, currentIsNew);
+      // Single-device: chặn nếu đã có session active ở thiết bị KHÁC (máy đầu thắng → ACCOUNT_IN_USE).
+      await this.assertSessionOwnerOrThrow(finalUserId, payload.deviceId);
       isNew = currentIsNew;
       return this.issueTokens(finalUserId, payload.deviceId, payload.deviceCategory, payload.pushToken);
     });
@@ -404,7 +395,8 @@ export class AuthService {
     const { accessToken, refreshToken } = await this.withUserLoginLock(savedUser.id, async () => {
       const currentUser = await this.userRepository.findOne({ where: { id: savedUser.id } });
       const currentIsNew = Boolean(currentUser?.isNew);
-      await this.assertSessionOwnerOrThrow(savedUser.id, payload.deviceId, currentIsNew);
+      // Single-device: chặn nếu đã có session active ở thiết bị KHÁC (máy đầu thắng → ACCOUNT_IN_USE).
+      await this.assertSessionOwnerOrThrow(savedUser.id, payload.deviceId);
       isNew = currentIsNew;
       return this.issueTokens(savedUser.id, payload.deviceId, payload.deviceCategory, payload.pushToken);
     });
