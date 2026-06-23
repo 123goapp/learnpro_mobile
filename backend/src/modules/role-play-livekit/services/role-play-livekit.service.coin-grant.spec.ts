@@ -69,6 +69,10 @@ function buildService(roleplays: RoleplayRow[], histories: HistoryRow[]) {
     cacheLivekitRoleplayService as never,
     historyService as never,
     coinService as never,
+    // PRE-EXISTING constructor drift: service thêm 2 dep (cacheInvalidation, eventEmitter) sau khi
+    // spec viết → bù stub để spec compile + chạy (coin-grant path không gọi 2 cái này).
+    { invalidateLearning: () => Promise.resolve() } as never, // cacheInvalidation
+    { emit: () => undefined } as never, // eventEmitter
   );
 
   return { service, applyBySourceOnce };
@@ -77,7 +81,7 @@ function buildService(roleplays: RoleplayRow[], histories: HistoryRow[]) {
 const USER = 'user-1';
 
 describe('RoleplayLivekitService — agent-flow completion coin grant (Home list hook)', () => {
-  it('grants +30 (override) for a completed non-LEARNING standalone roleplay', async () => {
+  it('non-LEARNING standalone (bottom-bar) → STANDALONE_ROLEPLAY_COMPLETED (+30 từ map)', async () => {
     const { service, applyBySourceOnce } = buildService(
       [{ id: 1104, categoryId: 1, levelId: 1, typeLearning: 'ROLEPLAY' }],
       [{ roleplayId: 1104, completionStatus: true, progressRoleplay: [{}] }],
@@ -87,9 +91,8 @@ describe('RoleplayLivekitService — agent-flow completion coin grant (Home list
 
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
-      CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+      CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED,
       `complete_roleplay:${USER}:1104:a1`,
-      30,
     );
   });
 
@@ -105,7 +108,6 @@ describe('RoleplayLivekitService — agent-flow completion coin grant (Home list
       USER,
       CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
       `complete_roleplay:${USER}:31:a1`,
-      undefined,
     );
   });
 
@@ -136,9 +138,8 @@ describe('RoleplayLivekitService — agent-flow completion coin grant (Home list
 
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
-      CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+      CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED,
       `complete_roleplay:${USER}:1104:a1`,
-      30,
     );
   });
 
@@ -154,9 +155,8 @@ describe('RoleplayLivekitService — agent-flow completion coin grant (Home list
 
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
-      CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+      CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED,
       `complete_roleplay:${USER}:1104:a2`,
-      30,
     );
   });
 
@@ -178,7 +178,8 @@ describe('RoleplayLivekitService coin grant — source lock', () => {
 
   it('grants the roleplay completion coin with the shared idempotency key', () => {
     expect(source).toContain('complete_roleplay:${userId}:${roleplayId}:a${attempt}');
-    expect(source).toContain('COMPLETE_LESSON_ROLEPLAY');
+    expect(source).toContain('COMPLETE_LESSON_ROLEPLAY'); // nhánh LearnPath
+    expect(source).toContain('STANDALONE_ROLEPLAY_COMPLETED'); // nhánh bottom-bar/standalone
   });
 
   it('uses idempotent applyBySourceOnce (never the unkeyed applyBySource)', () => {

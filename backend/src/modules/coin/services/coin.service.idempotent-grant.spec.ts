@@ -118,6 +118,7 @@ describe('CoinService — one-time completion grants are idempotent (Bug 3)', ()
       dataSource as never,
       logger as never,
       cacheInvalidation as never,
+      { emitAsync: async () => [] } as never, // eventEmitter (grant-on-demand) — no-op cho idempotent tests
     );
   });
 
@@ -236,6 +237,24 @@ describe('CoinService — one-time completion grants are idempotent (Bug 3)', ()
 
     const credit = txStore.filter(
       (t) => t.source === CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+    );
+    expect(credit).toHaveLength(1);
+    expect(credit[0].amount).toBe(30);
+  });
+
+  // 2026-06-23: bottom-bar/My RolePlay grant qua source RIÊNG STANDALONE_ROLEPLAY_COMPLETED,
+  // amount +30 lấy thẳng từ sourceAmountMap (KHÔNG cần override) → Coin History phân biệt rõ.
+  it('grants +30 cho STANDALONE_ROLEPLAY_COMPLETED (bottom-bar) qua sourceAmountMap', async () => {
+    const res = await service.applyBySourceOnce(
+      USER_ID,
+      CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED,
+      `complete_roleplay:${USER_ID}:2222`,
+    );
+    expect(res.balance).toBe(130);
+    expect(balance).toBe(130);
+
+    const credit = txStore.filter(
+      (t) => t.source === CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED,
     );
     expect(credit).toHaveLength(1);
     expect(credit[0].amount).toBe(30);

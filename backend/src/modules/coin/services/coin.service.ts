@@ -15,6 +15,10 @@ import { CoinHistoryQueryDto } from '../dtos/coin-history-query.dto';
 import { SpendCoinDto } from '../dtos/spend-coin.dto';
 import { WinstonLoggerService } from '@modules/logger/services/logger.service';
 import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+
+/** Event reward-status phát để CHOKE-POINT (learning/roleplay) grant on-demand (verify hoàn thành + idempotent). */
+export const COIN_COMPLETION_ENSURE_EVENT = 'coin.completion.ensure';
 
 @Injectable()
 export class CoinService {
@@ -28,6 +32,7 @@ export class CoinService {
     private readonly dataSource: DataSource,
     private readonly logger: WinstonLoggerService,
     private readonly cacheInvalidation: CacheInvalidationService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   getRank(balance: number) {
@@ -141,6 +146,7 @@ export class CoinService {
     [CoinTransactionSource.COMPLETE_LESSON_LEARN]: 5,
     [CoinTransactionSource.COMPLETE_LESSON_SPEAK]: 5,
     [CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY]: 10,
+    [CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED]: 30, // RolePlay bottom-bar/My RolePlay
     [CoinTransactionSource.COMPLETE_ALL_TABS]: 20,
     // 2026-06-22: milestone "đạt điểm TỔNG >= 90 lần đầu" → +20 (đổi từ 80; FE poll source này).
     [CoinTransactionSource.PRONUNCIATION_MILESTONE_80]: 20,
@@ -334,6 +340,7 @@ export class CoinService {
       [CoinTransactionSource.COMPLETE_LESSON_LEARN]: 'complete_learn',
       [CoinTransactionSource.COMPLETE_LESSON_SPEAK]: 'complete_speak',
       [CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY]: 'complete_roleplay',
+      [CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED]: 'complete_roleplay', // bottom-bar/My RolePlay (cùng key prefix)
       [CoinTransactionSource.COMPLETE_ALL_TABS]: 'complete_all_tabs',
     };
     const prefix = prefixBySource[source];
@@ -343,12 +350,33 @@ export class CoinService {
     if (!lessonId) {
       throw new BadRequestException('lessonId required for completion reward');
     }
-    // `:${lessonId}:a%` khớp ĐÚNG lessonId (12 KHÔNG match 123) ở mọi attempt.
-    const existing = await this.txRepo.findOne({
-      where: { userId, source, idempotencyKey: Like(`${prefix}:${userId}:${lessonId}:a%`) },
-      select: ['id'],
-    });
+    // Match theo (source, idempotency_key): bottom-bar roleplay grant dưới source RIÊNG
+    // STANDALONE_ROLEPLAY_COMPLETED → FE PHẢI query reward-status bằng đúng source này (distinct với
+    // complete_lesson_roleplay LearnPath; FE update CoinSourceType). `:${lessonId}:a%` khớp ĐÚNG
+    // lessonId (12 KHÔNG match 123) ở mọi attempt.
+    const findGrant = () =>
+      this.txRepo.findOne({
+        where: { userId, source, idempotencyKey: Like(`${prefix}:${userId}:${lessonId}:a%`) },
+        select: ['id'],
+      });
+    let existing = await findGrant();
+
+    // GRANT-on-demand (fix lỗi "nhận coin báo lỗi" Tab1/Tab3/RolePlay): grant Learn/Roleplay fire ở
+    // choke-point Home /learning — MUỘN hơn lúc FE poll reward-status (Speak grant sớm ở confirmNextWord
+    // nên ít lỗi). reward-status READ-ONLY đua với grant → rewarded=false → lỗi. → Khi CHƯA grant, PHÁT
+    // event cho listener (learning/roleplay) VERIFY hoàn thành server-side + grant idempotent NGAY (emitAsync
+    // ĐỢI listener xong) rồi re-check. An toàn exploit: listener chỉ grant khi completionStatus=true thật.
+    if (!existing) {
+      try {
+        await this.eventEmitter.emitAsync(COIN_COMPLETION_ENSURE_EVENT, { userId });
+      } catch {
+        // best-effort — lỗi grant on-demand KHÔNG chặn response reward-status
+      }
+      existing = await findGrant();
+    }
+
     const { balance } = await this.getUserBalance(userId);
+    // amount = sourceAmountMap[source] (đúng theo source FE query: standalone +30, lesson +10).
     return { rewarded: !!existing, amount, balanceAfter: balance };
   }
 

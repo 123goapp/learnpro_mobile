@@ -118,11 +118,10 @@ describe('LessonHistoryService — agent-flow completion coin grant', () => {
       USER,
       CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
       `complete_roleplay:${USER}:${ROLEPLAY_ID}:a1`,
-      undefined,
     );
   });
 
-  it('overrides ROLEPLAY reward to 30 for non-LEARNING roleplay type', async () => {
+  it('non-LEARNING roleplay (standalone) → STANDALONE_ROLEPLAY_COMPLETED (+30), không override', async () => {
     const { service, applyBySourceOnce } = buildService({
       roleplay: {
         roleplayId: ROLEPLAY_ID,
@@ -137,9 +136,8 @@ describe('LessonHistoryService — agent-flow completion coin grant', () => {
 
     expect(applyBySourceOnce).toHaveBeenCalledWith(
       USER,
-      CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+      CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED,
       `complete_roleplay:${USER}:${ROLEPLAY_ID}:a1`,
-      30,
     );
   });
 
@@ -238,7 +236,6 @@ describe('LessonHistoryService — agent-flow completion coin grant', () => {
       USER,
       CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
       `complete_roleplay:${USER}:${ROLEPLAY_ID}:a4`,
-      undefined,
     );
   });
 });

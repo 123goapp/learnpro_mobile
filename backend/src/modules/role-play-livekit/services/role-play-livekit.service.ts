@@ -12,9 +12,9 @@ import { UserType } from '../entities/progress-roleplay-livekit.entity';
 import { HistoryService } from './history-roleplay-livekit.service';
 import { CacheLivekitRoleplayService } from 'src/common/cache/cache-livekit-roleplay.service';
 import { CacheInvalidationService } from 'src/common/cache/cache-invalidation.service';
-import { CoinService } from '@modules/coin/services/coin.service';
+import { CoinService, COIN_COMPLETION_ENSURE_EVENT } from '@modules/coin/services/coin.service';
 import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
-import { EventEmitter2 } from '@nestjs/event-emitter';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 
 @Injectable()
 export class RoleplayLivekitService {
@@ -57,6 +57,22 @@ export class RoleplayLivekitService {
       });
     }
     return await qb.getMany();
+  }
+
+  /**
+   * 2026-06-23 — Grant-on-demand cho reward-status (fix "nhận coin báo lỗi" RolePlay bottom-bar + Tab3):
+   * reward-status phát COIN_COMPLETION_ENSURE_EVENT khi coin roleplay CHƯA grant → listener gọi
+   * getAllDataRoleplay (grant idempotent qua grantRoleplayCompletionCoins, chỉ khi completionStatus=true thật).
+   */
+  @OnEvent(COIN_COMPLETION_ENSURE_EVENT)
+  async ensureRoleplayGrantsOnDemand(payload: { userId: string }): Promise<void> {
+    const userId = payload?.userId;
+    if (!userId) return;
+    try {
+      await this.getAllDataRoleplay({ userId } as never);
+    } catch {
+      // best-effort — lỗi grant on-demand KHÔNG chặn reward-status
+    }
   }
 
   async getAllDataRoleplay(params: FilterDataDTO) {
@@ -229,10 +245,14 @@ export class RoleplayLivekitService {
       }
 
       for (const roleplayId of completedRoleplayIds) {
-        // Mirror saveTaskDoneInLesson(): LEARNING-type keeps the default
-        // COMPLETE_LESSON_ROLEPLAY amount (10); any other type overrides to 30.
-        const rewardAmount =
-          typeById.get(roleplayId) === TypeRoleplayLearning.LEARNING ? undefined : 30;
+        // 2026-06-23: standalone (bottom-bar/My RolePlay, typeLearning != LEARNING) → source RIÊNG
+        // ROLEPLAY_COMPLETED (+30); LearnPath Tab3 → COMPLETE_LESSON_ROLEPLAY (+10). Amount
+        // lấy từ sourceAmountMap (bỏ override). Idempotency key GIỮ NGUYÊN `complete_roleplay:...` →
+        // grant cũ (đã có key) KHÔNG bị re-grant khi đổi source.
+        const source =
+          typeById.get(roleplayId) === TypeRoleplayLearning.LEARNING
+            ? CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY
+            : CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED;
         // Bug 1: attempt-scoped key so a roleplay reset + re-completion re-grants
         // the reward. `attempt` survives the reset (history row is UPDATEd, not
         // deleted) and is bumped in resetProgress(); defaults to 1 for rows that
@@ -240,9 +260,8 @@ export class RoleplayLivekitService {
         const attempt = attemptByRoleplayId.get(roleplayId) ?? 1;
         await this.coinService.applyBySourceOnce(
           userId,
-          CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+          source,
           `complete_roleplay:${userId}:${roleplayId}:a${attempt}`,
-          rewardAmount,
         );
       }
     } catch (err) {

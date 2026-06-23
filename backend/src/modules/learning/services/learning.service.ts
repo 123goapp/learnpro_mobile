@@ -23,8 +23,9 @@ import { LearningLevel } from '../entities/level.entity';
 import { LearningUnit } from '../entities/unit.entity';
 import { LearningWord } from '../entities/word.entity';
 import { ILearningResponse } from '../interfaces/learning.interface';
-import { CoinService } from '@modules/coin/services/coin.service';
+import { CoinService, COIN_COMPLETION_ENSURE_EVENT } from '@modules/coin/services/coin.service';
 import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
+import { OnEvent } from '@nestjs/event-emitter';
 
 type LessonSummaryRow = {
   lessonId: number;
@@ -333,6 +334,31 @@ export class LearningService {
     const completedLessons = summaryRows.filter((row) => row.completionStatus === true).length;
 
     return Math.round((completedLessons / lessonIds.length) * 100);
+  }
+
+  /**
+   * 2026-06-23 — Grant-on-demand cho reward-status (fix "nhận coin báo lỗi" Tab1 Learn / Tab3 Roleplay):
+   * coin Learn/Roleplay grant ở choke-point Home /learning — MUỘN hơn lúc FE poll reward-status. reward-status
+   * phát COIN_COMPLETION_ENSURE_EVENT khi chưa grant → listener fetch lesson của level user + getLessonSummaries
+   * (bypass cache findAllLevel) → grant idempotent (chỉ khi completionStatus=true thật → không exploit). Best-effort.
+   */
+  @OnEvent(COIN_COMPLETION_ENSURE_EVENT)
+  async ensureCompletionGrantsOnDemand(payload: { userId: string }): Promise<void> {
+    const userId = payload?.userId;
+    if (!userId) return;
+    try {
+      const profile = await this.profileRepository.findOne({ where: { userId } });
+      const lvl = Number(profile?.level ?? profile?.currentLevel ?? Level.A1) || Number(Level.A1);
+      const lessons = await this.dataSource
+        .getRepository(LearningLesson)
+        .find({ where: { level: lvl }, select: ['id'] });
+      const lessonIds = lessons.map((l) => l.id);
+      if (lessonIds.length) {
+        await this.getLessonSummaries(userId, lessonIds);
+      }
+    } catch {
+      // best-effort — lỗi grant on-demand KHÔNG chặn reward-status
+    }
   }
 
   private async getLessonSummaries(

@@ -219,19 +219,20 @@ export class LessonHistoryService {
       }
 
       if (roleplayHistory?.completionStatus === true) {
-        // Mirror saveTaskDoneInLesson(): LEARNING-type roleplay keeps the default
-        // COMPLETE_LESSON_ROLEPLAY amount (10); any other type overrides to 30.
-        const rewardAmount =
-          roleplayHistory.roleplay?.typeLearning === TypeRoleplayLearning.LEARNING ? undefined : 30;
+        // 2026-06-23: standalone (typeLearning != LEARNING) → ROLEPLAY_COMPLETED (+30);
+        // LearnPath → COMPLETE_LESSON_ROLEPLAY (+10). Amount từ sourceAmountMap; key GIỮ NGUYÊN.
+        const source =
+          roleplayHistory.roleplay?.typeLearning === TypeRoleplayLearning.LEARNING
+            ? CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY
+            : CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED;
         // Bug 1: attempt-scoped so a roleplay reset + re-completion re-grants.
         // `attempt` survives the reset (history_roleplay_livekit is UPDATEd, not
         // deleted) and is bumped in resetProgress(); defaults to 1.
         const roleplayAttempt = Number(roleplayHistory.attempt ?? 1) || 1;
         await this.coinService.applyBySourceOnce(
           userId,
-          CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+          source,
           `complete_roleplay:${userId}:${roleplayHistory.roleplayId}:a${roleplayAttempt}`,
-          rewardAmount,
         );
       }
     } catch {

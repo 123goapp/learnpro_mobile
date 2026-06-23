@@ -48,8 +48,12 @@ export class ChatRoleplayLivekitService {
     );
 
     if (completionStatus) {
-      const rewardAmount =
-        history.roleplay?.typeLearning === TypeRoleplayLearning.LEARNING ? undefined : 30;
+      // 2026-06-23: standalone (typeLearning != LEARNING) → ROLEPLAY_COMPLETED (+30);
+      // LearnPath → COMPLETE_LESSON_ROLEPLAY (+10). Amount từ sourceAmountMap; key GIỮ NGUYÊN.
+      const source =
+        history.roleplay?.typeLearning === TypeRoleplayLearning.LEARNING
+          ? CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY
+          : CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED;
       // ✅ Bug 3: grant the roleplay-completion reward exactly once per
       // user+lesson. The `noNewTasks` guard above already blocks re-sends of the
       // same tasks, but resultLesson() can reset a lesson's tasks/status, after
@@ -59,9 +63,8 @@ export class ChatRoleplayLivekitService {
       // `attempt` survives the reset (the history row is UPDATEd, not deleted).
       await this.coinService.applyBySourceOnce(
         userId,
-        CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY,
+        source,
         `complete_roleplay:${userId}:${lessonId}:a${history.attempt ?? 1}`,
-        rewardAmount,
       );
     }
     await this.lessonHistoryService.syncFromRoleplay(userId, lessonId);

@@ -25,7 +25,12 @@ export enum CoinTransactionSource {
   // ✅ Thêm mới: hoàn thành bài học
   COMPLETE_LESSON_LEARN = 'complete_lesson_learn', // hoàn thành tab Learn
   COMPLETE_LESSON_SPEAK = 'complete_lesson_speak', // hoàn thành tab Speak
-  COMPLETE_LESSON_ROLEPLAY = 'complete_lesson_roleplay', // hoàn thành tab Roleplay
+  COMPLETE_LESSON_ROLEPLAY = 'complete_lesson_roleplay', // RolePlay trong LearnPath Tab3 (+10)
+  // 2026-06-23: tách RolePlay bottom-bar/My RolePlay (standalone, typeLearning != LEARNING) thành
+  // source RIÊNG để Coin History phân biệt với RolePlay LearnPath (+10). Amount +30.
+  // ⚠️ Tên RÕ RÀNG để phân biệt với complete_lesson_roleplay (LearnPath). FE PHẢI update CoinSourceType:
+  // init?(source:) + .source + query reward-status bottom-bar = 'standalone_roleplay_completed'.
+  STANDALONE_ROLEPLAY_COMPLETED = 'standalone_roleplay_completed', // RolePlay bottom-bar/My RolePlay (+30)
   COMPLETE_ALL_TABS = 'complete_all_tabs', // hoàn thành cả 3 tabs trong 1 lesson
   PRONUNCIATION_MILESTONE_80 = 'pronunciation_milestone_80',
   // 2026-06-22: đạt điểm TỔNG (overallScore Home) >= 90 lần đầu → +20 coin.
