@@ -338,6 +338,26 @@ export class ProfileService {
       { ttl: CacheTtlRegistry.profile() },
     );
 
+    // 2026-06-23 — `balance` (số dư coin) là field BIẾN ĐỘNG: coin được grant qua agent /
+    // choke-point Home (vd hoàn thành LearnPath Tab1/Tab3 → grant-on-demand) cập nhật
+    // `users.balance`. Cache `profile:user` (TTL 60s) + read-then-cache race (VERIFIED DEV:
+    // getUserProfile trả balance CŨ 242 dù DB đã 1019, tới khi DEL cache mới ra 1019) →
+    // getUserProfile phục vụ số dư CŨ tới ~60s → màn Home (getUserProfile → setUserProfile
+    // GHI ĐÈ số mà gift `reward-status` vừa setBalance) hiện coin cũ "một lúc sau" mới lên.
+    // → đọc balance TƯƠI ngoài cache + override (mirror premiumTrial/freeDailyLimit fresh-read).
+    // Query rẻ (PK, select 1 cột); balance KHÔNG còn phục vụ stale từ cache profile:user.
+    try {
+      const freshUser = await this.userRepository.findOne({
+        where: { id: userId },
+        select: ['id', 'balance'],
+      });
+      if (freshUser && profile) {
+        (profile as { balance?: number }).balance = Math.round(Number(freshUser.balance ?? 0));
+      }
+    } catch {
+      // best-effort: lỗi đọc balance tươi → giữ giá trị cache (không vỡ luồng profile)
+    }
+
     let selected: Record<string, unknown> = {};
     try {
       selected = await this.userService.buildSelectedCharacterResponse(userId);
