@@ -14,6 +14,7 @@ import {
   appAttestAppId,
   isAppAttestConfigured,
   loadAppAttestConfig,
+  resolveRootCaPem,
 } from './app-attest.config';
 
 describe('App Attest — CBOR decoder tối giản', () => {
@@ -85,5 +86,13 @@ describe('App Attest — config', () => {
     const c = loadAppAttestConfig();
     expect(isAppAttestConfigured(c)).toBe(true);
     expect(appAttestAppId(c)).toBe('ABCDE12345.com.linaoi.app');
+  });
+
+  it('resolveRootCaPem: raw PEM giữ nguyên / base64 1-dòng decode / rỗng → ""', () => {
+    const pem = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----';
+    expect(resolveRootCaPem(pem)).toBe(pem); // raw PEM passthrough
+    expect(resolveRootCaPem(Buffer.from(pem).toString('base64'))).toBe(pem); // base64 → PEM
+    expect(resolveRootCaPem('')).toBe('');
+    expect(resolveRootCaPem(undefined)).toBe('');
   });
 });

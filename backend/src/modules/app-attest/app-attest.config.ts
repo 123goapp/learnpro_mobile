@@ -46,3 +46,19 @@ export function appAttestAppId(cfg: AppAttestConfig): string {
 export function isAppAttestConfigured(cfg: AppAttestConfig): boolean {
   return cfg.teamId.length > 0 && cfg.bundleId.length > 0;
 }
+
+/**
+ * Apple App Attest Root CA từ env `APP_ATTEST_ROOT_CA_PEM`: chấp nhận raw PEM (có `-----BEGIN`,
+ * tự thay `\n` literal) HOẶC base64 1-dòng (hợp env_file — mirror pattern JWT_PRIVATE_KEY của dự án).
+ * Trả '' khi rỗng/decode lỗi → cert-chain check bị bỏ qua (monitor log ROOT_CA_MISSING).
+ */
+export function resolveRootCaPem(raw: string | undefined): string {
+  const v = (raw ?? '').trim();
+  if (!v) return '';
+  if (v.includes('BEGIN CERTIFICATE')) return v.replace(/\\n/g, '\n');
+  try {
+    return Buffer.from(v, 'base64').toString('utf-8');
+  } catch {
+    return '';
+  }
+}

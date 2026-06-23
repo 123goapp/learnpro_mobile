@@ -84,6 +84,48 @@ func attestHeaders(keyId: String, challenge: Data) async throws -> [String: Stri
 
 ---
 
+## 2bis. ⚠️ TRẠNG THÁI THỰC TẾ + VIỆC FE CÒN THIẾU (quan sát log live BE 2026-06-23)
+
+BE đã monitor trên DEV. Soi log traffic FE thật cho thấy:
+
+| Bước (theo §2) | Trạng thái |
+|---|---|
+| (1) `generateKey` + (2) `attestKey` → `POST /attest/register` | ✅ **ĐÃ LÀM** — 13 key đăng ký, BE lưu publicKey OK |
+| (3) `generateAssertion` + gắn **3 header** lên request bảo vệ | ❌ **CHƯA LÀM** — BE log `[APP-ATTEST-SHADOW] missing-assertion path=/token-livekit/...` |
+
+→ **FE CHỈ CÒN bước (3): mỗi lần gọi route bảo vệ phải tạo assertion + gắn 3 header.** Cụ thể cho `token-livekit/generate-*` (mở phiên AI):
+
+```swift
+// NGAY TRƯỚC khi gọi token-livekit (mỗi phiên AI):
+let keyId = /* keyId đã lưu Keychain lúc register */
+// a) Xin challenge MỚI (BE single-use — KHÔNG tái dùng challenge cũ):
+let challengeB64: String = await api.get("/attest/challenge").data.challenge   // BE bọc {success,message,data:{challenge}}
+let challenge = Data(base64Encoded: challengeB64)!
+// b) Assertion:
+let clientDataHash = Data(SHA256.hash(data: challenge))                         // PHẢI = SHA256(challenge Data)
+let assertion = try await DCAppAttestService.shared.generateAssertion(keyId, clientDataHash: clientDataHash)
+// c) Gắn 3 header vào CHÍNH request token-livekit:
+request.setValue(keyId, forHTTPHeaderField: "X-App-Attest-Key-Id")
+request.setValue(assertion.base64EncodedString(), forHTTPHeaderField: "X-App-Attest-Assertion")
+request.setValue(challengeB64, forHTTPHeaderField: "X-App-Attest-Challenge")    // gửi nguyên base64 BE đã cấp
+```
+
+**4 điểm THEN CHỐT (sai 1 trong số này → BE verify fail):**
+1. **`clientDataHash` = `SHA256(challenge Data)`** ở CẢ register (bước 2) LẪN assertion (bước 3) — `challenge Data` = `Data(base64Encoded: challengeB64)`, KHÔNG phải SHA256 của chuỗi base64. (Doc §2 đã đúng; xác nhận khi register kế của BE KHÔNG log `NONCE_MISMATCH`.)
+2. **Challenge SINGLE-USE:** BE xoá nonce khỏi Redis sau lần verify đầu → mỗi assertion phải xin `GET /attest/challenge` MỚI ngay trước. Không cache/tái dùng.
+3. **Header `X-App-Attest-Challenge` = nguyên chuỗi base64** BE cấp (không phải clientDataHash, không phải Data).
+4. **`keyId`** trong header = đúng keyId đã register cho user đó (BE tra `app_attest_keys` theo `keyId`+`userId`).
+
+**Tần suất (khuyến nghị PHASE 1 — đơn giản nhất để tiến tới enforce):**
+- Chỉ assert trên **`token-livekit/generate-*`** (cổng mở phiên AI = ~90% chi phí). 1 challenge + 1 assertion / phiên AI.
+- `evaluation/*` và `chat-roleplay-livekit/*` per-utterance (nhiều) → PHASE 1 BE sẽ **thu hẹp scope chỉ còn token-livekit** (env `APP_ATTEST_PROTECTED_PREFIXES`) để FE không phải assert mỗi câu. Mở rộng sau khi token-livekit chạy ổn.
+
+**Edge (giữ nguyên §5):** `!isSupported` (Simulator) → BỎ 3 header (BE monitor không chặn; enforce thì BE cần whitelist hoặc FE chỉ bỏ ở DEV build). `generateAssertion` lỗi `invalidKey`/reinstall → quay lại bước (1)(2) register lại rồi mới assert.
+
+**FE tự verify ĐÚNG:** sau khi wire bước (3), gọi token-livekit → BE **KHÔNG còn log `missing-assertion`** cho path đó (và không `invalid`). Báo BE để soi log xác nhận `verified`.
+
+---
+
 ## 3. Phần BE — ✅ ĐÃ BUILD (2026-06-23, MONITOR mode; chưa deploy DEV — chờ duyệt)
 
 Module `app-attest/` đã code xong (config + entity + migration + service + 2 route + guard GLOBAL + test 7/7 pass, tsc sạch). **Monitor mode**: chưa chặn gì; FE tích hợp theo contract dưới đây.

@@ -11,6 +11,7 @@ import {
   appAttestAppId,
   isAppAttestConfigured,
   loadAppAttestConfig,
+  resolveRootCaPem,
 } from '../app-attest.config';
 import {
   extractNonceFromCert,
@@ -31,7 +32,7 @@ export interface AssertionVerifyResult {
 @Injectable()
 export class AppAttestService {
   private readonly cfg: AppAttestConfig = loadAppAttestConfig();
-  private readonly rootCaPem = (process.env.APP_ATTEST_ROOT_CA_PEM ?? '').trim();
+  private readonly rootCaPem = resolveRootCaPem(process.env.APP_ATTEST_ROOT_CA_PEM);
   private readonly logger = new WinstonLoggerService();
 
   constructor(
@@ -115,13 +116,12 @@ export class AppAttestService {
     }
 
     const verified = reasons.length === 0;
-    if (!verified) {
-      this.logger.warn(
-        `[APP-ATTEST-SHADOW] register issues user=${userId} key=${keyId}: ${reasons.join(',')}`,
-      );
-      if (this.cfg.enforce) {
-        throw new BadRequestException(`ATTESTATION_VERIFY_FAILED: ${reasons.join(',')}`);
-      }
+    // Always-log (cả pass lẫn fail) để soi cert-chain/nonce/appId trên data live (phase validate).
+    this.logger.log(
+      `[APP-ATTEST-SHADOW] register user=${userId} key=${keyId.slice(0, 12)}… verified=${verified} reasons=[${reasons.join(',')}]`,
+    );
+    if (!verified && this.cfg.enforce) {
+      throw new BadRequestException(`ATTESTATION_VERIFY_FAILED: ${reasons.join(',')}`);
     }
 
     await this.keyRepo.save(
