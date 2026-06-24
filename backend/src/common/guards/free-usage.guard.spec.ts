@@ -28,7 +28,7 @@ describe('FreeUsageGuard (chặn trộm usage AI server-side)', () => {
     await expect(guard.canActivate(ctx({ sub: UID }))).rejects.toBeInstanceOf(ForbiddenException);
   });
 
-  it('cho qua khi limited=false (còn quota / PAID / trial active)', async () => {
+  it('cho qua khi limited=false (còn quota / PAID — trial KHÔNG miễn từ 2026-06-24)', async () => {
     const { guard } = build({ limited: false });
     expect(await guard.canActivate(ctx({ sub: UID }))).toBe(true);
   });

@@ -20,9 +20,10 @@ describe('Free-daily-limit integration (source-lock)', () => {
     'utf8',
   );
 
-  it('updateTime chỉ tính khi effectively FREE (KHÔNG đụng trial active chưa tiêu)', () => {
-    expect(SVC).toContain('premiumTrialActive === true && user.premiumTrialUsed !== true');
-    expect(SVC).toContain('user.paymentStatus === PaymentStatus.FREE && !inActiveTrial');
+  it('updateTime cộng free_daily cho MỌI user FREE — ĐỘC LẬP trial (2026-06-24: bỏ bypass trial)', () => {
+    // Bỏ "&& !inActiveTrial": trial chỉ mở quyền tutor, KHÔNG miễn quota AI/ngày.
+    expect(SVC).toContain('const isEffectivelyFree = user.paymentStatus === PaymentStatus.FREE;');
+    expect(SVC).not.toContain('PaymentStatus.FREE && !inActiveTrial');
     expect(SVC).toContain('computeFreeDailyLimit(');
     // 4 cột được ghi lại sau khi tính
     expect(SVC).toContain('user.freeDailyUsedSeconds = nextFree.usedSeconds');
@@ -31,12 +32,20 @@ describe('Free-daily-limit integration (source-lock)', () => {
     expect(SVC).toContain('user.freeDailyLimitedAt = nextFree.limitedAt');
   });
 
-  it('getFreeDailyLimitState lazy-reset lúc đọc theo GIỜ SERVER (chống device hack)', () => {
+  it('premium-trial counter VẪN chạy song song (trial 10\' tutor không bị gỡ)', () => {
+    // updateTime cộng premiumTrialUsedSeconds độc lập với free_daily (2 counter).
+    expect(SVC).toContain('user.premiumTrialActive === true');
+    expect(SVC).toContain('user.premiumTrialUsed !== true');
+    expect(SVC).toContain('premiumTrialUsedSeconds');
+  });
+
+  it('getFreeDailyLimitState: CHỈ PAID miễn free-daily (2026-06-24: trial KHÔNG còn bypass)', () => {
     const i = SVC.indexOf('async getFreeDailyLimitState(');
     expect(i).toBeGreaterThan(0);
-    const body = SVC.slice(i, i + 1600);
-    // PAID / trial active chưa tiêu → không áp
-    expect(body).toContain('u.paymentStatus === PaymentStatus.PAID || inActiveTrial');
+    const body = SVC.slice(i, i + 2200);
+    // CHỈ PAID → notLimited; trial KHÔNG còn được miễn (free-daily áp cả khi đang trial)
+    expect(body).toContain('u.paymentStatus === PaymentStatus.PAID) return notLimited');
+    expect(body).not.toContain('|| inActiveTrial');
     // rollover ở read-time: now >= resetAt → coi như chưa limited
     expect(body).toContain('now.getTime() >= new Date(u.freeDailyResetAt).getTime()');
     expect(body).toContain('freeDailyRemainingSeconds(');

@@ -231,10 +231,11 @@ export class UserService {
     });
     if (!u) return notLimited;
 
-    // Không áp free-limit khi đang PAID hoặc còn trial Premium chưa tiêu.
-    const inActiveTrial =
-      u.premiumTrialActive === true && u.premiumTrialUsed !== true;
-    if (u.paymentStatus === PaymentStatus.PAID || inActiveTrial) return notLimited;
+    // Free-daily 5'/NGÀY áp cho MỌI user FREE — ĐỘC LẬP với premium trial (trial chỉ
+    // mở quyền dùng tutor PREMIUM, KHÔNG miễn quota AI/ngày). Chỉ PAID mới miễn.
+    // (2026-06-24: trước đây trial bypass free-daily → countdown reset trong lúc trial;
+    //  sửa theo logic chốt: trial 10' tutor + free-daily 5'/ngày hoàn toàn độc lập.)
+    if (u.paymentStatus === PaymentStatus.PAID) return notLimited;
 
     // Lazy-reset lúc đọc: đã qua mốc resetAt (giờ server) → ngày mới → reset.
     const now = new Date();
@@ -422,14 +423,13 @@ export class UserService {
       }
     }
 
-    // Giới hạn FREE 5'/NGÀY (ĐỘC LẬP với trial 20' ở trên). Chỉ tính khi user
-    // ĐANG ở chế độ FREE thực sự — KHÔNG cộng khi còn trial Premium chưa tiêu
-    // (lúc đó thời lượng tính vào premiumTrialUsedSeconds). Reset theo mốc tuyệt
-    // đối freeDailyResetAt + GIỜ SERVER → chống hack đổi ngày/tz device.
-    const inActiveTrial =
-      user.premiumTrialActive === true && user.premiumTrialUsed !== true;
-    const isEffectivelyFree =
-      user.paymentStatus === PaymentStatus.FREE && !inActiveTrial;
+    // Giới hạn FREE 5'/NGÀY — ĐỘC LẬP với premium trial: cộng `free_daily_used` cho
+    // MỌI user FREE (KỂ CẢ đang trial). Cùng `delta` usage ở trên cũng cộng vào
+    // premiumTrialUsedSeconds → 2 counter chạy SONG SONG, độc lập. Trial chỉ mở quyền
+    // tutor PREMIUM, KHÔNG miễn quota AI/ngày. Reset theo mốc tuyệt đối
+    // freeDailyResetAt + GIỜ SERVER → chống hack đổi ngày/tz device.
+    // (2026-06-24: bỏ "&& !inActiveTrial" — trước đây trial tạm dừng free-daily → SAI.)
+    const isEffectivelyFree = user.paymentStatus === PaymentStatus.FREE;
     if (isEffectivelyFree) {
       const limitSeconds = Number(process.env.FREE_DAILY_LIMIT_SECONDS ?? 300);
       const nextFree = computeFreeDailyLimit({
