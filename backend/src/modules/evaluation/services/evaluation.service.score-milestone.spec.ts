@@ -27,9 +27,13 @@ describe('Score milestone — đạt điểm TỔNG >= 90 lần đầu → +20 (
     expect(COIN_SRC).not.toContain('[CoinTransactionSource.PRONUNCIATION_MILESTONE_80]: 80');
   });
 
-  it('grant: trigger overallScore>=90 + source PRONUNCIATION_MILESTONE_80 (FE-polled) + cờ isTotalScoreMilestoneRewarded', () => {
+  // 2026-06-24: trigger ĐỔI từ `overallScore` GLOBAL → `perLevelTotal` (= điểm Home per-level THẬT,
+  // getEvaluationSnapshot.totalScoreCurrent). Bug PROD: global normalize-over-present-dims thổi phồng
+  // khi mới vài skill cao → fire khi Home <90 → user thấy <90 mà có coin (4470d783: global 87 < 90).
+  it('grant: trigger perLevelTotal (điểm Home per-level) >= 90, KHÔNG overallScore GLOBAL', () => {
     expect(EVAL_SRC).toContain('!rewardUser.isTotalScoreMilestoneRewarded');
-    expect(EVAL_SRC).toContain('overallScore >= 90');
+    expect(EVAL_SRC).toContain('perLevelTotal >= 90');
+    expect(EVAL_SRC).not.toContain('overallScore >= 90');
     expect(EVAL_SRC).toContain('CoinTransactionSource.PRONUNCIATION_MILESTONE_80');
     expect(EVAL_SRC).toContain('isTotalScoreMilestoneRewarded: true');
   });

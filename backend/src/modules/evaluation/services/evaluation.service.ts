@@ -2348,30 +2348,11 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
 
     const userRepo = this.dataSource.getRepository(User);
     const rewardUser = await userRepo.findOne({ where: { id: userId } });
-    // 2026-06-22: Milestone "đạt điểm TỔNG >= 90 lần đầu" → +20 coin.
-    // Trigger = overallScore (điểm tổng Home, ~2276) >= 90; cờ one-time isTotalScoreMilestoneRewarded.
-    // ⚠️ DÙNG source PRONUNCIATION_MILESTONE_80 (KHÔNG phải score_milestone_90) vì FE màn "nhận coin"
-    // check/poll ĐÚNG source này (LearningViewModel.loadCoinHistoryForPronMilestone +
-    // receive(.pronunciationMilestone), trigger total≥90 + reward 20). Grant đúng source = gift hiện
-    // đúng, hết mismatch (sửa f849ffc). amount đổi 80→20 ở sourceAmountMap.
-    if (
-      rewardUser &&
-      !rewardUser.isTotalScoreMilestoneRewarded &&
-      typeof overallScore === 'number' &&
-      overallScore >= 90
-    ) {
-      await this.coinService.applyBySource(
-        userId,
-        CoinTransactionSource.PRONUNCIATION_MILESTONE_80,
-      );
-      // Bug 2026-06-11 (GIỮ): chỉ update ĐÚNG cột cờ qua userRepo.update, TUYỆT ĐỐI
-      // KHÔNG userRepo.save(rewardUser) (sẽ ghi đè balance cũ đã load → xoá mất coin
-      // applyBySource vừa cộng).
-      await userRepo.update(
-        { id: userId },
-        { isTotalScoreMilestoneRewarded: true },
-      );
-    }
+    // 2026-06-24: Milestone "đạt điểm TỔNG >= 90" ĐÃ DỜI xuống SAU khi tính `perLevelTotal`
+    // (điểm Home per-level THẬT). KHÔNG check `overallScore` GLOBAL nữa — global
+    // calculateOverallFromDimensions mặc định LOẠI skill chưa học (normalize over present-dims) →
+    // thổi phồng khi mới có vài skill cao → fire khi điểm Home (per-level, countZeroAsScore) còn <90
+    // → user thấy <90 mà đã được coin. Xem block grant ngay sau `perLevelTotal` bên dưới.
 
     const existingProfile = await this.dataSource
       .getRepository(Profile)
@@ -2404,6 +2385,20 @@ Reply LANGUAGE: ${nativeLanguage} ONLY.
       : [];
     const perLevelTotal = Number(levelSnapshot?.totalScoreCurrent ?? 0);
     const perLevelMapped = mappingLevel(perLevelTotal);
+
+    // 2026-06-24: Milestone "đạt điểm TỔNG >= 90 lần đầu" → +20 coin (one-time, cờ
+    // isTotalScoreMilestoneRewarded). Trigger = `perLevelTotal` = điểm Home per-level THẬT
+    // (getEvaluationSnapshot.totalScoreCurrent = ĐÚNG cái user thấy trên Home), KHÔNG overallScore
+    // GLOBAL (thổi phồng khi mới vài skill → fire khi Home <90). ⚠️ source PRONUNCIATION_MILESTONE_80
+    // (FE màn "nhận coin" poll đúng source này; amount 20). Bug 2026-06-11 (GIỮ): update ĐÚNG cột cờ
+    // qua userRepo.update, KHÔNG save(rewardUser) (đè balance cũ đã load → xoá coin vừa cộng).
+    if (rewardUser && !rewardUser.isTotalScoreMilestoneRewarded && perLevelTotal >= 90) {
+      await this.coinService.applyBySource(
+        userId,
+        CoinTransactionSource.PRONUNCIATION_MILESTONE_80,
+      );
+      await userRepo.update({ id: userId }, { isTotalScoreMilestoneRewarded: true });
+    }
     const minSkillFloor = this.getLevelMaxScore(activeLearningLevel) * LEVEL_UP_MIN_SKILL_RATIO;
     const skillsAtFloor =
       perLevelSkills.length >= 5 &&
