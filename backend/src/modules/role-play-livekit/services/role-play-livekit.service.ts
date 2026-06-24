@@ -131,7 +131,13 @@ export class RoleplayLivekitService {
       for (const history of histories) {
         if (history.completionStatus === true) {
           completedRoleplayIds.add(history.roleplayId);
-          attemptByRoleplayId.set(history.roleplayId, history.attempt ?? 1);
+          // 2026-06-24: MAX attempt (KHÔNG last-wins). Reset bump attempt; nếu có
+          // nhiều completed row, grant phải dùng attempt CAO NHẤT để khớp
+          // reward-status (MAX) → re-completion sau reset được cộng coin.
+          attemptByRoleplayId.set(
+            history.roleplayId,
+            Math.max(attemptByRoleplayId.get(history.roleplayId) ?? 0, history.attempt ?? 1),
+          );
         }
         // A genuinely completed roleplay ALWAYS leaves progress_roleplay_livekit
         // child rows behind (every user/AI turn the agent persisted), so

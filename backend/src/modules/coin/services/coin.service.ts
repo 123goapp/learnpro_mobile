@@ -354,9 +354,37 @@ export class CoinService {
     // STANDALONE_ROLEPLAY_COMPLETED → FE PHẢI query reward-status bằng đúng source này (distinct với
     // complete_lesson_roleplay LearnPath; FE update CoinSourceType). `:${lessonId}:a%` khớp ĐÚNG
     // lessonId (12 KHÔNG match 123) ở mọi attempt.
+    //
+    // 2026-06-24 — RESET re-grant. Key mang attempt (`...:a<attempt>`); reset BUMP attempt
+    // (chat-roleplay-livekit.resetProgress) → hoàn thành lại = thưởng lại. Match `:a%` (MỌI attempt)
+    // tìm thấy coin attempt CŨ → `existing` truthy → gate `if(!existing)` CHẶN emit grant-on-demand →
+    // re-completion sau reset KHÔNG bao giờ được cộng. Với source ROLEPLAY (attempt nằm ở
+    // history_roleplay_livekit) → resolve attempt HIỆN TẠI (MAX) + match ĐÚNG `:a<currentAttempt>`.
+    // (learn/speak/all_tabs giữ `:a%` — attempt nguồn khác, ngoài scope.)
+    const isRoleplaySource =
+      source === CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED ||
+      source === CoinTransactionSource.COMPLETE_LESSON_ROLEPLAY;
+    let roleplayCurrentKey = '';
+    let roleplayDone = false;
+    if (isRoleplaySource) {
+      const rows = await this.txRepo.manager.query(
+        `SELECT COALESCE(MAX(attempt), 1) AS att, bool_or("completionStatus" IS TRUE) AS done
+           FROM history_roleplay_livekit WHERE "userId"::text = $1 AND "roleplayId" = $2`,
+        [userId, lessonId],
+      );
+      const currentAttempt = Number(rows?.[0]?.att ?? 1);
+      roleplayDone = rows?.[0]?.done === true;
+      roleplayCurrentKey = `${prefix}:${userId}:${lessonId}:a${currentAttempt}`;
+    }
     const findGrant = () =>
       this.txRepo.findOne({
-        where: { userId, source, idempotencyKey: Like(`${prefix}:${userId}:${lessonId}:a%`) },
+        where: {
+          userId,
+          source,
+          idempotencyKey: isRoleplaySource
+            ? roleplayCurrentKey
+            : Like(`${prefix}:${userId}:${lessonId}:a%`),
+        },
         select: ['id'],
       });
     let existing = await findGrant();
@@ -367,10 +395,25 @@ export class CoinService {
     // event cho listener (learning/roleplay) VERIFY hoàn thành server-side + grant idempotent NGAY (emitAsync
     // ĐỢI listener xong) rồi re-check. An toàn exploit: listener chỉ grant khi completionStatus=true thật.
     if (!existing) {
-      try {
-        await this.eventEmitter.emitAsync(COIN_COMPLETION_ENSURE_EVENT, { userId });
-      } catch {
-        // best-effort — lỗi grant on-demand KHÔNG chặn response reward-status
+      // ROLEPLAY: grant TRỰC TIẾP attempt hiện tại (verify cs=true server-side → không exploit;
+      // idempotent key KHÔNG chứa source → list-view grant sau trùng key = no-op). Deterministic,
+      // KHÔNG phụ thuộc listener phân mảnh (catalog getAllDataRoleplay / learning / custom đọc attempt
+      // stale HOẶC không phủ mọi loại roleplay → reset+re-complete trước đây không cộng coin).
+      // NON-roleplay (learn/speak/all_tabs): emit cho listener choke-point như cũ.
+      if (isRoleplaySource) {
+        if (roleplayDone) {
+          try {
+            await this.applyBySourceOnce(userId, source, roleplayCurrentKey);
+          } catch {
+            // best-effort — lỗi grant KHÔNG chặn response
+          }
+        }
+      } else {
+        try {
+          await this.eventEmitter.emitAsync(COIN_COMPLETION_ENSURE_EVENT, { userId });
+        } catch {
+          // best-effort — lỗi grant on-demand KHÔNG chặn response reward-status
+        }
       }
       existing = await findGrant();
     }

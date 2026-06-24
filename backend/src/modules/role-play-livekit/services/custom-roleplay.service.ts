@@ -81,7 +81,11 @@ export class CustomRoleplayService {
     for (const h of histories) {
       if (h.completionStatus === true) {
         completedRoleplayIds.add(h.roleplayId);
-        attemptByRoleplayId.set(h.roleplayId, h.attempt ?? 1);
+        // MAX attempt (reset bump) → grant attempt cao nhất, khớp reward-status.
+        attemptByRoleplayId.set(
+          h.roleplayId,
+          Math.max(attemptByRoleplayId.get(h.roleplayId) ?? 0, h.attempt ?? 1),
+        );
       }
     }
     await this.grantStandaloneCoins(userId, completedRoleplayIds, attemptByRoleplayId);
@@ -332,7 +336,11 @@ Character personality: ${(character.personality ?? []).join(', ')}`;
         const isCompleted = h.completionStatus === true;
         if (isCompleted) {
           completedRoleplayIds.add(h.roleplayId);
-          attemptByRoleplayId.set(h.roleplayId, h.attempt ?? 1);
+          // MAX attempt (reset bump) → grant attempt cao nhất, khớp reward-status.
+          attemptByRoleplayId.set(
+            h.roleplayId,
+            Math.max(attemptByRoleplayId.get(h.roleplayId) ?? 0, h.attempt ?? 1),
+          );
         }
         const curPct = completionPercentageMap.get(h.roleplayId) ?? -1;
         const curCompleted = completionMap.get(h.roleplayId) === true;
