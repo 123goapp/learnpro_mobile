@@ -18,6 +18,10 @@ import { Roleplay, TypeRoleplayLearning } from '../entities/roleplay.entity';
 import { RoleplayTask } from '../entities/task-roleplay.entity';
 import { HistoryService } from './history-roleplay-livekit.service';
 import { CharacterService } from '@modules/character/services/character.service';
+import { OnEvent } from '@nestjs/event-emitter';
+import { WinstonLoggerService } from '@modules/logger/services/logger.service';
+import { CoinService, COIN_COMPLETION_ENSURE_EVENT } from '@modules/coin/services/coin.service';
+import { CoinTransactionSource } from '@modules/coin/entities/coin-transaction.entity';
 
 type GptTask = { title: string; content: string; example: string };
 type GptResult = { icon: string; tasks: GptTask[] };
@@ -31,11 +35,85 @@ export class CustomRoleplayService {
     private readonly cacheInvalidation: CacheInvalidationService,
     private historyService: HistoryService,
     private readonly characterService: CharacterService,
+    private readonly coinService: CoinService,
+    private readonly logger: WinstonLoggerService,
     @InjectRepository(Roleplay) private readonly roleplayRepo: Repository<Roleplay>,
     @InjectRepository(RoleplayTask) private readonly taskRepo: Repository<RoleplayTask>,
     @InjectRepository(Character) private readonly characterRepo: Repository<Character>,
     @InjectRepository(User) private readonly userRepo: Repository<User>,
   ) {}
+
+  /**
+   * 2026-06-24 — Grant-on-demand coin cho MY ROLEPLAY (custom roleplay). Bug: fix grant-on-demand
+   * 2026-06-23 chỉ phủ CATALOG (`role-play-livekit.getAllDataRoleplay` = `getOrSetAllRoleplaysByCatIds`);
+   * custom (isCustom=true, categoryId NULL) KHÔNG nằm trong catalog list → hoàn thành đủ 3 task
+   * (history cs=true) nhưng coin KHÔNG bao giờ grant → "không hiển thị nhận coin". Listener THỨ 2 cho
+   * cùng `COIN_COMPLETION_ENSURE_EVENT` (reward-status path) + grant ở `listCustom` (choke-point list).
+   */
+  @OnEvent(COIN_COMPLETION_ENSURE_EVENT)
+  async ensureCustomRoleplayGrantsOnDemand(payload: { userId: string }): Promise<void> {
+    const userId = payload?.userId;
+    if (!userId) return;
+    try {
+      await this.grantCustomRoleplayCompletionCoins(userId);
+    } catch {
+      // best-effort — grant on-demand KHÔNG chặn reward-status
+    }
+  }
+
+  /**
+   * Grant STANDALONE_ROLEPLAY_COMPLETED (+30) cho MỌI custom roleplay user ĐÃ TỪNG hoàn thành.
+   * "Ever completed" lấy từ FULL history (không dedup) để RESTART (row mới cs=false) không che
+   * row đã xong. Tự-query (cho listener — reward-status không đi qua listCustom).
+   */
+  async grantCustomRoleplayCompletionCoins(userId: string): Promise<void> {
+    if (!userId) return;
+    const customRoleplays = await this.roleplayRepo.find({
+      where: { userId, isCustom: true },
+      select: ['id'],
+    });
+    const roleplayIds = customRoleplays.map((rp) => rp.id);
+    if (!roleplayIds.length) return;
+
+    const histories = await this.historyService.getHistoryManyIds(userId, roleplayIds);
+    const completedRoleplayIds = new Set<number>();
+    const attemptByRoleplayId = new Map<number, number>();
+    for (const h of histories) {
+      if (h.completionStatus === true) {
+        completedRoleplayIds.add(h.roleplayId);
+        attemptByRoleplayId.set(h.roleplayId, h.attempt ?? 1);
+      }
+    }
+    await this.grantStandaloneCoins(userId, completedRoleplayIds, attemptByRoleplayId);
+  }
+
+  /**
+   * Inner grant loop — custom roleplay LUÔN typeLearning != LEARNING → STANDALONE (+30).
+   * Key idempotent `complete_roleplay:${userId}:${roleplayId}:a${attempt}` (cùng key/source bottom-bar
+   * → exactly-once xuyên mọi đường vào). Best-effort: lỗi grant KHÔNG được chặn read path.
+   */
+  private async grantStandaloneCoins(
+    userId: string,
+    completedRoleplayIds: Set<number>,
+    attemptByRoleplayId: Map<number, number>,
+  ): Promise<void> {
+    if (!userId || completedRoleplayIds.size === 0) return;
+    try {
+      for (const roleplayId of completedRoleplayIds) {
+        const attempt = attemptByRoleplayId.get(roleplayId) ?? 1;
+        await this.coinService.applyBySourceOnce(
+          userId,
+          CoinTransactionSource.STANDALONE_ROLEPLAY_COMPLETED,
+          `complete_roleplay:${userId}:${roleplayId}:a${attempt}`,
+        );
+      }
+    } catch (err) {
+      this.logger?.error?.(
+        `[CustomRoleplayCoin] grant failed user=${userId}: ${(err as Error)?.message ?? err}`,
+        (err as Error)?.stack ?? '',
+      );
+    }
+  }
 
   private buildPrompt(params: {
     scenario: string;
@@ -240,12 +318,22 @@ Character personality: ${(character.personality ?? []).join(', ')}`;
     if (query.userId && roleplayIds.length) {
       const histories = await this.historyService.getHistoryManyIds(query.userId, roleplayIds);
 
+      // "Ever completed" set (FULL history, không dedup) + attempt → grant-on-demand coin
+      // cho My RolePlay đã hoàn thành (Bug 2026-06-24: trước đây listCustom ĐỌC completion
+      // nhưng KHÔNG grant → custom roleplay xong 3 task không được +30).
+      const completedRoleplayIds = new Set<number>();
+      const attemptByRoleplayId = new Map<number, number>();
+
       // Bug 2026-06-11: HIGH-WATER-MARK. histories newest-first; sau khi hoàn
       // thành, vào lại tạo row in-progress mới (0%) là NEWEST → "first-wins" cũ
       // che mất row đã completed → Home hiện 0% dù đã xong. Fix: roleplay đã TỪNG
       // hoàn thành giữ completed + % cao nhất, không để re-attempt mới che.
       for (const h of histories) {
         const isCompleted = h.completionStatus === true;
+        if (isCompleted) {
+          completedRoleplayIds.add(h.roleplayId);
+          attemptByRoleplayId.set(h.roleplayId, h.attempt ?? 1);
+        }
         const curPct = completionPercentageMap.get(h.roleplayId) ?? -1;
         const curCompleted = completionMap.get(h.roleplayId) === true;
         const overrides =
@@ -257,6 +345,10 @@ Character personality: ${(character.personality ?? []).join(', ')}`;
           completedTaskOrdersMap.set(h.roleplayId, new Set(h.tasks ?? []));
         }
       }
+
+      // Grant +30 cho My RolePlay đã hoàn thành (idempotent, best-effort) — mirror
+      // role-play-livekit.getAllDataRoleplay grant cho catalog standalone.
+      await this.grantStandaloneCoins(query.userId, completedRoleplayIds, attemptByRoleplayId);
     }
 
     return roleplays.map((rp) => {
