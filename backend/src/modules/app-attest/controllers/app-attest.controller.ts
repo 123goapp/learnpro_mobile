@@ -4,6 +4,7 @@ import { AuthGuard } from 'src/common/guards/auth.guard';
 import { ApiResponseDto } from 'src/common/dto/api-response.dto';
 import { AppAttestService } from '../services/app-attest.service';
 import { RegisterAttestDto } from '../dtos/register-attest.dto';
+import { SessionAttestDto } from '../dtos/session-attest.dto';
 
 /**
  * 2026-06-23 — App Attest (mục 3): challenge + register. userId = token sub (AuthGuard).
@@ -31,6 +32,22 @@ export class AppAttestController {
       req.user?.sub ?? '',
       body.keyId,
       body.attestation,
+      body.challenge,
+    );
+    return { success: true, message: 'OK', data };
+  }
+
+  @Post('session')
+  @ApiOperation({
+    summary:
+      'App Attest (phương án B): verify assertion → cấp attest_session_token ngắn hạn cho translate/speech',
+  })
+  @ApiResponse({ status: 200, type: ApiResponseDto })
+  async session(@Req() req: { user?: { sub?: string } }, @Body() body: SessionAttestDto) {
+    const data = await this.service.issueSessionToken(
+      req.user?.sub ?? '',
+      body.keyId,
+      body.assertion,
       body.challenge,
     );
     return { success: true, message: 'OK', data };

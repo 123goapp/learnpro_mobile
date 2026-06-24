@@ -33,6 +33,7 @@ from .config import Settings, load_settings
 from .ratelimit import RateLimiter
 from .token_usage import fire_token_usage
 from .translator import translate_batch
+from .attest import ATTEST_SESSION_HEADER, verify_attest_session
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("translate.main")
@@ -116,6 +117,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user_id: str = Depends(authed_user),
     ) -> JSONResponse:
         texts = body.data or []
+
+        # App Attest (phương án B): verify session-token CỤC BỘ (HMAC, 0 latency thêm).
+        # MONITOR (log) cho tới khi ATTEST_ENFORCE=true; secret rỗng = skip (fail-open).
+        if cfg.attest_session_secret and cfg.require_auth:
+            ok, reason = verify_attest_session(
+                request.headers.get(ATTEST_SESSION_HEADER), user_id, cfg.attest_session_secret,
+            )
+            if not ok:
+                log.info("[ATTEST-SHADOW] translate user=%s reason=%s enforce=%s",
+                         user_id[:8], reason, cfg.attest_enforce)
+                if cfg.attest_enforce:
+                    return JSONResponse(
+                        status_code=401,
+                        content={"message": "App attestation required", "code": 401, "data": None},
+                    )
 
         # Per-user rate limit (abuse protection, not billing-grade).
         if not request.app.state.limiter.allow(user_id):

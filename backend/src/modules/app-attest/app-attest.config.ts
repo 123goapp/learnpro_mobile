@@ -15,6 +15,15 @@ export interface AppAttestConfig {
   challengeTtlSec: number;
   /** Tiền tố path được guard bảo vệ (route AI tốn tiền). */
   protectedPathPrefixes: string[];
+  /**
+   * Secret HMAC ký `attest_session_token` cho translate/speech-service (phương án B —
+   * verify assertion 1 lần → cấp token ngắn hạn, tránh assertion mỗi call vì latency).
+   * RIÊNG với JWT_PRIVATE_KEY của auth → token này KHÔNG dùng được làm token đăng nhập.
+   * Rỗng = chưa bật (issueSessionToken trả SESSION_NOT_CONFIGURED, 2 service fail-open).
+   */
+  sessionSecret: string;
+  /** TTL của `attest_session_token` (giây). Mặc định 3600 = 60'. */
+  sessionTtlSec: number;
 }
 
 export function loadAppAttestConfig(): AppAttestConfig {
@@ -34,6 +43,8 @@ export function loadAppAttestConfig(): AppAttestConfig {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
+    sessionSecret: (process.env.ATTEST_SESSION_SECRET ?? '').trim(),
+    sessionTtlSec: Number(process.env.ATTEST_SESSION_TTL_SEC ?? 3600),
   };
 }
 

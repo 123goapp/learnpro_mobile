@@ -80,6 +80,13 @@ class Settings:
     internal_agent_key: str = ""
     backend_internal_url: str = ""
 
+    # App Attest session-token (phương án B) — verify CỤC BỘ (HMAC, no backend hop)
+    # token ngắn hạn do backend `POST /attest/session` cấp. Secret RIÊNG (HS256),
+    # KHÔNG phải JWT auth (RS256). Rỗng = chưa bật (skip, fail-open). enforce=false
+    # = MONITOR (chỉ log [ATTEST-SHADOW], không chặn).
+    attest_session_secret: str = ""
+    attest_enforce: bool = False
+
 
 def load_settings() -> Settings:
     def req(k: str) -> str:
@@ -112,4 +119,6 @@ def load_settings() -> Settings:
         cache_ttl_seconds=int(os.environ.get("TRANSLATE_CACHE_TTL", "2592000")),
         internal_agent_key=os.environ.get("INTERNAL_AGENT_KEY", ""),
         backend_internal_url=os.environ.get("BACKEND_INTERNAL_URL", ""),
+        attest_session_secret=os.environ.get("ATTEST_SESSION_SECRET", ""),
+        attest_enforce=os.environ.get("ATTEST_ENFORCE", "false").lower() == "true",
     )

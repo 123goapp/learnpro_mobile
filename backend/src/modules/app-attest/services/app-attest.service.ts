@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { randomBytes } from 'crypto';
+import * as jwt from 'jsonwebtoken';
 import { RedisService } from 'src/redis/redis.service';
 import { WinstonLoggerService } from '@modules/logger/services/logger.service';
 import { AppAttestKey } from '../entities/app-attest-key.entity';
@@ -172,5 +173,28 @@ export class AppAttestService {
     rec.signCount = String(auth.signCount);
     await this.keyRepo.save(rec);
     return { valid: true };
+  }
+
+  /**
+   * Phương án B (translate/speech-service): verify assertion 1 lần → cấp `attest_session_token`
+   * HMAC (scope='attest', TTL `cfg.sessionTtlSec`) để 2 service verify CỤC BỘ (không gọi backend
+   * mỗi request → 0 latency thêm). Ký bằng `sessionSecret` RIÊNG (HS256) → KHÔNG nhầm token auth
+   * (RS256). FE hết hạn → tự re-verify (1 assertion) lấy token mới.
+   */
+  async issueSessionToken(
+    userId: string,
+    keyId: string,
+    assertionB64: string,
+    challengeB64: string,
+  ): Promise<{ valid: boolean; reason?: string; token?: string; expiresIn?: number }> {
+    if (!this.cfg.sessionSecret) return { valid: false, reason: 'SESSION_NOT_CONFIGURED' };
+    const result = await this.verifyAssertion(userId, keyId, assertionB64, challengeB64);
+    if (!result.valid) return { valid: false, reason: result.reason };
+    const expiresIn = this.cfg.sessionTtlSec > 0 ? this.cfg.sessionTtlSec : 3600;
+    const token = jwt.sign({ sub: userId, scope: 'attest' }, this.cfg.sessionSecret, {
+      algorithm: 'HS256',
+      expiresIn,
+    });
+    return { valid: true, token, expiresIn };
   }
 }
