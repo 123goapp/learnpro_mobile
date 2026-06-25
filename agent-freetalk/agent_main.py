@@ -471,6 +471,17 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
     log.info("Connected to room: %s", ctx.room.name)
 
+    # Health-check rooms: health-monitor dispatches agents into "health-check-*"
+    # rooms (no real participant) to verify the worker is alive — it polls
+    # list_participants, so simply joining proves liveness. Running the full
+    # session here only produces noise (wait_for_participant() RuntimeError +
+    # wait_pc_connection churn). Hold briefly so the monitor's poll sees us,
+    # then exit cleanly without starting a session.
+    if ctx.room.name.startswith("health-check"):
+        log.info("[health-check] room=%s — worker alive, exiting (no session)", ctx.room.name)
+        await asyncio.sleep(2)
+        return
+
     participant = await ctx.wait_for_participant()
     log.info("Participant joined: %s", participant.identity)
 

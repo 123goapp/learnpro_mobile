@@ -50,10 +50,12 @@ async def _check_one_agent(settings: Settings, cfg: ServiceCfg) -> CheckResult:
     except Exception as e:  # noqa: BLE001
         return CheckResult(cfg.name, False, f"LiveKit API lỗi: {type(e).__name__}")
     finally:
-        try:
-            await client.room.delete_room(lkapi.DeleteRoomRequest(room=room_name))
-        except Exception:  # noqa: BLE001
-            pass
+        # KHÔNG delete_room ở đây: xoá room khi agent CÒN kết nối sẽ force-teardown
+        # PeerConnection của agent → log noise phía agent (`wait_pc_connection timed
+        # out` + `room disconnected while waiting for participant`). Room được tạo với
+        # empty_timeout nên LiveKit tự dọn ngay sau khi agent rời (agent exit sạch nhờ
+        # health-check guard) — không churn. (empty_timeout=30 > join_timeout=20 để
+        # room không bị xoá sớm khi worker chết / đang poll.)
         try:
             await client.aclose()
         except Exception:  # noqa: BLE001
